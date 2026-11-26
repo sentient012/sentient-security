@@ -86,6 +86,16 @@ Not guaranteed:
   stored message addressed to that device.
 - **Replay protection** at the cryptographic layer. Message identity and
   ordering are server-assigned.
+- **Binding to the stored message, unless the application checks it.** The
+  payload authenticates its own thread, sender and receiver and each
+  envelope's account, but those fields protect nothing unless they are
+  compared with the message they are displayed as. Before 2026-11-26 the
+  Sentient apps did not compare them, so a contact could re-post a message
+  you had sent them (your own-device envelope opens) and it was shown as
+  theirs (audit finding P-1). `decryptEnvelope(..., expected)` and
+  `bindingMismatch` now perform the check, and every caller must pass the
+  stored context. The app-side fix is in Sentient 4.2.0 (not yet released as of 2026-11-26); a server trigger
+  refusing mismatching rows is prepared but not yet applied.
 - **Plaintext rows.** Clients render a stored message that has no encrypted
   payload as "Not end-to-end encrypted:". Such rows can only be legacy
   messages, or rows written by a modified client or by the server itself.

@@ -210,8 +210,35 @@ export function encryptPayload(params: {
   };
 }
 
-/** Opens one envelope. Throws on any failure (wrong key, tampering, malformed input). */
-export function decryptEnvelope(payload: Pick<HybridMessagePayload, "threadId" | "senderUserId" | "receiverUserId">, envelope: HybridEnvelope, keys: DevicePrivateKeys): string {
+/**
+ * The context a stored message claims (its database row, or a push's routing
+ * fields) and the account that is decrypting it. sentient-hybrid-v1
+ * authenticates threadId, senderUserId, receiverUserId and the envelope's
+ * userId; they are worthless unless compared with what the message is shown
+ * as (audit 2026-11-25, P-1: a peer re-posting your own message as theirs).
+ */
+export type ExpectedContext = { threadId: string; senderUserId: string; receiverUserId: string; recipientUserId: string };
+
+/** null when the authenticated fields match `expected`; otherwise the first mismatch. */
+export function bindingMismatch(payload: Pick<HybridMessagePayload, "threadId" | "senderUserId" | "receiverUserId">, envelope: Pick<HybridEnvelope, "userId">, expected: ExpectedContext): string | null {
+  if (payload.threadId !== expected.threadId) return "thread";
+  if (payload.senderUserId !== expected.senderUserId) return "sender";
+  if (payload.receiverUserId !== expected.receiverUserId) return "receiver";
+  if (envelope.userId !== expected.recipientUserId) return "recipient";
+  if (expected.recipientUserId !== expected.senderUserId && expected.recipientUserId !== expected.receiverUserId) return "recipient";
+  return null;
+}
+
+/**
+ * Opens one envelope. Throws on any failure (wrong key, tampering, malformed input).
+ * Pass `expected` (always, in new code): a payload whose authenticated context
+ * differs is refused with code "binding" BEFORE any decryption.
+ */
+export function decryptEnvelope(payload: Pick<HybridMessagePayload, "threadId" | "senderUserId" | "receiverUserId">, envelope: HybridEnvelope, keys: DevicePrivateKeys, expected?: ExpectedContext): string {
+  if (expected) {
+    const mismatch = bindingMismatch(payload, envelope, expected);
+    if (mismatch) throw new HybridV1Error("binding", `Payload ${mismatch} does not match the stored message.`);
+  }
   const ephemeralPublic = fromB64(envelope.ephemeralX25519PublicKey);
   const mlKemCiphertext = fromB64(envelope.mlKemCiphertext);
   const nonce = fromB64(envelope.nonce);

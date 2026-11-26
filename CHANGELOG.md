@@ -20,6 +20,7 @@
 
 - Publishes the session protocols as `session/pqxdh`, `session/ratchet`, `session/negotiation`, `session/device-list`, `session/group-sender-keys` and `session/identity-verification`. Sentient releases at the time kept them switched off; Sentient 4.2.0 is the first to use them. No deployed wire format changes: all legacy parity vectors are unchanged.
 
+- `hybrid-v1`: `decryptEnvelope(payload, envelope, keys, expected)` and `bindingMismatch` refuse a payload whose authenticated thread, sender, receiver or envelope account differs from the stored message (audit 2026-11-25, P-1). `notification-preview` `openDirectMessage(payload, keys, expected)` does the same for push routing. Optional parameter: existing callers and parity vectors are unchanged.
 - fixes from Sentient's internal review of 2026-11-25:
   - E-1 negotiation: default bundles sign both suite ids; either id selects the session suite.
   - E-2 downgrade: `selectProtocol({ pin })` returns `"blocked"`, never legacy, for an upgraded account; pins are per account; `clearUpgrade` after a user-visible reset.

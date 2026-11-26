@@ -1,6 +1,6 @@
 /*
  * Regression tests for the integration defects found by the 2026-11-25 audit
- * (E-1 to E-6, E-8). Each test first
+ * (E-1 to E-6, E-8) and the hybrid-v1 binding helper (P-1). Each test first
  * states the old failure, then checks the fix.
  */
 import test from "node:test";
@@ -10,6 +10,8 @@ import * as X from "../build-experimental/experimental/pqxdh.js";
 import * as D from "../build-experimental/experimental/device-list.js";
 import * as G from "../build-experimental/experimental/group-sender-keys.js";
 import * as N from "../build-experimental/experimental/negotiation.js";
+import * as H from "../dist/hybrid-v1/index.js";
+import * as P from "../dist/notification-preview/index.js";
 import { randomBytes } from "node:crypto";
 
 const rnd = (n) => new Uint8Array(randomBytes(n));
@@ -147,4 +149,26 @@ test("E-6: a message delayed across two PQ epoch transitions still decrypts (was
   }
   assert.ok(b.pq.epoch >= startEpoch + 3, `bob advanced to epoch ${b.pq.epoch}`);
   assert.equal(R.decrypt(b, delayed.message).plaintext, "delayed");
+});
+
+test("P-1 (library): decryptEnvelope with `expected` refuses a reflected payload before decrypting", () => {
+  const mk = (userId, cred) => {
+    const x = rnd(32), seed = rnd(64), k = H.deviceKeysFromSecrets(x, seed);
+    const b64 = (u) => Buffer.from(u).toString("base64");
+    return { bundle: { id: H.deviceKeyIdFor(cred), user_id: userId, credential_id: cred, x25519_public_key: b64(k.x25519PublicKey), ml_kem_public_key: b64(k.mlKemPublicKey), is_active: true }, priv: { deviceKeyId: H.deviceKeyIdFor(cred), x25519PrivateKey: x, mlKemSecretKey: k.mlKemSecretKey } };
+  };
+  const alice = mk("alice", "a1"), bob = mk("bob", "b1");
+  const params = { plaintext: "I agree to pay you $500", threadId: "T", senderUserId: "bob", receiverUserId: "alice" };
+  const payload = { version: H.PROTOCOL_VERSION, algorithm: H.ALGORITHM, threadId: "T", senderUserId: "bob", receiverUserId: "alice", envelopes: [bob, alice].map((d) => H.encryptEnvelope({ ...params, recipient: d.bundle, rand: rnd })) };
+  const bobEnvelope = payload.envelopes.find((e) => e.deviceKeyId === bob.priv.deviceKeyId);
+  // Honest view: Bob reads his own sent message in the row that carries it.
+  assert.equal(H.decryptEnvelope(payload, bobEnvelope, bob.priv, { threadId: "T", senderUserId: "bob", receiverUserId: "alice", recipientUserId: "bob" }), "I agree to pay you $500");
+  // The audit PoC (F1): Alice re-posts it as hers.
+  assert.throws(() => H.decryptEnvelope(payload, bobEnvelope, bob.priv, { threadId: "T", senderUserId: "alice", receiverUserId: "bob", recipientUserId: "bob" }), /sender/);
+  assert.throws(() => H.decryptEnvelope(payload, bobEnvelope, bob.priv, { threadId: "T2", senderUserId: "bob", receiverUserId: "alice", recipientUserId: "bob" }), /thread/);
+  // Previews: push routing must match.
+  const aliceKeys = { x25519PrivateKey: alice.priv.x25519PrivateKey, mlKemSecretKey: alice.priv.mlKemSecretKey };
+  const forAlice = { ...payload, envelopes: payload.envelopes.filter((e) => e.userId === "alice") };
+  assert.equal(P.openDirectMessage(forAlice, aliceKeys, { threadId: "T", senderUserId: "bob", userId: "alice" }), "I agree to pay you $500");
+  assert.throws(() => P.openDirectMessage(forAlice, aliceKeys, { threadId: "T", senderUserId: "mallory", userId: "alice" }), /preview_binding/);
 });

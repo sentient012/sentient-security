@@ -37,8 +37,13 @@ const b64 = (value) => fromB64(String(value));
  * sentient-hybrid-v1 has no sender signature: the sender shown in a notification is the
  * server's claim (as it is in the full chat view). Callers must not present it as verified.
  */
-export function openDirectMessage(payload, keys) {
+export function openDirectMessage(payload, keys, expected) {
   if (!payload || !Array.isArray(payload.envelopes) || !payload.envelopes.length) throw new Error("preview_payload");
+  // `expected` = the push's routing claim { threadId, senderUserId } and this account's
+  // userId as { userId }: refuse a payload for another thread or sender (audit P-1).
+  if (expected && (String(payload.threadId) !== String(expected.threadId) || String(payload.senderUserId) !== String(expected.senderUserId) || (expected.userId !== undefined && payload.receiverUserId !== expected.userId))) {
+    throw new Error("preview_binding");
+  }
   const x25519PrivateKey = typeof keys.x25519PrivateKey === "string" ? b64(keys.x25519PrivateKey) : keys.x25519PrivateKey;
   const mlKemSecretKey = typeof keys.mlKemSecretKey === "string" ? b64(keys.mlKemSecretKey) : keys.mlKemSecretKey;
   for (const envelope of payload.envelopes) {
