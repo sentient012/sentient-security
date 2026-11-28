@@ -133,7 +133,8 @@ export function buildTranscript(params: {
   return utf8ToBytes(JSON.stringify(ordered));
 }
 
-function deriveMessageKey(x25519Shared: Uint8Array, mlKemShared: Uint8Array, transcript: Uint8Array) {
+/** @internal shared with the test-only fixture generator. */
+export function deriveMessageKey(x25519Shared: Uint8Array, mlKemShared: Uint8Array, transcript: Uint8Array) {
   const ikm = concatBytes(x25519Shared, mlKemShared);
   try {
     return hkdf(sha256, ikm, sha256(transcript), utf8ToBytes(`${PROTOCOL_VERSION}:message-key`), 32);
@@ -142,74 +143,12 @@ function deriveMessageKey(x25519Shared: Uint8Array, mlKemShared: Uint8Array, tra
   }
 }
 
-/** One envelope. Randomness order: 32 (ephemeral), 32 (ML-KEM message), 24 (nonce). */
-export function encryptEnvelope(params: {
-  plaintext: string;
-  threadId: string;
-  senderUserId: string;
-  receiverUserId: string;
-  recipient: DevicePublicKeyBundle;
-  rand?: RandomSource;
-}): HybridEnvelope {
-  const rand = params.rand ?? randomBytes;
-  const ephemeralPrivate = rand(32);
-  const ephemeralPublic = x25519.getPublicKey(ephemeralPrivate);
-  const x25519Shared = x25519.getSharedSecret(ephemeralPrivate, fromB64(params.recipient.x25519_public_key));
-  const { cipherText, sharedSecret } = ml_kem768.encapsulate(fromB64(params.recipient.ml_kem_public_key), rand(32));
-  const transcript = buildTranscript({
-    threadId: params.threadId,
-    senderUserId: params.senderUserId,
-    receiverUserId: params.receiverUserId,
-    deviceKeyId: params.recipient.id,
-    userId: params.recipient.user_id,
-    credentialId: params.recipient.credential_id,
-    ephemeralX25519PublicKey: toB64(ephemeralPublic),
-    mlKemCiphertext: toB64(cipherText),
-  });
-  const key = deriveMessageKey(x25519Shared, sharedSecret, transcript);
-  const nonce = rand(24);
-  const ciphertext = xchacha20poly1305(key, nonce, transcript).encrypt(utf8ToBytes(params.plaintext));
-  wipe(ephemeralPrivate, x25519Shared, sharedSecret, key);
-  return {
-    deviceKeyId: params.recipient.id,
-    userId: params.recipient.user_id,
-    credentialId: params.recipient.credential_id,
-    ephemeralX25519PublicKey: toB64(ephemeralPublic),
-    mlKemCiphertext: toB64(cipherText),
-    nonce: toB64(nonce),
-    ciphertext: toB64(ciphertext),
-  };
-}
-
-/** A payload with one envelope per recipient device, in the given order (deployed clients pass sender devices first). */
-export function encryptPayload(params: {
-  plaintext: string;
-  threadId: string;
-  senderUserId: string;
-  receiverUserId: string;
-  recipients: DevicePublicKeyBundle[];
-  rand?: RandomSource;
-}): HybridMessagePayload {
-  const envelopes = params.recipients.map((recipient) =>
-    encryptEnvelope({
-      plaintext: params.plaintext,
-      threadId: params.threadId,
-      senderUserId: params.senderUserId,
-      receiverUserId: params.receiverUserId,
-      recipient,
-      rand: params.rand,
-    })
-  );
-  return {
-    version: PROTOCOL_VERSION,
-    algorithm: ALGORITHM,
-    threadId: params.threadId,
-    senderUserId: params.senderUserId,
-    receiverUserId: params.receiverUserId,
-    envelopes,
-  };
-}
-
+/*
+ * 0.5.0 (2026-11-28): sentient-hybrid-v1 is DECRYPT-ONLY. It has no sender
+ * authentication, forward secrecy or post-compromise security, and no Sentient
+ * client may create it. encryptEnvelope / encryptPayload moved to the test-only
+ * module (@sentient012/security/testing) where they generate history fixtures.
+ */
 /**
  * The context a stored message claims (its database row, or a push's routing
  * fields) and the account that is decrypting it. sentient-hybrid-v1

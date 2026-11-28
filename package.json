@@ -1,6 +1,6 @@
 {
   "name": "@sentient012/security",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "The cryptographic core of the Sentient app and Sentient Business Terminal: post-quantum (X25519 + ML-KEM-768) key agreement and ratcheting, signed device lists, identity verification, group sender keys, Business Terminal rosters, authenticated post-quantum calls, key transparency and two-key recovery, plus the formats used to interoperate with earlier Sentient releases.",
   "license": "Apache-2.0",
   "author": "Sentient",
@@ -129,6 +129,30 @@
     "./session/business-roster": {
       "types": "./dist/experimental/business-roster.d.ts",
       "default": "./dist/experimental/business-roster.js"
+    },
+    "./session/crypto-provider": {
+      "types": "./dist/experimental/crypto-provider.d.ts",
+      "default": "./dist/experimental/crypto-provider.js"
+    },
+    "./session/sealed-sender": {
+      "types": "./dist/experimental/sealed-sender.d.ts",
+      "default": "./dist/experimental/sealed-sender.js"
+    },
+    "./session/witness": {
+      "types": "./dist/experimental/witness.d.ts",
+      "default": "./dist/experimental/witness.js"
+    },
+    "./session/private-group": {
+      "types": "./dist/experimental/private-group.d.ts",
+      "default": "./dist/experimental/private-group.js"
+    },
+    "./recovery/backup-epochs": {
+      "types": "./dist/recovery/backup-epochs.d.ts",
+      "default": "./dist/recovery/backup-epochs.js"
+    },
+    "./call/rekey": {
+      "types": "./dist/call/rekey.d.ts",
+      "default": "./dist/call/rekey.js"
     },
     "./session/transparency": {
       "types": "./dist/experimental/transparency.d.ts",

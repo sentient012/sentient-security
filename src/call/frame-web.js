@@ -101,8 +101,33 @@ export function createFrameCryptoSession() {
     key: null,
     encrypting: false,
     peerFrameAuthenticated: false,
+    /** Automatic rekeying (call/rekey): frame key per key index; senders use sendIndex. Empty = index 0 uses `key`. */
+    ring: new Map(),
+    sendIndex: 0,
     stats: { encrypted: 0, decrypted: 0, dropped: 0, passthrough: 0, heldForKey: 0 },
   };
+}
+
+/** Installs the frame key for `index` (receivers can use it at once). `key` is a CryptoKey from deriveFrameKey. */
+export function installRingKey(session, index, key) {
+  if (!Number.isInteger(index) || index < 0 || index >= KEY_RING_SIZE) throw new Error("key index out of range");
+  if (index === 0 && !session.key) session.key = key;
+  session.ring.set(index, key);
+}
+
+/** Moves the senders to the key at `index` (after installRingKey). */
+export function useSendIndex(session, index) {
+  if (!session.ring.has(index) && !(index === 0 && session.key)) throw new Error("no key installed at this index");
+  session.sendIndex = index;
+}
+
+function sendKey(session) {
+  return session.ring.get(session.sendIndex) ?? (session.sendIndex === 0 ? session.key : null);
+}
+
+function receiveKey(session, data) {
+  const index = data[data.length - 1];
+  return { index, key: session.ring.get(index) ?? (index === 0 ? session.key : null) };
 }
 
 /**
@@ -118,12 +143,13 @@ export function createSessionFrameTransformer(operation, session, onEvent) {
       onEvent?.(kind);
     };
     if (operation === "encrypt") {
-      if (!session.key || !session.encrypting) {
+      const key = session.key ? sendKey(session) : null;
+      if (!key || !session.encrypting) {
         controller.enqueue(encodedFrame);
         count("passthrough");
         return;
       }
-      encodedFrame.data = (await encryptFrame(session.key, data)).buffer;
+      encodedFrame.data = (await encryptFrame(key, data, { keyIndex: session.sendIndex })).buffer;
       controller.enqueue(encodedFrame);
       count("encrypted");
       return;
@@ -137,7 +163,8 @@ export function createSessionFrameTransformer(operation, session, onEvent) {
       count("passthrough");
       return;
     }
-    const plain = await decryptFrame(session.key, data);
+    const ringed = receiveKey(session, data);
+    const plain = ringed.key ? await decryptFrame(ringed.key, data, { keyIndex: ringed.index }) : null;
     if (!plain) {
       count("dropped");
       return;

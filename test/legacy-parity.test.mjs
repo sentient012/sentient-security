@@ -5,6 +5,7 @@
  * tools/capture-legacy-vectors.cjs). Here they run against this package,
  * imported through its public export map.
  */
+import * as TST from "../dist/testing/index.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -26,7 +27,7 @@ const legacy = JSON.parse(readFileSync(new URL("./vectors/legacy-vectors.json", 
 const L = legacy.vectors;
 
 const libraryHybrid = {
-  encrypt: async (p) => hybridV1.encryptPayload({ plaintext: p.plaintext, threadId: p.threadId, senderUserId: p.senderUserId, receiverUserId: p.receiverUserId, recipients: p.recipients }),
+  encrypt: async (p) => TST.legacyEncryptPayloadForTests({ plaintext: p.plaintext, threadId: p.threadId, senderUserId: p.senderUserId, receiverUserId: p.receiverUserId, recipients: p.recipients }),
   decrypt: async (payload, device) => {
     const keys = hybridV1.deviceKeysFromSecrets(device.x25519PrivateKey, device.mlKemSeed);
     const deviceKeyId = hybridV1.deviceKeyIdFor(device.credentialId);

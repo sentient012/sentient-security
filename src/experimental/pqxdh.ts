@@ -37,7 +37,9 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, concatBytes, randomBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 
 import { canonicalBytes, fromB64, toB64 } from "../encoding/index.js";
-import { signHybrid, signingKeysFromSeeds, verifyHybrid } from "../business/core.js";
+import { hybridSigningInput, signHybrid, signingKeysFromSeeds, verifyHybrid } from "../business/core.js";
+import { ed25519 } from "@noble/curves/ed25519.js";
+import { pqProvider } from "./crypto-provider.js";
 import { RATCHET_PROTOCOL, decrypt, encrypt, initInitiator, initResponder, type RatchetMessage, type RatchetState } from "./ratchet.js";
 
 export const PQXDH_PROTOCOL = "sentient-pqxdh-v0-experimental" as const;
@@ -252,6 +254,55 @@ export function addOneTimePrekeys(identity: DeviceIdentitySecrets, input: Prekey
     pqopks.push(signPrekey(identity, "mlkem768-one-time", pqId, pq.publicKey));
   }
   return { store, opks, pqopks };
+}
+
+/**
+ * Same result format as addOneTimePrekeys, but the ML-KEM key generation and
+ * the ML-DSA signatures run on the registered async provider (native worker
+ * threads on phones), so a batch of prekeys never blocks the UI thread.
+ * Ed25519 and X25519 stay in JavaScript (sub-millisecond).
+ */
+export async function addOneTimePrekeysAsync(identity: DeviceIdentitySecrets, input: PrekeyStore, count: number, rand: RandomSource = randomBytes) {
+  if (!Number.isSafeInteger(count) || count < 1) throw new PqxdhError("prekey_count");
+  const store: PrekeyStore = JSON.parse(JSON.stringify(input));
+  if (Object.keys(store.opks).length + count > MAX_ONE_TIME_PREKEYS) throw new PqxdhError("prekey_count", "Too many one-time prekeys.");
+  const provider = pqProvider();
+  const keys = signingKeysOf(identity);
+  const signAsync = async (kind: SignedPrekey["kind"], id: string, pub: Uint8Array): Promise<SignedPrekey> => {
+    const fields = { v: PQXDH_PROTOCOL, kind, id, pub: toB64(pub), userId: identity.userId, deviceId: identity.deviceId };
+    const message = hybridSigningInput(SIGN_CONTEXT, fields);
+    const mlDsa = await provider.mlDsa65Sign(keys.mlDsaSecretKey, message);
+    return { kind, id, pub: toB64(pub), signature: { ed25519: toB64(ed25519.sign(message, keys.ed25519PrivateKey)), mlDsa: toB64(mlDsa) } };
+  };
+  const opks: SignedPrekey[] = [];
+  const pqopks: SignedPrekey[] = [];
+  for (let i = 0; i < count; i++) {
+    const opkPriv = rand(32);
+    const opkId = "opk-" + bytesToHex(rand(8));
+    store.opks[opkId] = toB64(opkPriv);
+    const pq = await provider.mlKem768Keygen(rand(64));
+    const pqId = "pqopk-" + bytesToHex(rand(8));
+    store.pqopks[pqId] = toB64(pq.secretKey);
+    const [o, q] = await Promise.all([signAsync("x25519-one-time", opkId, x25519.getPublicKey(opkPriv)), signAsync("mlkem768-one-time", pqId, pq.publicKey)]);
+    opks.push(o);
+    pqopks.push(q);
+  }
+  return { store, opks, pqopks };
+}
+
+/** verifyPublicIdentity with the ML-DSA half on the async provider. */
+export async function verifyPublicIdentityAsync(id: PublicIdentity): Promise<boolean> {
+  const { binding, ...fields } = id;
+  if (!binding) return false;
+  const message = hybridSigningInput(IDENTITY_CONTEXT, fields);
+  let edOk = false;
+  try {
+    edOk = ed25519.verify(fromB64(binding.ed25519), message, fromB64(id.ed25519_public_key));
+  } catch {
+    edOk = false;
+  }
+  if (!edOk) return false;
+  return pqProvider().mlDsa65Verify(fromB64(id.ml_dsa_public_key), message, fromB64(binding.mlDsa));
 }
 
 /** Public signed prekeys of the CURRENT store (re-publish after a restart). */

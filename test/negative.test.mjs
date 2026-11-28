@@ -2,6 +2,7 @@
  * Negative and property tests: tampering, wrong context, wrong recipient,
  * malformed input, revoked keys, randomness requirements.
  */
+import * as TST from "../dist/testing/index.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 
@@ -37,7 +38,7 @@ function device(userId, credentialId) {
 
 const A = "a-user", Bo = "b-user";
 const alice = device(A, "ca"), bob = device(Bo, "cb"), eve = device("e-user", "ce");
-const payload = H.encryptPayload({ plaintext: "secret", threadId: "t1", senderUserId: A, receiverUserId: Bo, recipients: [alice.bundle, bob.bundle] });
+const payload = TST.legacyEncryptPayloadForTests({ plaintext: "secret", threadId: "t1", senderUserId: A, receiverUserId: Bo, recipients: [alice.bundle, bob.bundle] });
 const bobEnv = payload.envelopes[1];
 
 test("hybrid-v1: round trip for each recipient", () => {
@@ -70,12 +71,12 @@ test("hybrid-v1: wrong recipient key cannot open", () => {
 test("hybrid-v1 LIMITATION (documented): no sender authentication - anyone with the recipient's public keys can claim any sender", () => {
   // Eve forges a message "from Alice" to Bob. It decrypts. This is the deployed
   // protocol's property; the backend insert policy is the only sender check.
-  const forged = H.encryptPayload({ plaintext: "forged", threadId: "t1", senderUserId: A, receiverUserId: Bo, recipients: [bob.bundle] });
+  const forged = TST.legacyEncryptPayloadForTests({ plaintext: "forged", threadId: "t1", senderUserId: A, receiverUserId: Bo, recipients: [bob.bundle] });
   assert.equal(H.decryptEnvelope(forged, forged.envelopes[0], bob.priv), "forged");
 });
 
 test("hybrid-v1: fresh randomness per envelope (no nonce or ephemeral reuse)", () => {
-  const p = H.encryptPayload({ plaintext: "x", threadId: "t", senderUserId: A, receiverUserId: Bo, recipients: [bob.bundle, bob.bundle, bob.bundle] });
+  const p = TST.legacyEncryptPayloadForTests({ plaintext: "x", threadId: "t", senderUserId: A, receiverUserId: Bo, recipients: [bob.bundle, bob.bundle, bob.bundle] });
   assert.equal(new Set(p.envelopes.map((e) => e.nonce)).size, 3);
   assert.equal(new Set(p.envelopes.map((e) => e.ephemeralX25519PublicKey)).size, 3);
 });

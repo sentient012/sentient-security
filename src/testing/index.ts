@@ -61,3 +61,5 @@ export async function withPatchedGetRandomValues<T>(rand: (length: number) => Ui
     Object.defineProperty(cryptoObj, "getRandomValues", { value: original, configurable: true, writable: true });
   }
 }
+
+export { encryptEnvelope as legacyEncryptEnvelopeForTests, encryptPayload as legacyEncryptPayloadForTests } from "./hybrid-v1-fixtures.js";

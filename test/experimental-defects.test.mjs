@@ -3,6 +3,7 @@
  * (E-1 to E-6, E-8) and the hybrid-v1 binding helper (P-1). Each test first
  * states the old failure, then checks the fix.
  */
+import * as TST from "../dist/testing/index.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import * as R from "../build-experimental/experimental/ratchet.js";
@@ -159,7 +160,7 @@ test("P-1 (library): decryptEnvelope with `expected` refuses a reflected payload
   };
   const alice = mk("alice", "a1"), bob = mk("bob", "b1");
   const params = { plaintext: "I agree to pay you $500", threadId: "T", senderUserId: "bob", receiverUserId: "alice" };
-  const payload = { version: H.PROTOCOL_VERSION, algorithm: H.ALGORITHM, threadId: "T", senderUserId: "bob", receiverUserId: "alice", envelopes: [bob, alice].map((d) => H.encryptEnvelope({ ...params, recipient: d.bundle, rand: rnd })) };
+  const payload = { version: H.PROTOCOL_VERSION, algorithm: H.ALGORITHM, threadId: "T", senderUserId: "bob", receiverUserId: "alice", envelopes: [bob, alice].map((d) => TST.legacyEncryptEnvelopeForTests({ ...params, recipient: d.bundle, rand: rnd })) };
   const bobEnvelope = payload.envelopes.find((e) => e.deviceKeyId === bob.priv.deviceKeyId);
   // Honest view: Bob reads his own sent message in the row that carries it.
   assert.equal(H.decryptEnvelope(payload, bobEnvelope, bob.priv, { threadId: "T", senderUserId: "bob", receiverUserId: "alice", recipientUserId: "bob" }), "I agree to pay you $500");

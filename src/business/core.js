@@ -152,6 +152,11 @@ export function kemKeysFromSeeds({ x25519Seed, mlKemSeed }) {
 // ---------------------------------------------------------------------------
 // Hybrid signatures: BOTH Ed25519 and ML-DSA-65 must verify.
 // ---------------------------------------------------------------------------
+/** Bytes a hybrid signature covers (exported for async/native signers that must match signHybrid exactly). */
+export function hybridSigningInput(context, fields) {
+  return signingInput(context, fields);
+}
+
 function signingInput(context, fields) {
   return concatBytes(utf8ToBytes(context), new Uint8Array([0]), canonicalBytes(fields));
 }
