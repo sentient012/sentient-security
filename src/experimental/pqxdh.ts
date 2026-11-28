@@ -271,7 +271,7 @@ export async function addOneTimePrekeysAsync(identity: DeviceIdentitySecrets, in
   const signAsync = async (kind: SignedPrekey["kind"], id: string, pub: Uint8Array): Promise<SignedPrekey> => {
     const fields = { v: PQXDH_PROTOCOL, kind, id, pub: toB64(pub), userId: identity.userId, deviceId: identity.deviceId };
     const message = hybridSigningInput(SIGN_CONTEXT, fields);
-    const mlDsa = await provider.mlDsa65Sign(keys.mlDsaSecretKey, message);
+    const mlDsa = await provider.mlDsa65Sign(fromB64(identity.mlDsaSeed), message);
     return { kind, id, pub: toB64(pub), signature: { ed25519: toB64(ed25519.sign(message, keys.ed25519PrivateKey)), mlDsa: toB64(mlDsa) } };
   };
   const opks: SignedPrekey[] = [];

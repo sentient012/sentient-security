@@ -229,3 +229,19 @@ test("async provider: prekeys made through the provider verify exactly like sync
   assert.equal((await P.registerPqProvider({ ...P.noblePqProvider, name: "native-sim" })).active, "native-sim");
   P.resetPqProvider();
 });
+
+test("WebCrypto provider (OpenSSL in Node 24, quick-crypto on phones) is byte-compatible with Noble and drives real prekeys", async () => {
+  const P = await import("../dist/experimental/crypto-provider.js");
+  const r = await P.registerPqProvider(P.webCryptoPqProvider(globalThis.crypto.subtle, "node-openssl"));
+  assert.equal(r.rejected, undefined, `provider refused: ${r.rejected}`);
+  assert.equal(r.active, "node-openssl");
+  const id = X.newDeviceIdentity("u", "d");
+  const { store } = X.generatePrekeys(id, { oneTimeCount: 0 });
+  const out = await X.addOneTimePrekeysAsync(id, store, 1);
+  const b = X.buildBundle({ identity: X.publicIdentity(id), capabilities: X.signCapabilities(id), ...X.publicSignedPrekeys(id, out.store), opk: out.opks[0], pqopk: out.pqopks[0] });
+  const alice = X.newDeviceIdentity("a", "a1");
+  const init = X.initiate({ self: alice, bundle: b, expectedResponder: X.publicIdentity(id), plaintext: "native-signed prekeys" });
+  assert.equal(X.respond({ self: id, store: out.store, message: init.message, expectedInitiator: X.publicIdentity(alice) }).plaintext, "native-signed prekeys");
+  assert.equal(await X.verifyPublicIdentityAsync(X.publicIdentity(id)), true, "Noble-signed identity verified by OpenSSL");
+  P.resetPqProvider();
+});

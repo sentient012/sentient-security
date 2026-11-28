@@ -23,16 +23,18 @@ export type KeyPair = { publicKey: Uint8Array; secretKey: Uint8Array };
 export type AsyncPqProvider = {
   name: string;
   mlKem768Keygen(seed64: Uint8Array): Promise<KeyPair>;
-  mlDsa65Keygen(seed32: Uint8Array): Promise<KeyPair>;
-  mlDsa65Sign(secretKey: Uint8Array, message: Uint8Array): Promise<Uint8Array>;
+  /** Public key from the FIPS 204 32-byte seed (native providers keep the private key inside native code). */
+  mlDsa65PublicKey(seed32: Uint8Array): Promise<Uint8Array>;
+  /** Pure ML-DSA-65, empty context, signing key given by its 32-byte seed. */
+  mlDsa65Sign(seed32: Uint8Array, message: Uint8Array): Promise<Uint8Array>;
   mlDsa65Verify(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): Promise<boolean>;
 };
 
 export const noblePqProvider: AsyncPqProvider = {
   name: "noble",
   mlKem768Keygen: async (seed) => ml_kem768.keygen(seed),
-  mlDsa65Keygen: async (seed) => ml_dsa65.keygen(seed),
-  mlDsa65Sign: async (sk, msg) => ml_dsa65.sign(msg, sk),
+  mlDsa65PublicKey: async (seed) => ml_dsa65.keygen(seed).publicKey,
+  mlDsa65Sign: async (seed, msg) => ml_dsa65.sign(msg, ml_dsa65.keygen(seed).secretKey),
   mlDsa65Verify: async (pk, msg, sig) => {
     try {
       return ml_dsa65.verify(sig, msg, pk);
@@ -41,6 +43,60 @@ export const noblePqProvider: AsyncPqProvider = {
     }
   },
 };
+
+/**
+ * Provider over a standards WebCrypto `subtle` with ML-DSA-65 ("raw-seed" import),
+ * e.g. react-native-quick-crypto 1.1+ (native OpenSSL 3.5, off the JS thread)
+ * or Node 24. ML-DSA signing and verification run natively; the private key is
+ * imported as a NON-extractable CryptoKey once per seed and cached. ML-KEM key
+ * generation stays on Noble: the session store needs the expanded decapsulation
+ * key, which WebCrypto does not export.
+ */
+export function webCryptoPqProvider(subtle: any, name = "webcrypto"): AsyncPqProvider {
+  const signKeys = new Map<string, Promise<any>>();
+  const publicKeys = new Map<string, Promise<Uint8Array>>();
+  const alg = { name: "ML-DSA-65" };
+  const fromB64Url = (v: string) => {
+    const b = atob(v.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((v.length + 3) % 4));
+    return Uint8Array.from(b, (c) => c.charCodeAt(0));
+  };
+  const signKey = (seed: Uint8Array) => {
+    const id = bytesToHex(seed);
+    let k = signKeys.get(id);
+    if (!k) {
+      k = subtle.importKey("raw-seed", seed, alg, false, ["sign"]);
+      signKeys.set(id, k!);
+      if (signKeys.size > 8) signKeys.delete(signKeys.keys().next().value as string);
+    }
+    return k!;
+  };
+  return {
+    name,
+    mlKem768Keygen: noblePqProvider.mlKem768Keygen,
+    mlDsa65PublicKey: (seed) => {
+      const id = bytesToHex(seed);
+      let p = publicKeys.get(id);
+      if (!p) {
+        p = (async () => {
+          const k = await subtle.importKey("raw-seed", seed, alg, true, ["sign"]);
+          const jwk = await subtle.exportKey("jwk", k);
+          return fromB64Url(jwk.pub);
+        })();
+        publicKeys.set(id, p);
+      }
+      return p;
+    },
+    mlDsa65Sign: async (seed, message) => new Uint8Array(await subtle.sign(alg, await signKey(seed), message)),
+    mlDsa65Verify: async (publicKey, message, signature) => {
+      try {
+        const k = await subtle.importKey("raw-public", publicKey, alg, false, ["verify"]);
+        return (await subtle.verify(alg, k, signature, message)) === true;
+      } catch {
+        return false;
+      }
+    },
+  };
+}
 
 let active: AsyncPqProvider = noblePqProvider;
 export const pqProvider = () => active;
@@ -53,10 +109,9 @@ export async function checkProvider(candidate: AsyncPqProvider): Promise<string 
     const kem = await candidate.mlKem768Keygen(kemSeed);
     if (bytesToHex(kem.publicKey) !== bytesToHex(ml_kem768.keygen(kemSeed).publicKey)) return "ml_kem_public_key_mismatch";
     const ref = ml_dsa65.keygen(dsaSeed);
-    const dsa = await candidate.mlDsa65Keygen(dsaSeed);
-    if (bytesToHex(dsa.publicKey) !== bytesToHex(ref.publicKey)) return "ml_dsa_public_key_mismatch";
+    if (bytesToHex(await candidate.mlDsa65PublicKey(dsaSeed)) !== bytesToHex(ref.publicKey)) return "ml_dsa_public_key_mismatch";
     const msg = utf8ToBytes("sentient-crypto-provider-conformance");
-    const sig = await candidate.mlDsa65Sign(ref.secretKey, msg);
+    const sig = await candidate.mlDsa65Sign(dsaSeed, msg);
     if (!ml_dsa65.verify(sig, msg, ref.publicKey)) return "ml_dsa_signature_not_verifiable_by_noble";
     if (!(await candidate.mlDsa65Verify(ref.publicKey, msg, ml_dsa65.sign(msg, ref.secretKey)))) return "ml_dsa_cannot_verify_noble";
     if (await candidate.mlDsa65Verify(ref.publicKey, utf8ToBytes("other"), sig)) return "ml_dsa_accepts_wrong_message";
