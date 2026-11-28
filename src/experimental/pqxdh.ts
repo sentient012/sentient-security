@@ -147,6 +147,11 @@ function signPrekey(identity: DeviceIdentitySecrets, kind: SignedPrekey["kind"],
   return { kind, id, pub: toB64(pub), signature: signHybrid(SIGN_CONTEXT, fields, signingKeysOf(identity)) };
 }
 
+/** Public check of a device's signed prekey against its (pinned) identity, e.g. before sealing to its signed ML-KEM prekey. */
+export function verifySignedPrekey(identity: PublicIdentity, prekey: SignedPrekey | undefined, kind: SignedPrekey["kind"]): boolean {
+  return verifyPrekey(identity, prekey, kind);
+}
+
 function verifyPrekey(identity: PublicIdentity, prekey: SignedPrekey | undefined, kind: SignedPrekey["kind"]): boolean {
   if (!prekey || prekey.kind !== kind) return false;
   const fields = { v: PQXDH_PROTOCOL, kind, id: prekey.id, pub: prekey.pub, userId: identity.userId, deviceId: identity.deviceId };
