@@ -118,9 +118,12 @@ export type PrekeyBundle = {
 /** Private prekey material the device keeps. One-time entries are deleted after use. */
 export type PrekeyStore = {
   spk: { id: string; priv: string; createdAt?: string };
-  pqspk: { id: string; dk: string; createdAt?: string };
+  /** seed: the 64-byte FIPS 203 seed (same secret as dk), kept so native providers can decapsulate. */
+  pqspk: { id: string; dk: string; seed?: string; createdAt?: string };
   opks: Record<string, string>;
   pqopks: Record<string, string>;
+  /** FIPS 203 seeds of the one-time ML-KEM prekeys (same secrets as pqopks), for native decapsulation. */
+  pqSeeds?: Record<string, string>;
   /**
    * "<signed prekey id>|<hash>" of initial messages already accepted with only
    * last-resort prekeys (replay protection). Entries are dropped together with
@@ -131,7 +134,7 @@ export type PrekeyStore = {
    * Signed prekeys replaced by rotateSignedPrekeys, kept for a grace period so
    * initial messages already in flight still open (audit E-3).
    */
-  retired?: { spks: { id: string; priv: string; retiredAt: string }[]; pqspks: { id: string; dk: string; retiredAt: string }[] };
+  retired?: { spks: { id: string; priv: string; retiredAt: string }[]; pqspks: { id: string; dk: string; seed?: string; retiredAt: string }[] };
 };
 const MAX_SEEN_INITIAL = 10000;
 /** Default grace period for a rotated signed prekey: initial messages addressed to it are accepted this long. */
@@ -163,8 +166,9 @@ export function generatePrekeys(identity: DeviceIdentitySecrets, opts: { oneTime
   const rand = opts.rand ?? randomBytes;
   const count = opts.oneTimeCount ?? 20;
   const spkPriv = rand(32);
-  const pqspk = ml_kem768.keygen(rand(64));
-  const store: PrekeyStore = { spk: { id: "spk-" + bytesToHex(rand(8)), priv: toB64(spkPriv) }, pqspk: { id: "pqspk-" + bytesToHex(rand(8)), dk: toB64(pqspk.secretKey) }, opks: {}, pqopks: {}, seenInitial: [] };
+  const pqspkSeed = rand(64);
+  const pqspk = ml_kem768.keygen(pqspkSeed);
+  const store: PrekeyStore = { spk: { id: "spk-" + bytesToHex(rand(8)), priv: toB64(spkPriv) }, pqspk: { id: "pqspk-" + bytesToHex(rand(8)), dk: toB64(pqspk.secretKey), seed: toB64(pqspkSeed) }, opks: {}, pqopks: {}, pqSeeds: {}, seenInitial: [] };
   const opkPublic: SignedPrekey[] = [];
   const pqopkPublic: SignedPrekey[] = [];
   for (let i = 0; i < count; i++) {
@@ -172,9 +176,11 @@ export function generatePrekeys(identity: DeviceIdentitySecrets, opts: { oneTime
     const opkId = "opk-" + bytesToHex(rand(8));
     store.opks[opkId] = toB64(opkPriv);
     opkPublic.push(signPrekey(identity, "x25519-one-time", opkId, x25519.getPublicKey(opkPriv)));
-    const pq = ml_kem768.keygen(rand(64));
+    const pqSeed = rand(64);
+    const pq = ml_kem768.keygen(pqSeed);
     const pqId = "pqopk-" + bytesToHex(rand(8));
     store.pqopks[pqId] = toB64(pq.secretKey);
+    (store.pqSeeds ||= {})[pqId] = toB64(pqSeed);
     pqopkPublic.push(signPrekey(identity, "mlkem768-one-time", pqId, pq.publicKey));
   }
   const protocols = opts.protocols ?? [...DEFAULT_PROTOCOLS];
@@ -216,12 +222,13 @@ export function rotateSignedPrekeys(identity: DeviceIdentitySecrets, input: Prek
   const store: PrekeyStore = JSON.parse(JSON.stringify(input));
   const retired = store.retired ?? { spks: [], pqspks: [] };
   retired.spks.push({ id: store.spk.id, priv: store.spk.priv, retiredAt: now.toISOString() });
-  retired.pqspks.push({ id: store.pqspk.id, dk: store.pqspk.dk, retiredAt: now.toISOString() });
+  retired.pqspks.push({ id: store.pqspk.id, dk: store.pqspk.dk, ...(store.pqspk.seed ? { seed: store.pqspk.seed } : {}), retiredAt: now.toISOString() });
   store.retired = retired;
   const spkPriv = rand(32);
-  const pq = ml_kem768.keygen(rand(64));
+  const pqSeed = rand(64);
+  const pq = ml_kem768.keygen(pqSeed);
   store.spk = { id: "spk-" + bytesToHex(rand(8)), priv: toB64(spkPriv), createdAt: now.toISOString() };
-  store.pqspk = { id: "pqspk-" + bytesToHex(rand(8)), dk: toB64(pq.secretKey), createdAt: now.toISOString() };
+  store.pqspk = { id: "pqspk-" + bytesToHex(rand(8)), dk: toB64(pq.secretKey), seed: toB64(pqSeed), createdAt: now.toISOString() };
   return {
     store: pruneRetiredPrekeys(store, now, opts.graceMs),
     spk: signPrekey(identity, "x25519-signed", store.spk.id, x25519.getPublicKey(spkPriv)),
@@ -253,9 +260,11 @@ export function addOneTimePrekeys(identity: DeviceIdentitySecrets, input: Prekey
     const opkId = "opk-" + bytesToHex(rand(8));
     store.opks[opkId] = toB64(opkPriv);
     opks.push(signPrekey(identity, "x25519-one-time", opkId, x25519.getPublicKey(opkPriv)));
-    const pq = ml_kem768.keygen(rand(64));
+    const pqSeed = rand(64);
+    const pq = ml_kem768.keygen(pqSeed);
     const pqId = "pqopk-" + bytesToHex(rand(8));
     store.pqopks[pqId] = toB64(pq.secretKey);
+    (store.pqSeeds ||= {})[pqId] = toB64(pqSeed);
     pqopks.push(signPrekey(identity, "mlkem768-one-time", pqId, pq.publicKey));
   }
   return { store, opks, pqopks };
@@ -285,9 +294,11 @@ export async function addOneTimePrekeysAsync(identity: DeviceIdentitySecrets, in
     const opkPriv = rand(32);
     const opkId = "opk-" + bytesToHex(rand(8));
     store.opks[opkId] = toB64(opkPriv);
-    const pq = await provider.mlKem768Keygen(rand(64));
+    const pqSeed = rand(64);
+    const pq = await provider.mlKem768Keygen(pqSeed);
     const pqId = "pqopk-" + bytesToHex(rand(8));
     store.pqopks[pqId] = toB64(pq.secretKey);
+    (store.pqSeeds ||= {})[pqId] = toB64(pqSeed);
     const [o, q] = await Promise.all([signAsync("x25519-one-time", opkId, x25519.getPublicKey(opkPriv)), signAsync("mlkem768-one-time", pqId, pq.publicKey)]);
     opks.push(o);
     pqopks.push(q);
@@ -457,6 +468,7 @@ export function respond(params: {
     if (!k) throw new PqxdhError("pqopk_used");
     dk = fromB64(k);
     delete store.pqopks[m.pqpkId];
+    if (store.pqSeeds) delete store.pqSeeds[m.pqpkId];
   } else {
     const pqEntry = m.pqpkId === store.pqspk.id ? store.pqspk : store.retired?.pqspks.find((k) => k.id === m.pqpkId);
     if (!pqEntry) throw new PqxdhError("unknown_pqspk");
@@ -471,6 +483,168 @@ export function respond(params: {
   if (ct.length !== 1088) throw new PqxdhError("pqct_length");
   const ss = ml_kem768.decapsulate(ct, dk);
   const { skEc, skPq } = deriveSk(dhs, ss);
+  const ad = sessionAd(m.initiator, me);
+  const state = initResponder({ skEc, skPq, ratchetKeyPair: { pub: x25519.getPublicKey(spkPriv), priv: spkPriv }, ad, pqEpochInterval: params.pqEpochInterval });
+  const opened = decrypt(state, m.first, params.rand);
+  if (lastResortOnly) {
+    store.seenInitial.push(digest);
+    while (store.seenInitial.length > MAX_SEEN_INITIAL) store.seenInitial.shift();
+  }
+  return { state: opened.state, store, plaintext: opened.plaintext };
+}
+
+// --- Asynchronous session setup (native provider) -------------------------------------------
+/*
+ * initiateAsync / respondAsync run the SAME protocol as initiate / respond (same checks, same
+ * transcript, same KDF, same wire format) with the expensive primitives on the registered
+ * async provider (crypto-provider.ts): every ML-DSA-65 verification and signature, ML-KEM-768
+ * encapsulation, and ML-KEM-768 decapsulation when the prekey seed (FIPS 203) is stored.
+ * Ed25519 and X25519 stay on Noble (sub-millisecond). Interoperable with the sync functions in
+ * both directions (test/pqxdh-async.test.mjs). Intermediate secrets are zeroed after use.
+ */
+async function verifyHybridAsync(context: string, fields: Record<string, unknown>, signature: { ed25519?: string; mlDsa?: string } | undefined, identity: PublicIdentity): Promise<boolean> {
+  if (!signature?.ed25519 || !signature?.mlDsa) return false;
+  const message = hybridSigningInput(context, fields);
+  try {
+    if (!ed25519.verify(fromB64(signature.ed25519), message, fromB64(identity.ed25519_public_key))) return false;
+  } catch {
+    return false;
+  }
+  return pqProvider().mlDsa65Verify(fromB64(identity.ml_dsa_public_key), message, fromB64(signature.mlDsa));
+}
+
+async function signHybridAsync(context: string, fields: Record<string, unknown>, self: DeviceIdentitySecrets) {
+  const message = hybridSigningInput(context, fields);
+  const keys = signingKeysOf(self);
+  const mlDsa = await pqProvider().mlDsa65Sign(fromB64(self.mlDsaSeed), message);
+  return { ed25519: toB64(ed25519.sign(message, keys.ed25519PrivateKey)), mlDsa: toB64(mlDsa) };
+}
+
+const prekeyFields = (identity: PublicIdentity, prekey: SignedPrekey, kind: SignedPrekey["kind"]) =>
+  ({ v: PQXDH_PROTOCOL, kind, id: prekey.id, pub: prekey.pub, userId: identity.userId, deviceId: identity.deviceId });
+async function verifyPrekeyAsync(identity: PublicIdentity, prekey: SignedPrekey | undefined, kind: SignedPrekey["kind"]) {
+  if (!prekey || prekey.kind !== kind) return false;
+  return verifyHybridAsync(SIGN_CONTEXT, prekeyFields(identity, prekey, kind), prekey.signature as never, identity);
+}
+
+export async function initiateAsync(params: Parameters<typeof initiate>[0]): Promise<ReturnType<typeof initiate>> {
+  const rand = params.rand ?? randomBytes;
+  const b = params.bundle;
+  if (!b || b.v !== PQXDH_PROTOCOL) throw new PqxdhError("bundle_version");
+  const exp = params.expectedResponder;
+  if (b.identity.ik !== exp.ik || b.identity.ed25519_public_key !== exp.ed25519_public_key || b.identity.ml_dsa_public_key !== exp.ml_dsa_public_key || b.identity.userId !== exp.userId || b.identity.deviceId !== exp.deviceId) {
+    throw new PqxdhError("identity_mismatch", "The bundle identity is not the expected one (possible key substitution).");
+  }
+  const caps = b.capabilities;
+  const [idOk, spkOk, pqspkOk, capsOk, opkOk, pqopkOk] = await Promise.all([
+    verifyPublicIdentityAsync(b.identity),
+    verifyPrekeyAsync(b.identity, b.spk, "x25519-signed"),
+    verifyPrekeyAsync(b.identity, b.pqspk, "mlkem768-signed"),
+    caps && Array.isArray(caps.protocols)
+      ? verifyHybridAsync(`${PQXDH_PROTOCOL}/capabilities`, { protocols: caps.protocols, userId: b.identity.userId, deviceId: b.identity.deviceId }, caps.signature as never, b.identity)
+      : Promise.resolve(false),
+    b.opk ? verifyPrekeyAsync(b.identity, b.opk, "x25519-one-time") : Promise.resolve(false),
+    b.pqopk ? verifyPrekeyAsync(b.identity, b.pqopk, "mlkem768-one-time") : Promise.resolve(false),
+  ]);
+  if (!idOk) throw new PqxdhError("identity_binding");
+  if (!spkOk) throw new PqxdhError("spk_signature");
+  if (!pqspkOk) throw new PqxdhError("pqspk_signature");
+  if (!capsOk || !caps!.protocols.includes(PQXDH_PROTOCOL)) throw new PqxdhError("capabilities");
+  if (b.opk && !opkOk) throw new PqxdhError("opk_signature");
+  if (b.pqopk && !pqopkOk) throw new PqxdhError("pqopk_signature");
+  const useOpk = b.opk && opkOk ? b.opk : undefined;
+  const pqpk = b.pqopk && pqopkOk ? b.pqopk : b.pqspk;
+
+  const ikA = fromB64(params.self.ikPriv);
+  const ekPriv = rand(32);
+  const ekPub = x25519.getPublicKey(ekPriv);
+  const spkB = fromB64(b.spk.pub);
+  const dhs = [x25519.getSharedSecret(ikA, spkB), x25519.getSharedSecret(ekPriv, fromB64(b.identity.ik)), x25519.getSharedSecret(ekPriv, spkB)];
+  if (useOpk) dhs.push(x25519.getSharedSecret(ekPriv, fromB64(useOpk.pub)));
+  const provider = pqProvider();
+  const { cipherText, sharedSecret } = provider.mlKem768Encapsulate ? await provider.mlKem768Encapsulate(fromB64(pqpk.pub)) : ml_kem768.encapsulate(fromB64(pqpk.pub), rand(32));
+  const { skEc, skPq } = deriveSk(dhs, sharedSecret);
+  dhs.forEach((d) => d.fill(0));
+  sharedSecret.fill(0);
+  ekPriv.fill(0);
+  const me = publicIdentity(params.self);
+  const ad = sessionAd(me, b.identity);
+  let state = initInitiator({ skEc, skPq, responderRatchetPub: spkB, ad, rand, pqEpochInterval: params.pqEpochInterval });
+  const first = encrypt(state, params.plaintext, rand);
+  state = first.state;
+  const unsigned = {
+    v: PQXDH_PROTOCOL,
+    initiator: me,
+    responder: { userId: b.identity.userId, deviceId: b.identity.deviceId, ik: b.identity.ik },
+    ek: toB64(ekPub),
+    spkId: b.spk.id,
+    ...(useOpk ? { opkId: useOpk.id } : {}),
+    pqpkId: pqpk.id,
+    pqpkKind: pqpk.kind as InitialMessage["pqpkKind"],
+    pqct: toB64(cipherText),
+    first: first.message,
+  };
+  return { state, message: { ...unsigned, signature: (await signHybridAsync(INIT_CONTEXT, unsigned, params.self)) as InitialMessage["signature"] } };
+}
+
+export async function respondAsync(params: Parameters<typeof respond>[0]): Promise<ReturnType<typeof respond>> {
+  const m = params.message;
+  if (!m || m.v !== PQXDH_PROTOCOL) throw new PqxdhError("message_version");
+  const me = publicIdentity(params.self);
+  if (m.responder?.ik !== me.ik || m.responder.userId !== me.userId || m.responder.deviceId !== me.deviceId) throw new PqxdhError("wrong_recipient");
+  const exp = params.expectedInitiator;
+  if (m.initiator.ik !== exp.ik || m.initiator.ed25519_public_key !== exp.ed25519_public_key || m.initiator.ml_dsa_public_key !== exp.ml_dsa_public_key || m.initiator.userId !== exp.userId || m.initiator.deviceId !== exp.deviceId) {
+    throw new PqxdhError("identity_mismatch", "The initiator is not the expected identity.");
+  }
+  const { signature, ...unsigned } = m;
+  const [idOk, sigOk] = await Promise.all([
+    verifyPublicIdentityAsync(m.initiator),
+    signature ? verifyHybridAsync(INIT_CONTEXT, unsigned, signature as never, m.initiator) : Promise.resolve(false),
+  ]);
+  if (!idOk) throw new PqxdhError("identity_binding");
+  if (!sigOk) throw new PqxdhError("initiator_signature");
+  const store: PrekeyStore = params.now ? pruneRetiredPrekeys(params.store, params.now, params.graceMs) : JSON.parse(JSON.stringify(params.store));
+  const spkEntry = m.spkId === store.spk.id ? store.spk : store.retired?.spks.find((k) => k.id === m.spkId);
+  if (!spkEntry) throw new PqxdhError("unknown_spk", "Signed prekey unknown or expired.");
+  const digest = `${m.spkId}|${bytesToHex(sha256(canonicalBytes(unsigned)))}`;
+  const lastResortOnly = !m.opkId && m.pqpkKind === "mlkem768-signed";
+  if (lastResortOnly && store.seenInitial.includes(digest)) throw new PqxdhError("replay", "Initial message replayed.");
+  let opkPriv: Uint8Array | undefined;
+  if (m.opkId) {
+    const k = store.opks[m.opkId];
+    if (!k) throw new PqxdhError("opk_used", "One-time prekey unknown or already used (replay).");
+    opkPriv = fromB64(k);
+    delete store.opks[m.opkId];
+  }
+  let dk: Uint8Array;
+  let seed: string | undefined;
+  if (m.pqpkKind === "mlkem768-one-time") {
+    const k = store.pqopks[m.pqpkId];
+    if (!k) throw new PqxdhError("pqopk_used");
+    dk = fromB64(k);
+    seed = store.pqSeeds?.[m.pqpkId];
+    delete store.pqopks[m.pqpkId];
+    if (store.pqSeeds) delete store.pqSeeds[m.pqpkId];
+  } else {
+    const pqEntry = m.pqpkId === store.pqspk.id ? store.pqspk : store.retired?.pqspks.find((k) => k.id === m.pqpkId);
+    if (!pqEntry) throw new PqxdhError("unknown_pqspk");
+    dk = fromB64(pqEntry.dk);
+    seed = pqEntry.seed;
+  }
+  const ikB = fromB64(params.self.ikPriv);
+  const spkPriv = fromB64(spkEntry.priv);
+  const ekA = fromB64(m.ek);
+  const dhs = [x25519.getSharedSecret(spkPriv, fromB64(m.initiator.ik)), x25519.getSharedSecret(ikB, ekA), x25519.getSharedSecret(spkPriv, ekA)];
+  if (opkPriv) dhs.push(x25519.getSharedSecret(opkPriv, ekA));
+  const ct = fromB64(m.pqct);
+  if (ct.length !== 1088) throw new PqxdhError("pqct_length");
+  const provider = pqProvider();
+  const ss = seed && provider.mlKem768DecapsulateSeed ? await provider.mlKem768DecapsulateSeed(fromB64(seed), ct) : ml_kem768.decapsulate(ct, dk);
+  const { skEc, skPq } = deriveSk(dhs, ss);
+  dhs.forEach((d) => d.fill(0));
+  ss.fill(0);
+  opkPriv?.fill(0);
+  dk.fill(0);
   const ad = sessionAd(m.initiator, me);
   const state = initResponder({ skEc, skPq, ratchetKeyPair: { pub: x25519.getPublicKey(spkPriv), priv: spkPriv }, ad, pqEpochInterval: params.pqEpochInterval });
   const opened = decrypt(state, m.first, params.rand);

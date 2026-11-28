@@ -1,6 +1,6 @@
 {
   "name": "@sentient012/security",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "The cryptographic core of the Sentient app and Sentient Business Terminal: post-quantum (X25519 + ML-KEM-768) key agreement and ratcheting, signed device lists, identity verification, group sender keys, Business Terminal rosters, authenticated post-quantum calls, key transparency and two-key recovery, plus the formats used to interoperate with earlier Sentient releases.",
   "license": "Apache-2.0",
   "author": "Sentient",
@@ -137,6 +137,10 @@
     "./session/sealed-sender": {
       "types": "./dist/experimental/sealed-sender.d.ts",
       "default": "./dist/experimental/sealed-sender.js"
+    },
+    "./session/franking": {
+      "types": "./dist/experimental/franking.d.ts",
+      "default": "./dist/experimental/franking.js"
     },
     "./session/witness": {
       "types": "./dist/experimental/witness.d.ts",
