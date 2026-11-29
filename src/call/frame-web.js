@@ -104,7 +104,7 @@ export function createFrameCryptoSession() {
     /** Automatic rekeying (call/rekey): frame key per key index; senders use sendIndex. Empty = index 0 uses `key`. */
     ring: new Map(),
     sendIndex: 0,
-    stats: { encrypted: 0, decrypted: 0, dropped: 0, passthrough: 0, heldForKey: 0 },
+    stats: { encrypted: 0, decrypted: 0, dropped: 0, passthrough: 0, heldForKey: 0, withheld: 0 },
   };
 }
 
@@ -145,8 +145,9 @@ export function createSessionFrameTransformer(operation, session, onEvent) {
     if (operation === "encrypt") {
       const key = session.key ? sendKey(session) : null;
       if (!key || !session.encrypting) {
-        controller.enqueue(encodedFrame);
-        count("passthrough");
+        // 0.7.0 (PMA-05): nothing leaves before the authenticated post-quantum key is active. The frame is
+        // WITHHELD (never sent as plain DTLS-SRTP media); the call is ended if the key never arrives.
+        count("withheld");
         return;
       }
       encodedFrame.data = (await encryptFrame(key, data, { keyIndex: session.sendIndex })).buffer;
@@ -155,12 +156,9 @@ export function createSessionFrameTransformer(operation, session, onEvent) {
       return;
     }
     if (!session.key) {
-      if (session.expectSealed && looksLikeSealedFrame(data)) {
-        count("heldForKey");
-        return;
-      }
-      controller.enqueue(encodedFrame);
-      count("passthrough");
+      // No key yet: nothing is decoded or presented (sealed or not), so unprotected media is never played as if
+      // it were post-quantum protected.
+      count(session.expectSealed && looksLikeSealedFrame(data) ? "heldForKey" : "withheld");
       return;
     }
     const ringed = receiveKey(session, data);
@@ -185,8 +183,7 @@ export function createSessionFrameTransformer(operation, session, onEvent) {
 
 /**
  * Single-key transform kept for callers that only need "key or no key":
- * before a key is installed frames pass through untouched (the call is still
- * DTLS-SRTP protected); once installed, outgoing frames are encrypted and
+ * before a key is installed frames are WITHHELD (0.7.0: never passed through); once installed, outgoing frames are encrypted and
  * incoming frames that do not authenticate are DROPPED - there is no
  * plaintext fallback after the key exists.
  */
@@ -194,7 +191,7 @@ export function createFrameTransformer(operation, getKey, onStats) {
   return async (encodedFrame, controller) => {
     const key = getKey();
     if (!key) {
-      controller.enqueue(encodedFrame);
+      onStats?.("withheld"); // 0.7.0: no plaintext pass-through before a key
       return;
     }
     const data = new Uint8Array(encodedFrame.data);

@@ -161,7 +161,7 @@ test("call rekey lives in the library; Terminal key ring decrypts both epochs du
   assert.equal(typeof R.CallRekeyer, "function");
   const base = rnd(32);
   const k0 = await F.deriveFrameKey(base);
-  const k1raw = R.nextEpochKey(base, "call-1", 1);
+  const k1raw = R.nextEpochKey(base, "call-1", 1, rnd(32), rnd(32), "transcript");
   const k1 = await F.deriveFrameKey(k1raw);
   const sender = F.createFrameCryptoSession(), receiver = F.createFrameCryptoSession();
   for (const s of [sender, receiver]) { s.key = k0; s.encrypting = true; F.installRingKey(s, 0, k0); }

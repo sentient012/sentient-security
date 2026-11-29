@@ -19,6 +19,16 @@ import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 import { x25519 } from "@noble/curves/ed25519.js";
 import { bytesToHex, randomBytes, utf8ToBytes } from "@noble/hashes/utils.js";
+import { hmac } from "@noble/hashes/hmac.js";
+import { sha256 } from "@noble/hashes/sha2.js";
+
+/**
+ * Opaque cache handles (PMA-09): native key objects are cached under HMAC(process-random salt, seed),
+ * never under the seed or a stable digest of it. The salt never leaves this process, so a handle reveals
+ * nothing about the key and cannot be matched across processes or logs.
+ */
+const HANDLE_SALT = randomBytes(32);
+const handleOf = (seed: Uint8Array) => bytesToHex(hmac(sha256, HANDLE_SALT, seed)).slice(0, 32);
 
 export type KeyPair = { publicKey: Uint8Array; secretKey: Uint8Array };
 export type AsyncPqProvider = {
@@ -97,7 +107,7 @@ export function webCryptoPqProvider(subtle: any, name = "webcrypto"): AsyncPqPro
     return Uint8Array.from(b, (c) => c.charCodeAt(0));
   };
   const signKey = (seed: Uint8Array) => {
-    const id = bytesToHex(seed);
+    const id = handleOf(seed);
     let k = signKeys.get(id);
     if (!k) {
       k = subtle.importKey("raw-seed", seed, alg, false, ["sign"]);
@@ -109,7 +119,7 @@ export function webCryptoPqProvider(subtle: any, name = "webcrypto"): AsyncPqPro
   const kem = { name: "ML-KEM-768" };
   const decapKeys = new Map<string, Promise<any>>();
   const decapKey = (seed: Uint8Array) => {
-    const id = bytesToHex(seed);
+    const id = handleOf(seed);
     let k = decapKeys.get(id);
     if (!k) {
       k = subtle.importKey("raw-seed", seed, kem, false, ["decapsulateBits"]);
@@ -159,7 +169,7 @@ export function webCryptoPqProvider(subtle: any, name = "webcrypto"): AsyncPqPro
     },
     mlKem768DecapsulateSeed: async (seed, cipherText) => new Uint8Array(await subtle.decapsulateBits(kem, await decapKey(seed), cipherText)),
     mlDsa65PublicKey: (seed) => {
-      const id = bytesToHex(seed);
+      const id = handleOf(seed);
       let p = publicKeys.get(id);
       if (!p) {
         p = (async () => {
@@ -184,7 +194,16 @@ export function webCryptoPqProvider(subtle: any, name = "webcrypto"): AsyncPqPro
 }
 
 let active: AsyncPqProvider = noblePqProvider;
+let lastRejection: string | null = null;
 export const pqProvider = () => active;
+/**
+ * Observable provider state (no secrets): which implementation runs the expensive operations and, if a
+ * native provider was refused, why. "noble" is a conformant software implementation of the SAME algorithms
+ * (not a cryptographic downgrade), but it runs on the JavaScript thread and keeps keys in JS memory.
+ */
+export function pqProviderStatus(): { active: string; native: boolean; rejected: string | null } {
+  return { active: active.name, native: active !== noblePqProvider, rejected: lastRejection };
+}
 
 /** Known-answer conformance against Noble; null when the provider conforms, else the reason. */
 export async function checkProvider(candidate: AsyncPqProvider): Promise<string | null> {
@@ -238,7 +257,11 @@ export async function checkProvider(candidate: AsyncPqProvider): Promise<string 
 /** Registers a provider after the conformance check. Returns the active provider's name. */
 export async function registerPqProvider(candidate: AsyncPqProvider): Promise<{ active: string; rejected?: string }> {
   const problem = await checkProvider(candidate);
-  if (problem) return { active: active.name, rejected: problem };
+  if (problem) {
+    lastRejection = problem;
+    return { active: active.name, rejected: problem };
+  }
+  lastRejection = null;
   active = candidate;
   return { active: candidate.name };
 }

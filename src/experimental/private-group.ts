@@ -209,7 +209,13 @@ export type Tier = "standard" | "u13";
 export type Entry = { pub: HybridPublic; role: Role; record: string; pending: boolean; tier: Tier; sponsor: string | null; sponsorUntil: string | null };
 /** Longest sponsorship a guardian may grant or renew at once. */
 export const MAX_SPONSORSHIP_MS = 31 * 24 * 3600_000;
-export type GroupState = { groupId: string; version: number; hash: string; members: Record<string, Entry>; attributes: Record<string, string>; dissolved: boolean };
+/**
+ * keyEpoch: the STATE KEY epoch. Records and attributes are encrypted under the state key of the current
+ * epoch (epoch 0: the master key). A removal is followed, in the same change, by a "rekey" that re-encrypts
+ * every record and attribute under a fresh random state key, sent end to end only to the remaining members:
+ * a removed member's master key opens nothing written afterwards.
+ */
+export type GroupState = { groupId: string; version: number; hash: string; members: Record<string, Entry>; attributes: Record<string, string>; dissolved: boolean; keyEpoch: number };
 export type ChangeOp =
   | { op: "invite"; member: string; pub: HybridPublic; record: string; role: Role }
   | { op: "revoke"; member: string }
@@ -221,7 +227,8 @@ export type ChangeOp =
   | { op: "leave" }
   | { op: "record"; record: string }
   | { op: "attribute"; field: string; value: string | null }
-  | { op: "dissolve" };
+  | { op: "dissolve" }
+  | { op: "rekey"; keyEpoch: number; keyCheck: string; records: Record<string, string>; attributes: Record<string, string> };
 export type SignedChange = {
   v: typeof PRIVATE_GROUP_PROTOCOL;
   groupId: string;
@@ -239,7 +246,7 @@ export type SignedChange = {
 const FIELD = /^[a-z][a-z0-9_]{0,31}$/;
 const MEMBER = /^[0-9a-f]{32}$/;
 function stateHash(s: Omit<GroupState, "hash">): string {
-  return bytesToHex(sha256(utf8ToBytes(canonicalize({ v: PRIVATE_GROUP_PROTOCOL, groupId: s.groupId, version: s.version, members: s.members, attributes: s.attributes, dissolved: s.dissolved }))));
+  return bytesToHex(sha256(utf8ToBytes(canonicalize({ v: PRIVATE_GROUP_PROTOCOL, groupId: s.groupId, version: s.version, members: s.members, attributes: s.attributes, dissolved: s.dissolved, keyEpoch: s.keyEpoch ?? 0 }))));
 }
 const changeBody = (c: Omit<SignedChange, "signature" | "proofs">) => ({ v: c.v, groupId: c.groupId, version: c.version, prevHash: c.prevHash, actor: c.actor, at: c.at, ops: c.ops });
 const possessionBody = (groupId: string, member: string, change: Omit<SignedChange, "signature" | "proofs">) => ({ v: PRIVATE_GROUP_PROTOCOL, groupId, member, change: changeBody(change) });
@@ -251,7 +258,7 @@ export function genesisState(params: { master: string; creator: MemberKeys; reco
   const id = memberIdOf(params.creator.publicKey);
   const attributes = { ...(params.attributes || {}) };
   for (const [k, v] of Object.entries(attributes)) if (!FIELD.test(k) || typeof v !== "string" || v.length > MAX_ATTRIBUTE) throw fail("attribute");
-  const base = { groupId, version: 0, members: { [id]: { pub: params.creator.publicKey, role: "admin" as Role, record: params.record, pending: false, tier: "standard" as Tier, sponsor: null, sponsorUntil: null } }, attributes, dissolved: false };
+  const base = { groupId, version: 0, members: { [id]: { pub: params.creator.publicKey, role: "admin" as Role, record: params.record, pending: false, tier: "standard" as Tier, sponsor: null, sponsorUntil: null } }, attributes, dissolved: false, keyEpoch: 0 };
   return { ...base, hash: stateHash(base) };
 }
 /** Server and clients: a genesis state presented for creation is well-formed and self-consistent. */
@@ -262,7 +269,8 @@ export function checkGenesis(s: GroupState): GroupState {
   checkPublic(e.pub);
   if (memberIdOf(e.pub) !== ids[0] || e.role !== "admin" || e.pending || e.tier !== "standard" || e.sponsor !== null || e.sponsorUntil !== null || typeof e.record !== "string" || e.record.length > MAX_RECORD) throw fail("genesis");
   for (const [k, v] of Object.entries(s.attributes || {})) if (!FIELD.test(k) || typeof v !== "string" || v.length > MAX_ATTRIBUTE) throw fail("genesis");
-  const base = { groupId: s.groupId, version: 0, members: s.members, attributes: s.attributes || {}, dissolved: false };
+  if ((s.keyEpoch ?? 0) !== 0) throw fail("genesis");
+  const base = { groupId: s.groupId, version: 0, members: s.members, attributes: s.attributes || {}, dissolved: false, keyEpoch: 0 };
   if (stateHash(base) !== s.hash) throw fail("genesis_hash");
   return { ...base, hash: s.hash };
 }
@@ -328,6 +336,8 @@ function applyWith(state: GroupState, raw: unknown, verify: Verify): { state: Gr
   const removed: string[] = [];
   const added: string[] = [];
   let dissolved = false;
+  let keyEpoch = s.keyEpoch ?? 0;
+  let rekeyed = false;
   const isAdmin = actor.role === "admin" && !actor.pending;
   const inviteOnly = (o: ChangeOp) => o.op === "accept" || o.op === "decline";
   if (actor.pending && !c.ops.every(inviteOnly)) throw fail("invitation_only");
@@ -411,6 +421,24 @@ function applyWith(state: GroupState, raw: unknown, verify: Verify): { state: Gr
         else attributes[op.field] = op.value;
         break;
       }
+      case "rekey": {
+        if (!isAdmin) throw fail("not_admin");
+        if (op.keyEpoch !== keyEpoch + 1 || !/^[0-9a-f]{64}$/.test(String(op.keyCheck))) throw fail("rekey");
+        const ids = Object.keys(members).sort();
+        const given = Object.keys(op.records || {}).sort();
+        if (ids.length !== given.length || ids.some((id, i) => id !== given[i])) throw fail("rekey_records", "Every entry must be re-encrypted.");
+        for (const id of ids) {
+          if (typeof op.records[id] !== "string" || op.records[id].length > MAX_RECORD) throw fail("record");
+          members[id].record = op.records[id];
+        }
+        const attrs = op.attributes || {};
+        for (const [k, v] of Object.entries(attrs)) if (!FIELD.test(k) || typeof v !== "string" || v.length > MAX_ATTRIBUTE) throw fail("attribute");
+        for (const k of Object.keys(attributes)) delete attributes[k];
+        Object.assign(attributes, attrs);
+        keyEpoch = op.keyEpoch;
+        rekeyed = true;
+        break;
+      }
       case "dissolve":
         if (!isAdmin) throw fail("not_admin");
         dissolved = true;
@@ -423,7 +451,10 @@ function applyWith(state: GroupState, raw: unknown, verify: Verify): { state: Gr
   if (Object.keys(members).length > MAX_MEMBERS) throw fail("too_many_members");
   if (!dissolved && live.length && !live.some((e) => e.role === "admin")) throw fail("no_admin", "A group must keep an administrator.");
   if (!live.length) dissolved = true; // the last member left
-  const base = { groupId: s.groupId, version: c.version, members, attributes, dissolved };
+  // An administrator's removal must rotate the state key in the same change. A member leaving (and dependents
+  // leaving with it) is followed by a rekey from an administrator's device (the leaver must not pick the key).
+  if (c.ops.some((o) => o.op === "remove") && !rekeyed && !dissolved && live.length) throw fail("rekey_required", "A removal must rotate the state key in the same change.");
+  const base = { groupId: s.groupId, version: c.version, members, attributes, dissolved, keyEpoch };
   return { state: { ...base, hash: stateHash(base) }, removed, added };
 }
 
@@ -467,6 +498,34 @@ export async function applyChangeAsync(state: GroupState, change: unknown): Prom
     const v = verdicts.get(verifyKey(ctx, body, sig, pub));
     return v === undefined ? verifySync(ctx, body, sig, pub) : v;
   });
+}
+
+/** A fresh state key and its public check value (a member compares the key it received with the check). */
+export function newStateKey(rand: RandomSource = randomBytes): { key: string; check: string } {
+  const key = toB64(rand(32));
+  return { key, check: stateKeyCheck(key) };
+}
+export function stateKeyCheck(key: string): string {
+  return bytesToHex(hkdf(sha256, fromB64(key), undefined, utf8ToBytes(`${PRIVATE_GROUP_PROTOCOL}/state-key-check`), 32));
+}
+/**
+ * Builds the "rekey" op: every entry's record and every attribute re-encrypted under `next` (decrypted with
+ * `current`). Entries whose record cannot be opened are re-encrypted as empty records (they stay listed).
+ */
+export function rekeyOp(params: { state: GroupState; current: string; next: { key: string; check: string }; drop?: string[]; rand?: RandomSource }): Extract<ChangeOp, { op: "rekey" }> {
+  const rand = params.rand ?? randomBytes;
+  const records: Record<string, string> = {};
+  for (const [id, e] of Object.entries(params.state.members)) {
+    if (params.drop?.includes(id)) continue;
+    let rec: MemberRecord = {};
+    try { rec = decryptRecord(params.current, id, e.record); } catch { rec = {}; }
+    records[id] = encryptRecord(params.next.key, id, rec, rand);
+  }
+  const attributes: Record<string, string> = {};
+  for (const [field, ct] of Object.entries(params.state.attributes)) {
+    try { attributes[field] = encryptGroupAttribute(params.next.key, field, decryptGroupAttribute(params.current, field, ct), rand); } catch { /* unreadable: dropped */ }
+  }
+  return { op: "rekey", keyEpoch: (params.state.keyEpoch ?? 0) + 1, keyCheck: params.next.check, records, attributes };
 }
 
 /** Every membership change starts a new sender-key epoch (least-privilege history in both directions). */

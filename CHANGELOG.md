@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.7.0
+
+Wire-format changes (no compatibility with 0.6.0 for these protocols; history stays readable where noted).
+
+- `session/franking` v2 ("sentient-franking-v2"): Hecate-style franking. A moderator-signed token binds an
+  ephemeral hybrid key to the sender (encrypted to the moderator); messages are signed with the ephemeral key,
+  never the identity key. Recipients verify against the pinned moderator key; the moderator opens the holder
+  only when a message is reported. Boundaries: deniable towards ordinary third parties; NOT deniable towards the
+  moderator or anyone colluding with it; a moderator key compromise allows forged reports; a sender that hands
+  over its ephemeral secret lets others write as it. v1 (identity-signed, transferable) is removed.
+- `session/anon-token` (new): RFC 9497 VOPRF (ristretto255-SHA512) Privacy-Pass-style tokens with public
+  metadata binding and per-(purpose, epoch) derived issuer keys pinned by clients. Bearer tokens: an eligible
+  holder can deliberately pass them on (stated in the module); not post-quantum unforgeable.
+- `session/private-group` v2: pseudonymous per-join member keys (Ed25519 + ML-DSA-65), administrator-signed state
+  chain validated identically by server and clients, administrator-vouched invitations, guardian sponsorship
+  with expiry for under-13 members, signed session-less requests, and STATE-KEY ROTATION: a removal must carry a
+  `rekey` that re-encrypts every record and attribute under a fresh random key distributed only to remaining
+  members. Not zkgroup: the server can link one member key's actions within one group.
+- `session/group-sender-keys` v1 ("sentient-group-sk-v1"): per-chain ephemeral signing keys instead of identity
+  signatures (deniable towards third parties; members still cannot forge each other). v0 is decrypt-only.
+- `session/ratchet`: `encryptAsync` / `decryptAsync` / `initInitiatorAsync` run X25519, ML-KEM key generation,
+  encapsulation and seed-based decapsulation on the registered provider; proposals store only the 64-byte seed;
+  transient secrets are wiped. `session/pqxdh` async setup uses provider X25519.
+- `session/crypto-provider`: X25519 and ML-KEM generation in the provider contract with conformance checks
+  (including low-order rejection), opaque HMAC-salted cache handles (no seed-derived identifiers), and
+  `pqProviderStatus()`.
+- `call/rekey` v2 ("sentient-call-rekey-v2"): fresh X25519 + ML-KEM-768 contributions per epoch, transcript
+  binding, key confirmation both ways, switch-over step, bounded key retention. Post-compromise security against a
+  passive adversary only. v1's hash chain is removed.
+- `call/frame-web`: frames are WITHHELD (never passed through) before a key is installed.
+
 ## 0.4.1
 
 - Documentation: README, THREAT_MODEL, PROTOCOLS, RESEARCHERS, SECURITY and ROADMAP describe how Sentient 4.2.0 uses each module (one-to-one messaging, multi-device, groups, Business Terminal, calls with call keys bound to device identities, key transparency, two-key recovery and encrypted backups) and what lives in the app, Terminal and backend instead. The session protocol specification moved to `docs/session-protocols.md` and now ships in the package, with the call key binding format.
