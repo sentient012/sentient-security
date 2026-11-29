@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.8.0
+
+- `session/anon-credential` (new, "sentient-sac-v1"): holder-bound anonymous credentials. BBS signatures
+  (draft-irtf-cfrg-bbs-signatures-06, BLS12-381-SHA-256) with Blind BBS issuance (draft-kalos-bbs-blind-signatures-03)
+  and per-verifier pseudonyms (draft-kalos-bbs-per-verifier-linkability-00), using @digitalbazaar/bbs-signatures 3.1.0
+  (BSD-3-Clause, vendored unmodified except the RNG shim). The issuer signs attributes it determined (purpose,
+  policy class, context, expiry); the only hidden value is the holder secret, so the VOPRF subject-substitution
+  attack is gone, and a copied credential is useless without the holder secret. Presentations bind one request
+  (audience, scope, digest, nonce, time) and are spent once; pseudonyms are stable per holder within a scope and
+  unlinkable across scopes. NOT provided: prevention of a cooperating eligible holder presenting for someone else
+  (bounded by quotas), post-quantum unforgeability.
+- `session/anon-token`: export removed (bearer tokens retired for policy purposes; source kept for review history).
+- `session/private-group`: `rekeyDue` (committed in the state hash) after leave, decline or revoke; while due, no
+  record, attribute, invitation or admission may be written until an administrator rekeys.
+- `recovery/backup-epochs`: backup heads ("sentient-backup-head-v1"): MAC-authenticated, hash-chained commitments
+  (opaque index, counter, epoch, manifest hash) logged in key transparency; `checkAgainstHead` refuses rollback
+  and substitution and accepts an authentic backup newer than the log (interrupted publication).
+- Tools: `release-manifest.mjs` (CycloneDX SBOM, release manifest, release-consistency check),
+  `kt-witness-node.mjs` (independent witness and monitor, shipped in the package), manual-only signed release
+  workflow (provenance, attestation, reviewed-tarball integrity gate).
+
 ## 0.7.0
 
 Wire-format changes (no compatibility with 0.6.0 for these protocols; history stays readable where noted).

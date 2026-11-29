@@ -144,3 +144,39 @@ header || ciphertext || tag || IV(12) || [12, keyIndex].
 - Recovery key: Crockford base32 of the 160-bit client share plus 20 checksum bits.
 - Passkey wrapper: key = HKDF-SHA-256(PRF output, salt(32),
   "sentient-passkey-e2ee-wrap-v1|credential:<id>").
+
+
+## Holder-bound anonymous credentials (sentient-sac-v1, 0.8.0)
+
+Ciphersuite BLS12-381-SHA-256; API ids of the pseudonym draft ("..._H2G_HM2S_PSEUDONYM_").
+* Issuer key for `kid` = `"<purpose>:<YYYY>q<N>"`: `SK = KeyGen(HMAC-SHA256(issuerMaster, "sentient-sac-v1/issuer/" || kid), key_info = kid)`.
+* `signer_nym_entropy = OS2IP(HMAC(entropyMaster, ".../entropy/1/kid/account") || HMAC(".../entropy/2/...")[0..15]) mod r`.
+* Messages (all disclosed): `["sentient-sac-v1", purpose, policyClass, context, decimal(expiryDay)]`; header
+  `"sentient-sac-v1/" || kid`; committed: holder secret only (`prover_nym`, 48 random bytes mod r).
+* Issuance: client `NymCommit(prover_nym)` -> `commitment_with_proof` (144 bytes, hex); issuer `BlindSignWithNym`;
+  client `BlindVerifyWithNym` against the PINNED key for `kid` and the expected purpose.
+* Presentation: `context_id = "sentient-sac-v1/nym/" || purpose || "/" || scope`; `ph = canonical({v, kid, aud,
+  scope, request, nonce(16 bytes hex), ts(seconds), attributes})`; output `{v, kid, attributes, scope, nonce, ts,
+  proof, pseudonym(48 bytes hex)}`. Verifier: key by `kid` from its own list, purpose, allowed classes, scope,
+  expiry (UTC day), `|now - ts| <= 300 s` (7 days for guardian sponsorship), proof; spent id =
+  `SHA-256("sentient-sac-v1/spent/" || proof)`.
+* Scopes and quotas (server policy): attachments `day:<n>` (upload 400, download 2000 per holder per day); group
+  creation `day:<n>`; admission and sponsorship `group:<id>`. Request digests: `SHA-256(canonical(fields))` with the
+  fields named in sealed-attachment and private-group.
+* Under-13 admission: guardian allowance (tag, 24 h, single use per side); both credentials carry context
+  `groupId|untilDay|tag`, which must be equal at admission.
+
+## Backup heads (sentient-backup-head-v1, 0.8.0)
+
+`K_head = HKDF-SHA256(backupKey, salt "sentient-backup-head-v1", info "head", 32)`;
+`index = hex(HMAC(K_head, "index|" || userId))`; `manifestHash = hex(SHA-256(canonical(manifest incl. mac)))`;
+`prev = hex(SHA-256(canonical(previous head incl. mac)))` or `""`; `mac = b64(HMAC(K_head, canonical({v, index,
+counter, epoch, manifestHash, prev})))`. Logged as KT entry kind `backup_head`, subject `index`, body
+`{account: index, head}`. Restore: latest logged head (witness-verified inclusion) => counter < head: rollback;
+equal counter and different manifest: substitution; greater: accepted and republished.
+
+## Private group state (0.8.0 addition)
+
+`rekeyDue: true` is part of the hashed state only when set (states without it hash as in 0.7.0). Set by a change
+containing `leave`, `decline` or `revoke` that does not also rekey; cleared by `rekey`. While set, changes with
+`record`, `attribute`, `invite` or `accept` ops and no `rekey` are refused (`rekey_due`).
