@@ -8,14 +8,12 @@ import * as X from "../dist/experimental/pqxdh.js";
 import * as R from "../dist/experimental/ratchet.js";
 import * as P from "../dist/experimental/crypto-provider.js";
 
-function session(interval = 2) {
+function session() {
   const alice = X.newDeviceIdentity("alice", "a1");
   const bob = X.newDeviceIdentity("bob", "b1");
   const pre = X.generatePrekeys(bob, { oneTimeCount: 1 });
   const a = X.initiate({ self: alice, bundle: pre.bundle(0), expectedResponder: X.publicIdentity(bob), plaintext: "hello" });
   const b = X.respond({ self: bob, store: pre.store, message: a.message, expectedInitiator: X.publicIdentity(alice) });
-  a.state.pq.interval = interval;
-  b.state.pq.interval = interval;
   return { a: a.state, b: b.state };
 }
 
@@ -25,7 +23,7 @@ async function converse(label, aAsync, bAsync) {
   const enc = async (s, t, isAsync) => (isAsync ? R.encryptAsync(s, t) : R.encrypt(s, t));
   const dec = async (s, m, isAsync) => (isAsync ? R.decryptAsync(s, m) : R.decrypt(s, m));
   let epochSeen = 0;
-  for (let turn = 0; turn < 12; turn++) {
+  for (let turn = 0; turn < 48; turn++) {
     const fromA = turn % 2 === 0;
     const out = [];
     for (let i = 0; i < 3; i++) {
@@ -44,8 +42,8 @@ async function converse(label, aAsync, bAsync) {
     epochSeen = Math.max(epochSeen, a.pq.epoch, b.pq.epoch);
   }
   assert.ok(epochSeen >= 3, `${label}: post-quantum epochs advanced (${epochSeen})`);
-  // New proposals keep the seed only, never the expanded decapsulation key.
-  for (const s of [a, b]) if (s.pq.proposal) assert.ok(s.pq.proposal.seed && !s.pq.proposal.dk);
+  // Proposals keep only the 64-byte seed (never an expanded decapsulation key).
+  for (const s of [a, b]) if (s.pq.out?.kind === "ek") assert.ok(s.pq.out.seed && Buffer.from(s.pq.out.seed, "base64").length === 64);
   // Replay is refused on the async path exactly like the sync path.
   const r = await enc(a, "replay me", aAsync);
   const once = await dec(b, r.message, bAsync);
@@ -64,33 +62,40 @@ test("async ratchet interoperates with the sync ratchet (Noble provider)", async
 
 test("sync and async ratchets produce identical states for identical randomness", async () => {
   P.resetPqProvider();
-  let { a, b } = session(1);
+  let { a, b } = session();
   let seed = 1;
   const rand = (n) => new Uint8Array(n).map(() => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) & 0xff);
   const m1 = R.encrypt(a, "x", rand);
   const s1 = R.decrypt(b, m1.message, rand);
   seed = 1;
   const m2 = await R.encryptAsync(a, "x", rand);
-  assert.deepEqual(m2.message.header.pqEk, m1.message.header.pqEk === undefined ? undefined : m2.message.header.pqEk);
+  assert.equal(m2.message.header.v, "sentient-tr-v1");
   const s2 = await R.decryptAsync(b, m2.message, rand);
   assert.equal(s1.plaintext, s2.plaintext);
 });
 
-test("states written before 0.7.0 (expanded dk proposals) still decrypt", async () => {
+test("retired sentient-tr-v0 states (incl. pre-0.7.0 expanded dk proposals) still DECRYPT but never encrypt", async () => {
   P.resetPqProvider();
-  let { a, b } = session(1);
-  const out = R.encrypt(a, "proposal");
+  const V0 = await import("../dist/experimental/ratchet-v0.js");
+  const skEc = new Uint8Array(32).fill(1), skPq = new Uint8Array(32).fill(2), ad = new Uint8Array([9]);
+  const spkPriv = new Uint8Array(32).fill(3);
+  const { x25519 } = await import("@noble/curves/ed25519.js");
+  let a = V0.initInitiator({ skEc, skPq, ad, responderRatchetPub: x25519.getPublicKey(spkPriv), pqEpochInterval: 1 });
+  let b = V0.initResponder({ skEc, skPq, ad, ratchetKeyPair: { pub: x25519.getPublicKey(spkPriv), priv: spkPriv }, pqEpochInterval: 1 });
+  const out = V0.encrypt(a, "proposal");
   a = out.state;
-  assert.ok(a.pq.proposal);
-  // Rewrite the proposal as a pre-0.7.0 state would hold it.
   const { ml_kem768 } = await import("@noble/post-quantum/ml-kem.js");
   const seed = Buffer.from(a.pq.proposal.seed, "base64");
   a.pq.proposal = { epoch: a.pq.proposal.epoch, ek: a.pq.proposal.ek, dk: Buffer.from(ml_kem768.keygen(seed).secretKey).toString("base64") };
-  b = R.decrypt(b, out.message).state;
-  const back = R.encrypt(b, "answer");
+  const opened1 = R.decrypt(b, out.message);
+  assert.equal(opened1.plaintext, "proposal", "the v1 API decrypts v0 history");
+  b = opened1.state;
+  const back = V0.encrypt(b, "answer");
   const opened = await R.decryptAsync(a, back.message);
   assert.equal(opened.plaintext, "answer");
-  assert.equal(opened.state.pq.proposal, null);
+  assert.ok(R.isRetired(opened.state));
+  assert.throws(() => R.encrypt(opened.state, "new"), (e) => e.code === "retired");
+  await assert.rejects(R.encryptAsync(b, "new"), (e) => e.code === "retired");
 });
 
 test("native WebCrypto provider: X25519 and ML-KEM ratchet steps conform and interoperate", async (t) => {

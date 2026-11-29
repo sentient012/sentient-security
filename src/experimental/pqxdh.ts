@@ -490,7 +490,7 @@ export function respond(params: {
     store.seenInitial.push(digest);
     while (store.seenInitial.length > MAX_SEEN_INITIAL) store.seenInitial.shift();
   }
-  return { state: opened.state, store, plaintext: opened.plaintext };
+  return { state: opened.state as RatchetState, store, plaintext: opened.plaintext };
 }
 
 // --- Asynchronous session setup (native provider) -------------------------------------------
@@ -667,5 +667,5 @@ export async function respondAsync(params: Parameters<typeof respond>[0]): Promi
     store.seenInitial.push(digest);
     while (store.seenInitial.length > MAX_SEEN_INITIAL) store.seenInitial.shift();
   }
-  return { state: opened.state, store, plaintext: opened.plaintext };
+  return { state: opened.state as RatchetState, store, plaintext: opened.plaintext };
 }

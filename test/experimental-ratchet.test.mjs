@@ -103,13 +103,13 @@ test("pqxdh: initiator authentication, wrong recipient, one-time prekey and last
 test("ratchet: long alternating conversation advances classical and post-quantum epochs", () => {
   const c = conversation();
   let lastEpoch = 0;
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 200; i++) {
     const from = i % 2 ? "a" : "b";
     const to = from === "a" ? "b" : "a";
     assert.equal(recv(c, to, send(c, from, `m${i}`)), `m${i}`);
     lastEpoch = Math.max(c.s.a.pq.epoch, c.s.b.pq.epoch);
   }
-  assert.ok(lastEpoch >= 10, `post-quantum epoch advanced to ${lastEpoch}`);
+  assert.ok(lastEpoch >= 5, `post-quantum epoch advanced to ${lastEpoch}`);
   assert.ok(Math.abs(c.s.a.pq.epoch - c.s.b.pq.epoch) <= 1, "both sides within one epoch");
 });
 
@@ -192,11 +192,11 @@ test("post-compromise security: a stolen state stops working once both sides rat
   assert.equal(recv(c, "b", later), "secret after healing");
 });
 
-test("post-quantum epochs: ML-KEM material appears only during transitions, and each epoch gets a new root", () => {
+test("post-quantum epochs (v1): every message carries at most one fixed-size chunk, and each epoch gets a new root", () => {
   const c = conversation();
   const roots = new Set();
   let carrying = 0, total = 0, bytes = 0;
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 160; i++) {
     const from = i % 2 ? "a" : "b";
     const m = send(c, from, "x");
     total++;
@@ -204,7 +204,8 @@ test("post-quantum epochs: ML-KEM material appears only during transitions, and 
     recv(c, from === "a" ? "b" : "a", m);
     roots.add(c.s.a.pq.root);
   }
-  assert.ok(roots.size >= 8, `distinct PQ roots: ${roots.size}`);
+  assert.ok(roots.size >= 5, `distinct PQ roots: ${roots.size}`);
+  assert.ok(bytes / Math.max(1, carrying) <= R.DEFAULT_CHUNK_BYTES, "constant chunk overhead");
   assert.ok(carrying <= total, "bounded");
   test.diagnostic?.(`messages carrying ML-KEM material: ${carrying}/${total}, average ${Math.round(bytes / Math.max(1, carrying))} bytes when present`);
 });
@@ -230,7 +231,8 @@ test("resource limits: header claiming a huge gap is refused; stored skipped key
   assert.throws(() => R.decrypt(c.s.a, { ...m, header: { ...m.header, n: m.header.n + R.MAX_SKIP + 1 } }), /too_many_skipped/);
   assert.throws(() => R.decrypt(c.s.a, { ...m, header: { ...m.header, pqN: m.header.pqN + R.MAX_SKIP + 1 } }), /too_many_skipped|authentication/);
   assert.throws(() => R.decrypt(c.s.a, { ...m, header: { ...m.header, pqEpoch: 99 } }), /pq_epoch_ahead/);
-  assert.throws(() => R.decrypt(c.s.a, { ...m, header: { ...m.header, pqEk: { epoch: c.s.a.pq.epoch + 1, ek: "AAAA" } } }), /pq_ek_length|authentication|version/);
+  assert.throws(() => R.decrypt(c.s.a, { ...m, header: { ...m.header, pqEk: { epoch: c.s.a.pq.epoch + 1, ek: "AAAA" } } }), /header_shape/, "v0 transition fields are not accepted by v1");
+  assert.throws(() => R.decrypt(c.s.a, { ...m, header: { ...m.header, pq: { e: 1, k: "ek", i: 0, d: "AAAA" } } }), /header_pq|authentication/);
   assert.throws(() => R.encrypt(c.s.b, "x".repeat(R.MAX_PLAINTEXT_BYTES + 1)), /too_large/);
   // Skipped-key cap: many lost messages across several chains never exceed MAX_STORED_SKIPPED.
   for (let round = 0; round < 4; round++) {
@@ -377,17 +379,4 @@ test("identity verification: QR payload binds pairing to identity keys; substitu
   assert.deepEqual(V.verifyQrPayload("sentient://pair?token=abc", keys, 10), { status: "malformed" });
 });
 
-test("rekey interval: with the default interval, ML-KEM material is sparse and epochs still advance", () => {
-  const c = conversation({ interval: R.DEFAULT_PQ_EPOCH_INTERVAL });
-  let carrying = 0;
-  for (let i = 0; i < 200; i++) {
-    const from = i % 2 ? "a" : "b";
-    const m = send(c, from, "x");
-    if (R.pqOverheadBytes(m) > 0) carrying++;
-    recv(c, from === "a" ? "b" : "a", m);
-  }
-  const epoch = Math.max(c.s.a.pq.epoch, c.s.b.pq.epoch);
-  assert.ok(epoch >= 4, `epochs advanced: ${epoch}`);
-  assert.ok(carrying / 200 < 0.25, `share carrying ML-KEM: ${carrying / 200}`);
-  assert.throws(() => R.initResponder({ skEc: new Uint8Array(32), skPq: new Uint8Array(32), ratchetKeyPair: { pub: new Uint8Array(32), priv: new Uint8Array(32) }, ad: new Uint8Array(0), pqEpochInterval: 0 }), /pq_interval/);
-});
+test("rolling SCKA (v1): no interval — epochs roll with constant per-message overhead; the 0.8.0 interval option is ignored", () => {  const c = conversation();  let carrying = 0;  for (let i = 0; i < 200; i++) {    const from = i % 2 ? "a" : "b";    const m = send(c, from, "x");    if (R.pqOverheadBytes(m) > 0) carrying++;    assert.ok(R.pqOverheadBytes(m) <= R.DEFAULT_CHUNK_BYTES);    recv(c, from === "a" ? "b" : "a", m);  }  const epoch = Math.max(c.s.a.pq.epoch, c.s.b.pq.epoch);  assert.ok(epoch >= 5, `epochs advanced: ${epoch}`);  assert.ok(carrying / 200 > 0.6, `transitions are continuous: ${carrying / 200}`);  assert.throws(() => R.initResponder({ skEc: new Uint8Array(32), skPq: new Uint8Array(32), ratchetKeyPair: { pub: new Uint8Array(32), priv: new Uint8Array(32) }, ad: new Uint8Array(0), pqChunkBytes: 4 }), /pq_chunk/);});

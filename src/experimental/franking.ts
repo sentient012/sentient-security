@@ -55,6 +55,9 @@ import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import { canonicalBytes, canonicalize, fromB64, toB64, utf8Decode } from "../encoding/index.js";
 import { hybridSigningInput } from "../business/core.js";
 import { pqProvider } from "./crypto-provider.js";
+import { x25519 } from "@noble/curves/ed25519.js";
+import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
+import { hybridSeal, hybridOpen, type SealedBox } from "../kem/index.js";
 
 export const FRANKING_PROTOCOL = "sentient-franking-v2" as const;
 const TOKEN_CONTEXT = `${FRANKING_PROTOCOL}/token`;
@@ -159,6 +162,115 @@ export function openFrankingToken(moderator: ModeratorSecrets, token: FrankingTo
   return { senderUserId: opened.u, senderDeviceId: opened.d, issuedAt: token.issuedAt };
 }
 
+// --- Role-separated keys (0.9.0) -----------------------------------------------------------------
+//
+// 0.8.0 kept ONE secret bundle (token signing seeds + token-identity AEAD key) in every server role.
+// From 0.9.0 the roles hold different keys:
+//   ISSUER   (privacy-tokens)  : hybrid signing seeds. Signs tokens; seals the holder to the OPENER'S
+//                                PUBLIC key; cannot open any token.
+//   OPENER   (franking-report) : X25519 + ML-KEM-768 opening keys (key ring by kid). Opens holders;
+//                                holds only issuer PUBLIC keys; cannot issue tokens.
+//   STAMPER  (database)        : delivery-stamp HMAC key; never leaves SQL.
+// A forged attribution therefore needs the issuer signing key AND the database stamp key (the report
+// path checks both). Whoever holds both can still forge: designated-verifier franking cannot make
+// moderator forgery impossible, only require several separately held keys.
+//   x (new) = "o1." kid "." eX25519 "." mlKemCiphertext "." nonce "." sealed   (base64 parts; ~1.8 kB)
+//   = hybridSeal(holder; header {v, kid, epk}) with the header re-derived from the token on opening, so the
+//   holder is bound to this token's ephemeral key.
+// The legacy "nonce.ciphertext" holder (0.8.0 AEAD key) is only ever OPENED, for already-sent messages.
+export type IssuerSecrets = { ed25519Seed: string; mlDsaSeed: string };
+export type OpenerSecrets = { kid: string; x25519PrivateKey: string; mlKemSeed: string };
+export type OpenerPublic = { kid: string; x25519PublicKey: string; mlKemPublicKey: string };
+const OPENER_INFO = `${FRANKING_PROTOCOL}/holder-o1`;
+const KID = /^[A-Za-z0-9_-]{1,32}$/;
+
+export function newIssuerSecrets(rand: (n: number) => Uint8Array = randomBytes): IssuerSecrets {
+  return { ed25519Seed: toB64(rand(32)), mlDsaSeed: toB64(rand(32)) };
+}
+export function newOpenerSecrets(kid: string, rand: (n: number) => Uint8Array = randomBytes): OpenerSecrets {
+  if (!KID.test(kid)) throw fail("kid");
+  return { kid, x25519PrivateKey: toB64(rand(32)), mlKemSeed: toB64(rand(64)) };
+}
+export function openerPublicKey(o: OpenerSecrets): OpenerPublic {
+  if (!KID.test(o.kid)) throw fail("kid");
+  return { kid: o.kid, x25519PublicKey: toB64(x25519.getPublicKey(fromB64(o.x25519PrivateKey))), mlKemPublicKey: toB64(ml_kem768.keygen(fromB64(o.mlKemSeed)).publicKey) };
+}
+/** Issuer public key = the moderator key clients pin (unchanged from 0.8.0 when the seeds are kept). */
+export const issuerPublicKey = (i: IssuerSecrets): HybridPublic => moderatorPublicKey(i);
+
+function sealHolder(opener: OpenerPublic, epk: HybridPublic, holder: Uint8Array, rand: (n: number) => Uint8Array): string {
+  if (!KID.test(opener?.kid)) throw fail("kid");
+  const box = hybridSeal({ plaintext: holder, recipient: { x25519PublicKey: opener.x25519PublicKey, mlKemPublicKey: opener.mlKemPublicKey }, header: { v: OPENER_INFO, kid: opener.kid, epk: { ed25519: epk.ed25519, mlDsa: epk.mlDsa } }, kdfInfo: OPENER_INFO, rand });
+  return ["o1", opener.kid, box.ephemeralX25519PublicKey, box.mlKemCiphertext, box.nonce, box.sealed].join(".");
+}
+
+/** ISSUER: token on an ephemeral public key for an AUTHENTICATED sender device; holder sealed to the opener. */
+export function issueSeparatedFrankingToken(params: { issuer: IssuerSecrets; opener: OpenerPublic; epk: HybridPublic; senderUserId: string; senderDeviceId: string; now?: Date; ttlMs?: number; rand?: (n: number) => Uint8Array }): FrankingToken {
+  checkPublic(params.epk);
+  const now = params.now ?? new Date();
+  const rand = params.rand ?? randomBytes;
+  const issuedAt = now.toISOString();
+  const expiresAt = new Date(now.getTime() + Math.min(params.ttlMs ?? FRANKING_TOKEN_TTL_MS, 7 * 24 * 3600_000)).toISOString();
+  const x = sealHolder(params.opener, params.epk, utf8ToBytes(canonicalize({ u: params.senderUserId, d: params.senderDeviceId, t: issuedAt })), rand);
+  const unsigned = { v: FRANKING_PROTOCOL, epk: params.epk, x, issuedAt, expiresAt } as const;
+  const msg = hybridSigningInput(TOKEN_CONTEXT, tokenBody(unsigned));
+  const sigma = { ed25519: toB64(ed25519.sign(msg, fromB64(params.issuer.ed25519Seed))), mlDsa: toB64(ml_dsa65.sign(msg, ml_dsa65.keygen(fromB64(params.issuer.mlDsaSeed)).secretKey)) };
+  return { ...unsigned, sigma };
+}
+
+/** What the opener (report verification) holds: opening keys by kid, trusted issuer PUBLIC keys, revoked kids. */
+export type OpenerKeyring = { openers: OpenerSecrets[]; issuers: HybridPublic[]; legacyIdentityKey?: string; revokedKids?: string[] };
+
+function verifyTokenAny(t: FrankingToken, issuers: HybridPublic[]): HybridPublic {
+  checkTokenShape(t);
+  if (!Array.isArray(issuers) || !issuers.length) throw fail("token_signature");
+  for (const k of issuers) if (verifyHybridSync(TOKEN_CONTEXT, tokenBody(t), t.sigma, k)) return k;
+  throw fail("token_signature");
+}
+
+/** OPENER: opens a token's holder. Requires a signature by one of the trusted issuer keys. */
+export function openSeparatedFrankingToken(ring: OpenerKeyring, token: FrankingToken): { senderUserId: string; senderDeviceId: string; issuedAt: string; kid: string } {
+  verifyTokenAny(token, ring.issuers);
+  const x = String(token.x || "");
+  let opened: { u?: unknown; d?: unknown; t?: unknown };
+  let kid = "legacy";
+  try {
+    if (x.startsWith("o1.")) {
+      const parts = x.split(".");
+      kid = parts[1];
+      if (parts.length !== 6 || !KID.test(kid) || ring.revokedKids?.includes(kid)) throw fail("token_identity");
+      const o = ring.openers.find((r) => r.kid === kid);
+      if (!o) throw fail("token_identity");
+      const box: SealedBox = { v: OPENER_INFO, kid, epk: { ed25519: token.epk.ed25519, mlDsa: token.epk.mlDsa }, ephemeralX25519PublicKey: parts[2], mlKemCiphertext: parts[3], nonce: parts[4], sealed: parts[5] };
+      const mlKemSecretKey = ml_kem768.keygen(fromB64(o.mlKemSeed)).secretKey;
+      try {
+        opened = JSON.parse(utf8Decode(hybridOpen({ box, recipientPrivate: { x25519PrivateKey: o.x25519PrivateKey, mlKemSecretKey }, kdfInfo: OPENER_INFO, fail: () => fail("token_identity") }), { fatal: true }));
+      } finally {
+        mlKemSecretKey.fill(0);
+      }
+    } else {
+      if (!ring.legacyIdentityKey) throw fail("token_identity");
+      const [n, c] = x.split(".");
+      opened = JSON.parse(utf8Decode(xchacha20poly1305(fromB64(ring.legacyIdentityKey), fromB64(n), identityAad(token.epk)).decrypt(fromB64(c)), { fatal: true }));
+    }
+  } catch {
+    throw fail("token_identity");
+  }
+  if (typeof opened.u !== "string" || typeof opened.d !== "string" || opened.t !== token.issuedAt) throw fail("token_identity");
+  return { senderUserId: opened.u, senderDeviceId: opened.d, issuedAt: token.issuedAt, kid };
+}
+
+/** OPENER: full report verification with role-separated keys (issuer PUBLIC keys only). */
+export function verifySeparatedFrankingReport(p: { fields: FrankedFields; franking: Franking; ring: OpenerKeyring }): { commitment: string; senderUserId: string; senderDeviceId: string; kid: string } {
+  const c = checkCommitment({ fields: p.fields, franking: p.franking, moderator: p.ring.issuers?.[0] });
+  verifyTokenAny(p.franking.token, p.ring.issuers);
+  checkValidity(p.franking.token, p.fields.sentAt);
+  if (!verifyHybridSync(MESSAGE_CONTEXT, messageBody(c, p.franking.token), p.franking.signature, p.franking.token.epk)) throw fail("signature");
+  const holder = openSeparatedFrankingToken(p.ring, p.franking.token);
+  if (holder.senderUserId !== p.fields.senderUserId || holder.senderDeviceId !== p.fields.senderDeviceId) throw fail("sender_mismatch");
+  return { commitment: c, senderUserId: holder.senderUserId, senderDeviceId: holder.senderDeviceId, kid: holder.kid };
+}
+
 function verifyHybridSync(context: string, body: unknown, sig: HybridSig, pub: HybridPublic): boolean {
   const msg = hybridSigningInput(context, body);
   try {
@@ -202,10 +314,10 @@ export async function newFrankingEphemeral(rand: (n: number) => Uint8Array = ran
 }
 
 /** Sender: checks a freshly issued token before keeping it (pinned moderator key, our epk). */
-export async function acceptFrankingToken(token: FrankingToken, ephemeral: FrankingEphemeral, moderator: HybridPublic): Promise<FrankingToken> {
+export async function acceptFrankingToken(token: FrankingToken, ephemeral: FrankingEphemeral, moderator: HybridPublic | HybridPublic[]): Promise<FrankingToken> {
   checkTokenShape(token);
   if (token.epk.ed25519 !== ephemeral.publicKey.ed25519 || token.epk.mlDsa !== ephemeral.publicKey.mlDsa) throw fail("token_epk");
-  if (!(await verifyHybridAsync(TOKEN_CONTEXT, tokenBody(token), token.sigma, moderator))) throw fail("token_signature");
+  if (!(await anyAsync(tokenBody(token), token.sigma, moderator))) throw fail("token_signature");
   return token;
 }
 
@@ -226,7 +338,7 @@ export async function frankMessage(params: { token: FrankingToken; ephemeral: Fr
 }
 
 // --- Recipient and moderator verification -------------------------------------------------------
-type VerifyParams = { fields: FrankedFields; franking: Franking; moderator: HybridPublic };
+type VerifyParams = { fields: FrankedFields; franking: Franking; moderator: HybridPublic | HybridPublic[] | undefined };
 
 function checkCommitment(p: VerifyParams): string {
   const f = p.franking;
@@ -244,7 +356,7 @@ function checkCommitment(p: VerifyParams): string {
 /** Recipient (on receipt) and moderator: commitment, token and ephemeral signature. Returns c. */
 export function verifyFranking(p: VerifyParams): string {
   const c = checkCommitment(p);
-  verifyTokenSync(p.franking.token, p.moderator);
+  verifyTokenAny(p.franking.token, ([] as HybridPublic[]).concat(p.moderator ?? []));
   checkValidity(p.franking.token, p.fields.sentAt);
   if (!verifyHybridSync(MESSAGE_CONTEXT, messageBody(c, p.franking.token), p.franking.signature, p.franking.token.epk)) throw fail("signature");
   return c;
@@ -255,7 +367,7 @@ export async function verifyFrankingAsync(p: VerifyParams): Promise<string> {
   const c = checkCommitment(p);
   const t = p.franking.token;
   checkTokenShape(t);
-  if (!(await verifyHybridAsync(TOKEN_CONTEXT, tokenBody(t), t.sigma, p.moderator))) throw fail("token_signature");
+  if (!(await anyAsync(tokenBody(t), t.sigma, p.moderator))) throw fail("token_signature");
   checkValidity(t, p.fields.sentAt);
   if (!(await verifyHybridAsync(MESSAGE_CONTEXT, messageBody(c, t), p.franking.signature, t.epk))) throw fail("signature");
   return c;
@@ -279,4 +391,10 @@ export function verifyFrankingReport(p: { fields: FrankedFields; franking: Frank
  */
 export function frankingStamp(serverKey: Uint8Array, commitment: string, recipientUserId: string, deliveredAt: string): string {
   return bytesToHex(hmac(sha256, serverKey, new TextEncoder().encode(`sentient-franking-v1|${commitment}|${recipientUserId}|${deliveredAt}`)));
+}
+
+/** Pinned issuer keys may be a list (rotation: old and new key pinned during the overlap). */
+async function anyAsync(body: unknown, sig: HybridSig, keys: HybridPublic | HybridPublic[] | undefined): Promise<boolean> {
+  for (const k of ([] as HybridPublic[]).concat(keys ?? [])) if (await verifyHybridAsync(TOKEN_CONTEXT, body, sig, k)) return true;
+  return false;
 }

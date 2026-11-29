@@ -422,7 +422,10 @@ function applyWith(state: GroupState, raw: unknown, verify: Verify): { state: Gr
         break;
       }
       case "rekey": {
-        if (!isAdmin) throw fail("not_admin");
+        // 0.9.0 liveness: while a rekey is DUE (someone left; no administrator online), any active adult member
+        // may perform the rekey alone (ops = [rekey]); every current member is trusted with the state key anyway.
+        const upkeep = s.rekeyDue === true && c.ops.length === 1 && !actor.pending && actor.tier !== "u13";
+        if (!isAdmin && !upkeep) throw fail("not_admin");
         if (op.keyEpoch !== keyEpoch + 1 || !/^[0-9a-f]{64}$/.test(String(op.keyCheck))) throw fail("rekey");
         const ids = Object.keys(members).sort();
         const given = Object.keys(op.records || {}).sort();
@@ -609,4 +612,59 @@ export function newMemberKeysSync(rand: RandomSource = randomBytes): MemberKeys 
   const ed = rand(32);
   const dsa = rand(32);
   return { ed25519Seed: toB64(ed), mlDsaSeed: toB64(dsa), publicKey: { ed25519: toB64(ed25519.getPublicKey(ed)), mlDsa: toB64(ml_dsa65.keygen(dsa).publicKey) } };
+}
+
+// --- Group mailbox (0.9.0, F-18) ---------------------------------------------------------------------------
+//
+// Group content is posted ONCE to the private-group mailbox, which accepts a post only from a current member key
+// at the current membership epoch and returns posts only to current member keys (server-verified; see migration
+// 20261212005700). The item is encrypted under a key derived from the current STATE key, which the server does
+// not hold, so the sender ids inside the sender-key message stay hidden from it:
+//   k    = HKDF-SHA-256(stateKey, info = "sentient-private-group-v1/mailbox|" groupId "|" keyEpoch "|" epoch)
+//   item = { v: "sentient-pg-mailbox-v1", n: 24-byte nonce, c: XChaCha20-Poly1305(k, n, aad = canonical(v, groupId,
+//            keyEpoch, epoch), canonical(message)) }
+// Binding the sender-key epoch and the state-key epoch into the AAD means a post cannot be replayed under
+// another epoch's metadata.
+export const MAILBOX_PROTOCOL = "sentient-pg-mailbox-v1" as const;
+export type MailboxItem = { v: typeof MAILBOX_PROTOCOL; n: string; c: string };
+const mailboxKey = (stateKey: string, groupId: string, keyEpoch: number, epoch: number) =>
+  hkdf(sha256, fromB64(stateKey), undefined, utf8ToBytes(`${PRIVATE_GROUP_PROTOCOL}/mailbox|${groupId}|${keyEpoch}|${epoch}`), 32);
+const mailboxAad = (groupId: string, keyEpoch: number, epoch: number) => canonicalBytes({ v: MAILBOX_PROTOCOL, groupId, keyEpoch, epoch });
+
+export function sealMailboxItem(p: { stateKey: string; groupId: string; keyEpoch: number; epoch: number; message: unknown; rand?: RandomSource }): MailboxItem {
+  if (!/^[0-9a-f]{32}$/.test(p.groupId) || !Number.isSafeInteger(p.keyEpoch) || !Number.isSafeInteger(p.epoch) || p.keyEpoch < 0 || p.epoch < 0) throw fail("format");
+  const n = (p.rand ?? randomBytes)(24);
+  const k = mailboxKey(p.stateKey, p.groupId, p.keyEpoch, p.epoch);
+  const c = xchacha20poly1305(k, n, mailboxAad(p.groupId, p.keyEpoch, p.epoch)).encrypt(canonicalBytes(p.message));
+  k.fill(0);
+  return { v: MAILBOX_PROTOCOL, n: toB64(n), c: toB64(c) };
+}
+
+export function openMailboxItem<T = unknown>(p: { stateKey: string; groupId: string; keyEpoch: number; epoch: number; item: MailboxItem }): T {
+  if (!p.item || p.item.v !== MAILBOX_PROTOCOL || typeof p.item.n !== "string" || typeof p.item.c !== "string") throw fail("format");
+  const k = mailboxKey(p.stateKey, p.groupId, p.keyEpoch, p.epoch);
+  try {
+    return JSON.parse(utf8Decode(xchacha20poly1305(k, fromB64(p.item.n), mailboxAad(p.groupId, p.keyEpoch, p.epoch)).decrypt(fromB64(p.item.c)), { fatal: true })) as T;
+  } catch {
+    throw fail("mailbox");
+  } finally {
+    k.fill(0);
+  }
+}
+
+/** Membership epoch after one applied change: the change's version when it added or removed a member. */
+export function membershipEpochAfter(previous: number, version: number, result: { removed: string[]; added: string[] }): number {
+  return requiresNewEpoch(result) ? version : previous;
+}
+
+/** Server/client: membership epoch of a whole verified chain (genesis epoch 0). */
+export function membershipEpochOfChain(genesis: GroupState, changes: unknown[]): { state: GroupState; epoch: number } {
+  let state = checkGenesis(genesis);
+  let epoch = 0;
+  for (const c of changes) {
+    const r = applyChange(state, c);
+    epoch = membershipEpochAfter(epoch, r.state.version, r);
+    state = r.state;
+  }
+  return { state, epoch };
 }

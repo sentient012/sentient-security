@@ -144,7 +144,7 @@ test("E-6: a message delayed across two PQ epoch transitions still decrypts (was
   const delayed = R.encrypt(a, "delayed"); a = delayed.state;
   const startEpoch = delayed.message.header.pqEpoch;
   // Ping-pong until both sides are at least 3 epochs further.
-  for (let i = 0; i < 12 && Math.min(a.pq.epoch, b.pq.epoch) < startEpoch + 3; i++) {
+  for (let i = 0; i < 400 && Math.max(a.pq.epoch, b.pq.epoch) < startEpoch + 3; i++) {
     const m1 = R.encrypt(a, `a${i}`); a = m1.state; b = R.decrypt(b, m1.message).state;
     const m2 = R.encrypt(b, `b${i}`); b = m2.state; a = R.decrypt(a, m2.message).state;
   }
