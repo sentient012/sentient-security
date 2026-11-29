@@ -55,6 +55,9 @@ function bridgeVault(mode: "sync" | "async"): KeyVault {
     mlKemDecapsulate: async (h, c) => fromB64(await call("mlKemDecapsulate", [h, toB64(c)])),
     destroy: (h) => call("destroy", [h]),
     find: (label) => call("find", [label]),
+    // Call-media key hand-off (0.11.0): native installs the key into the WebRTC frame key provider. Only the host
+    // reaches this; there is no equivalent function on the React Native module surface.
+    frameInstallKey: async (providerId, keyIndex, key) => !!(await call("frameInstallKey", [providerId, keyIndex, toB64(key)]).catch(() => false)),
   };
 }
 

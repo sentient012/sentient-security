@@ -25,6 +25,7 @@ import { x25519, ed25519 } from "@noble/curves/ed25519.js";
 import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import { bytesToHex, randomBytes } from "@noble/hashes/utils.js";
+import { sha256 } from "@noble/hashes/sha2.js";
 
 export const VAULT_PREFIX = "vault:" as const;
 export type VaultKind = "x25519" | "ed25519" | "mldsa65" | "mlkem768";
@@ -46,6 +47,14 @@ export interface KeyVault {
   destroy(handle: string): Promise<void>;
   /** Handle of a persisted key by label (survives restarts), or null. */
   find(label: string): Promise<string | null>;
+  /**
+   * 0.11.0 (call-media isolation): install `key` as the WebRTC frame-cryptor shared key for the native key provider
+   * `providerId` at `keyIndex`, WITHOUT the key crossing into the JavaScript realm that called this. The native
+   * implementation reaches the WebRTC key-provider registry directly (see docs/call-media-isolation.md); it returns
+   * false when that bridge is absent or the provider is unknown, and the caller must then withhold media.
+   * Only the isolated host calls this; it is never exposed to the React Native realm as a module function.
+   */
+  frameInstallKey?(providerId: string, keyIndex: number, key: Uint8Array): Promise<boolean>;
 }
 
 export class VaultError extends Error {
@@ -87,6 +96,7 @@ export function memoryKeyVault(name = "memory"): KeyVault {
   const keys = new Map<string, { kind: VaultKind; secret: Uint8Array; publicKey: Uint8Array; label?: string }>();
   const labels = new Map<string, string>();
   const chain = new Map<string, Promise<unknown>>();
+  const installed: { providerId: string; keyIndex: number; sha256: string }[] = [];
   const serial = <T>(h: string, fn: () => Promise<T> | T): Promise<T> => {
     const prev = chain.get(h) ?? Promise.resolve();
     const next = prev.then(fn, fn);
@@ -113,7 +123,7 @@ export function memoryKeyVault(name = "memory"): KeyVault {
     keys.set(handle, { kind, secret: secret.slice(), publicKey, label });
     return { handle, publicKey: publicKey.slice() };
   };
-  return {
+  const vault: KeyVault = {
     info: async () => ({ name, storage: "process-memory", nativeAlgorithms: [], notes: "reference implementation; same-realm code is not excluded" }),
     generate: async (kind, opts = {}) => {
       const s = randomBytes(size(kind));
@@ -163,7 +173,24 @@ export function memoryKeyVault(name = "memory"): KeyVault {
       if (k.label && labels.get(k.label) === h) labels.delete(k.label);
     }),
     find: async (label) => labels.get(label) ?? null,
+    // Reference frame-key sink: records what a real native bridge would install. Never returns the key, so code that
+    // observes only the return value cannot recover it; tests read `installedFrameKeys()` deliberately.
+    frameInstallKey: async (providerId, keyIndex, key) => {
+      if (typeof providerId !== "string" || !/^[A-Za-z0-9-]{8,64}$/.test(providerId)) return false;
+      if (!Number.isInteger(keyIndex) || keyIndex < 0 || keyIndex > 15) return false;
+      if (!(key instanceof Uint8Array) || key.length !== 32) return false;
+      installed.push({ providerId, keyIndex, sha256: bytesToHex(sha256(key)).slice(0, 16) });
+      return true;
+    },
   };
+  (vault as unknown as { installedFrameKeys: () => typeof installed }).installedFrameKeys = () => installed.map((x) => ({ ...x }));
+  return vault;
+}
+
+/** Frame keys a memory vault was asked to install (test/diagnostic only; digests, never key bytes). */
+export function installedFrameKeys(v: KeyVault): { providerId: string; keyIndex: number; sha256: string }[] | null {
+  const sink = (v as { installedFrameKeys?: unknown }).installedFrameKeys;
+  return typeof sink === "function" ? (sink as () => { providerId: string; keyIndex: number; sha256: string }[])() : null;
 }
 
 /**

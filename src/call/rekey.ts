@@ -30,6 +30,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { x25519 } from "@noble/curves/ed25519.js";
 import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 import { randomBytes } from "@noble/hashes/utils.js";
+import { base64 } from "@scure/base";
 import { pqProvider, wipe } from "../experimental/crypto-provider.js";
 
 export const REKEY_PROTOCOL = "sentient-call-rekey-v2" as const;
@@ -43,14 +44,12 @@ const enc = new TextEncoder();
 const MAC_SALT = enc.encode(`${REKEY_PROTOCOL}:mac`);
 export type RekeyMessage = { step: "rekey" | "rekey_ack"; epoch: number; mac: string; x?: string; ek?: string; ct?: string; confirm?: string };
 
-const b64 = (bytes: Uint8Array) => {
-  let s = "";
-  for (const x of bytes) s += String.fromCharCode(x);
-  return btoa(s);
-};
+// Base64 through @scure/base, not btoa/atob: this module also runs inside the isolated host, whose JavaScript engine
+// (JavaScriptCore / a JavaScriptSandbox isolate) is not guaranteed to expose the browser globals.
+const b64 = (bytes: Uint8Array) => base64.encode(bytes);
 const unb64 = (v: unknown) => {
   if (typeof v !== "string" || v.length > 4096) throw new Error("rekey_field");
-  return Uint8Array.from(atob(v), (c) => c.charCodeAt(0));
+  return base64.decode(v);
 };
 function hex(bytes: Uint8Array) {
   let s = "";

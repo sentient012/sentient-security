@@ -42,13 +42,16 @@ import * as G from "./group-sender-keys.js";
 import * as SS from "./sealed-sender.js";
 import * as F from "./franking.js";
 import * as SAC from "./anon-credential.js";
+import * as AM from "./anon-membership.js";
+import * as CH from "../call/handshake.js";
+import { CallRekeyer, keyIndexForEpoch } from "../call/rekey.js";
 import * as RK from "../recovery/keys.js";
 import * as BE from "../recovery/backup-epochs.js";
-import { isVaultRef, type KeyVault, type VaultInfo, type VaultKind, VaultError } from "./key-vault.js";
+import { isVaultRef, keyVault, type KeyVault, type VaultInfo, type VaultKind, VaultError } from "./key-vault.js";
 
 export const SEALED_ENVELOPE = "sentient-sealed-v1" as const;
 export const SECRET_OPS_HOST_PROTOCOL = "sentient-secret-ops-host-v1" as const;
-export type SealedKind = "identity" | "prekeys" | "session" | "gchain" | "franking" | "sacholder" | "sacpending" | "saccred" | "backupkey";
+export type SealedKind = "identity" | "prekeys" | "session" | "gchain" | "franking" | "sacholder" | "sacpending" | "saccred" | "backupkey" | "pgmcred";
 export type SealedEnvelope = { v: typeof SEALED_ENVELOPE; k: SealedKind; s: string; g: number; m: Record<string, unknown>; n: string; c: string };
 export class SecretOpsError extends Error {
   code: string;
@@ -110,6 +113,17 @@ export interface SecretOps {
   sacRequest(holder: unknown): Promise<{ commitment: string; pending: unknown }>;
   sacFinalize(holder: unknown, pending: unknown, params: { response: unknown; issuer: { kid: string; publicKey: string }; expect: Record<string, unknown> }): Promise<unknown>;
   sacPresent(credential: unknown, holder: unknown, binding: { aud: string; scope: string; request: string }): Promise<SAC.Presentation>;
+
+  /**
+   * Anonymous group membership credentials (sentient-pgm-v1): the holder secret and the stored credentials never leave
+   * the host. The host returns only the public holder commitment, the presentation and a per-scope pseudonym inside it.
+   */
+  pgmNewHolder(params: { groupId: string; seed: string }): Promise<unknown>;
+  pgmCommitment(holder: unknown): Promise<string>;
+  pgmAccept(holder: unknown, params: { credential: unknown; issuer: unknown }): Promise<unknown>;
+  pgmPresent(holder: unknown, binding: { aud: string; scope: string; request: string }, index?: number): Promise<AM.MembershipPresentation>;
+  /** Wipe the holder secret and every stored credential; returns the emptied state the device must persist. */
+  pgmWipe(holder: unknown): Promise<unknown>;
   /** Public attributes of a (sealed or plain) credential. */
   sacAttributes(credential: unknown): Record<string, unknown> | null;
 
@@ -117,8 +131,37 @@ export interface SecretOps {
   backupNewKey(): Promise<unknown>;
   backupUnwrap(wrapKey: string, wrapped: string, userId: string): Promise<unknown>;
   backup(backupKey: unknown, fn: BackupFn, params: Record<string, any>): Promise<any>;
+
+  /**
+   * Call media (0.11.0). The call handshake, its ephemeral private keys, the media base key and every rekey key live
+   * inside the host; the results are wire messages (public) and the security state. The media key is installed into
+   * the native WebRTC frame key provider by `callMediaInstall`, which never returns key bytes.
+   */
+  callMediaCreate(params: CallMediaCreateParams): Promise<CallMediaCreateResult>;
+  callMediaStep(params: CallMediaStepParams): Promise<CallMediaStepResult>;
+  callMediaInstall(params: { handshakeId: string; providerId: string; keyIndex?: number }): Promise<{ installed: true; keyIndex: number; epoch: number }>;
+  callMediaRekey(params: { handshakeId: string; message?: unknown; force?: boolean }): Promise<{ message: unknown | null; epoch: number; keyIndex: number }>;
+  callMediaEnd(params: { handshakeId: string }): Promise<{ ok: true }>;
 }
 export type BackupFn = "wrap" | "epochSeal" | "epochOpen" | "legacyOpen" | "sealManifest" | "verifyManifest" | "sealHead" | "verifyHead" | "headIndex";
+
+/** Vault refs of this device's call-signing keys (handles are not secrets). */
+export type CallMediaSigning = { credentialId: string; deviceKeyId: string; ed25519: string; mlDsa: string };
+export type CallMediaCreateParams = {
+  callId: string;
+  role: "caller" | "callee";
+  callerUserId: string;
+  calleeUserId: string;
+  signing: CallMediaSigning;
+  dtlsFingerprints: string[];
+  /** The peer's signing bundle when it is already known (callee at accept time); public data. */
+  peerBundle?: unknown;
+  /** The caller's own local binding decision on that bundle (user/roster/attestation policy). */
+  peerAccepted?: boolean;
+};
+export type CallMediaCreateResult = { handshakeId: string; message: unknown | null; state: CH.CallPqcSecurityState };
+export type CallMediaStepParams = { handshakeId: string; step: "accept" | "confirm" | "confirmed" | "finish"; message: unknown; peerBundle?: unknown; peerAccepted?: boolean };
+export type CallMediaStepResult = { message: unknown | null; state: CH.CallPqcSecurityState; secure: boolean };
 
 /* ------------------------------ direct implementation ------------------------------------------ */
 
@@ -140,6 +183,136 @@ const acceptInner = (plaintext: string, expect: DistributionExpect) => {
 /** The library functions on plain objects (inside the host, or in a realm without one). */
 export function directSecretOps(): SecretOps {
   const any = (x: unknown) => x as any;
+
+  // ---- call media (host-side state) -------------------------------------------------------------------
+  // Everything here stays in this realm: the handshake object owns its ephemeral private keys (vault handles) and
+  // the derived media key; the rekeyer owns K(n). Nothing below returns a key, and the only route a key takes out of
+  // this realm is the native frame-key install, which returns a boolean.
+  type CallMediaSession = {
+    handshake: CH.CallPqcHandshake;
+    callId: string;
+    role: "caller" | "callee";
+    peerBundle: unknown;
+    peerAccepted: boolean;
+    media: Uint8Array | null;
+    providerId: string | null;
+    rekeyer: CallRekeyer | null;
+  };
+  const calls = new Map<string, CallMediaSession>();
+  const callOf = (id: unknown): CallMediaSession => {
+    const e = typeof id === "string" ? calls.get(id) : undefined;
+    if (!e) throw new SecretOpsError("call_media_unknown", "That call is not open in the isolated host.");
+    return e;
+  };
+  const wipeCall = (e: CallMediaSession) => {
+    e.rekeyer?.dispose();
+    e.rekeyer = null;
+    e.media?.fill(0);
+    e.media = null;
+    const r = e.handshake.getResult();
+    if (r?.mediaBaseKey instanceof Uint8Array) r.mediaBaseKey.fill(0);
+  };
+  const callMediaCreate = async (p: CallMediaCreateParams): Promise<CallMediaCreateResult> => {
+    const callId = String(p?.callId ?? "");
+    const role = p?.role;
+    if (!/^[A-Za-z0-9:_.-]{1,128}$/.test(callId) || (role !== "caller" && role !== "callee")) throw new SecretOpsError("call_media_params");
+    for (const v of [p?.callerUserId, p?.calleeUserId, p?.signing?.deviceKeyId]) {
+      if (typeof v !== "string" || v.length === 0 || v.length > 128) throw new SecretOpsError("call_media_params");
+    }
+    if (!isVaultRef(p?.signing?.ed25519) || !isVaultRef(p?.signing?.mlDsa)) throw new SecretOpsError("call_media_signing", "Call-signing keys must be key-vault handles.");
+    const entry = {
+      callId,
+      role,
+      peerBundle: p.peerBundle ?? null,
+      peerAccepted: p.peerAccepted !== false,
+      media: null,
+      providerId: null,
+      rekeyer: null,
+    } as unknown as CallMediaSession;
+    entry.handshake = new CH.CallPqcHandshake({
+      role,
+      callId,
+      callerUserId: p.callerUserId,
+      calleeUserId: p.calleeUserId,
+      localIdentity: {
+        credentialId: String(p.signing.credentialId ?? ""),
+        deviceKeyId: p.signing.deviceKeyId,
+        ed25519PrivateKey: new Uint8Array(0),
+        ed25519PublicKey: new Uint8Array(0),
+        mlDsaSeed: new Uint8Array(0),
+        mlDsaSecretKey: new Uint8Array(0),
+        mlDsaPublicKey: new Uint8Array(0),
+        vault: { ed25519: p.signing.ed25519, mlDsa: p.signing.mlDsa },
+      },
+      // The peer's bundle is supplied by the caller (public data); the host never fetches anything itself.
+      getPeerBundle: async () => entry.peerBundle as CH.DeviceCallSigningKeyBundle | null,
+      expectPeer: () => entry.peerAccepted !== false,
+      localDtlsFingerprints: () => (Array.isArray(p.dtlsFingerprints) ? p.dtlsFingerprints.slice(0, 8).map(String) : []),
+    });
+    const handshakeId = bytesToHex(randomBytes(16));
+    calls.set(handshakeId, entry);
+    const message = role === "caller" ? await entry.handshake.buildHello() : null;
+    return { handshakeId, message, state: entry.handshake.state };
+  };
+  const callMediaStep = async (p: CallMediaStepParams): Promise<CallMediaStepResult> => {
+    const e = callOf(p?.handshakeId);
+    if (p?.peerBundle && typeof p.peerBundle === "object") e.peerBundle = p.peerBundle;
+    if (typeof p?.peerAccepted === "boolean") e.peerAccepted = p.peerAccepted;
+    const m = p?.message;
+    let message: unknown = null;
+    if (p?.step === "accept") message = await e.handshake.handleHelloBuildAccept(m as any);
+    else if (p?.step === "confirm") message = await e.handshake.handleAcceptBuildConfirm(m as any);
+    else if (p?.step === "confirmed") message = await e.handshake.handleConfirmBuildConfirmed(m as any);
+    else if (p?.step === "finish") message = (await e.handshake.handleConfirmed(m as any)) ? { ok: true } : null;
+    else throw new SecretOpsError("call_media_step");
+    const result = e.handshake.getResult();
+    if (result && !e.media) e.media = (result.mediaBaseKey as Uint8Array).slice();
+    return { message, state: e.handshake.state, secure: !!result };
+  };
+  const callMediaInstall = async (p: { handshakeId: string; providerId: string; keyIndex?: number }) => {
+    const e = callOf(p?.handshakeId);
+    const providerId = String(p?.providerId ?? "");
+    const keyIndex = Number.isSafeInteger(p?.keyIndex) ? Number(p.keyIndex) : 0;
+    if (!/^[A-Za-z0-9-]{8,64}$/.test(providerId)) throw new SecretOpsError("call_media_provider");
+    if (keyIndex < 0 || keyIndex >= 16) throw new SecretOpsError("call_media_key_index");
+    const media = e.media;
+    if (!media) throw new SecretOpsError("call_media_not_established", "The handshake has not produced a confirmed media key.");
+    const v = keyVault();
+    const install = v.frameInstallKey;
+    if (typeof install !== "function") throw new SecretOpsError("call_media_unsupported", "This build has no native frame-key hand-off.");
+    if (!(await install.call(v, providerId, keyIndex, media))) throw new SecretOpsError("call_media_install_failed");
+    e.providerId = providerId;
+    if (!e.rekeyer) {
+      e.rekeyer = new CallRekeyer({
+        callId: e.callId,
+        role: e.role,
+        baseKey: media,
+        // Keys are installed natively; moving the senders to an index is done by the call engine (no key material).
+        target: {
+          installKey: async (key, index) => {
+            if (!(await install.call(v, providerId, index, key))) throw new SecretOpsError("call_media_install_failed");
+          },
+          useSendIndex: async () => {},
+          dropKey: async () => {},
+        },
+      });
+    }
+    return { installed: true as const, keyIndex, epoch: e.rekeyer.currentEpoch() };
+  };
+  const callMediaRekey = async (p: { handshakeId: string; message?: unknown; force?: boolean }) => {
+    const e = callOf(p?.handshakeId);
+    if (!e.rekeyer) throw new SecretOpsError("call_media_not_installed");
+    const reply = p?.message ? await e.rekeyer.handle(p.message as any) : await e.rekeyer.maybeStart(!!p?.force);
+    const epoch = e.rekeyer.currentEpoch();
+    return { message: reply, epoch, keyIndex: keyIndexForEpoch(epoch) };
+  };
+  const callMediaEnd = async (p: { handshakeId: string }) => {
+    const e = callOf(p?.handshakeId);
+    wipeCall(e);
+    calls.delete(String(p.handshakeId));
+    return { ok: true as const };
+  };
+
   return {
     isolated: false,
     isSealed: (x) => isSealed(x),
@@ -192,6 +365,38 @@ export function directSecretOps(): SecretOps {
     decryptGroupV0: async (chain, m, identity) => G.decryptGroupV0(any(chain), any(m), any(identity)),
     newFrankingEphemeral: () => F.newFrankingEphemeral(),
     frankMessage: (p) => F.frankMessage({ token: any(p.token), ephemeral: any(p.ephemeral), fields: any(p.fields) }),
+    pgmNewHolder: async (p: { groupId: string; seed: string }) => ({
+      h: toB64(AM.generateHolderSecret()),
+      groupId: String(p?.groupId ?? ""),
+      seed: String(p?.seed ?? ""),
+      credentials: [] as { credential: unknown; issuer: unknown }[],
+    }),
+    pgmCommitment: async (holder) => AM.holderCommitment(fromB64(any(holder).h), { groupId: any(holder).groupId, seed: any(holder).seed }),
+    pgmAccept: async (holder, p) => {
+      const h = any(holder);
+      if (!h || typeof h !== "object" || !Array.isArray(h.credentials)) throw new SecretOpsError("pgm_holder");
+      if (!p || typeof p.credential !== "object" || typeof p.issuer !== "object") throw new SecretOpsError("pgm_credential");
+      const credential = p.credential as { groupId?: string; seed?: string };
+      if (credential.groupId !== h.groupId || credential.seed !== h.seed) throw new SecretOpsError("pgm_credential", "This credential is for another group.");
+      // Keep the newest credential for the current epoch plus one previous (renewal overlap); older ones are dropped.
+      h.credentials = [{ credential: p.credential, issuer: p.issuer }, ...h.credentials].slice(0, 2);
+      return h;
+    },
+    pgmPresent: async (holder, binding, index) => {
+      const h = any(holder);
+      const entry = h?.credentials?.[Number.isSafeInteger(index) ? Number(index) : 0];
+      if (!entry) throw new SecretOpsError("pgm_no_credential", "This device holds no membership credential for that group.");
+      return AM.presentMembership({ credential: entry.credential, issuer: entry.issuer, holderSecret: fromB64(h.h), binding });
+    },
+    pgmWipe: async (holder) => {
+      const h = any(holder);
+      if (h && typeof h === "object") {
+        try { fromB64(h.h).fill(0); } catch { /* already gone */ }
+        h.h = "";
+        h.credentials = [];
+      }
+      return h;
+    },
     sacNewHolder: async () => ({ hs: toB64(SAC.generateHolderSecret()) }),
     sacRequest: async (holder) => {
       const pending = await SAC.requestCredential(fromB64(any(holder).hs));
@@ -222,6 +427,11 @@ export function directSecretOps(): SecretOps {
         backupKey.fill(0);
       }
     },
+    callMediaCreate,
+    callMediaStep,
+    callMediaInstall,
+    callMediaRekey,
+    callMediaEnd,
   };
 }
 
@@ -266,7 +476,20 @@ const SPEC: Record<string, { in: Record<number, SealedKind | `${SealedKind}?` | 
   sacPresent: { in: { 0: "saccred", 1: "sacholder" }, out: null },
   backupNewKey: { in: {}, out: "backupkey" },
   backupUnwrap: { in: {}, out: "backupkey" },
+  // Membership credentials: the holder secret lives in the sealed blob; issuance takes only the PUBLIC commitment.
+  pgmNewHolder: { in: {}, out: "pgmcred" },
+  pgmCommitment: { in: { 0: "pgmcred" }, out: null },
+  pgmAccept: { in: { 0: "pgmcred" }, out: "pgmcred", derive: "0" },
+  pgmPresent: { in: { 0: "pgmcred" }, out: null },
+  pgmWipe: { in: { 0: "pgmcred" }, out: "pgmcred", derive: "0" },
   backup: { in: { 0: "backupkey" }, out: null },
+  // Call media: no argument is a sealed object. The media key neither enters nor leaves as a value: it is installed
+  // into the native frame key provider by the host (see key-vault.ts frameInstallKey), so these ops return no secret.
+  callMediaCreate: { in: {}, out: null },
+  callMediaStep: { in: {}, out: null },
+  callMediaInstall: { in: {}, out: null },
+  callMediaRekey: { in: {}, out: null },
+  callMediaEnd: { in: {}, out: null },
 };
 export const SECRET_OPS = Object.keys(SPEC);
 
@@ -281,6 +504,7 @@ function metaOf(kind: SealedKind, obj: any): Record<string, unknown> {
     case "sacpending": return {};
     case "saccred": return { kid: obj?.kid ?? null, attributes: obj?.attributes ?? null };
     case "backupkey": return {};
+    case "pgmcred": return { groupId: obj?.groupId ?? null, kid: obj?.credentials?.[0]?.credential?.kid ?? null, count: Array.isArray(obj?.credentials) ? obj.credentials.length : 0 };
   }
 }
 
@@ -512,6 +736,8 @@ export function compositeKeyVault(nativeVault: KeyVault, nativeKinds: VaultKind[
       }
       return null;
     },
+    // Call-media key hand-off is a native capability; host-software keys cannot install one (fail closed).
+    frameInstallKey: (providerId, keyIndex, key) => (nativeVault.frameInstallKey ? nativeVault.frameInstallKey(providerId, keyIndex, key) : Promise.resolve(false)),
   };
 }
 

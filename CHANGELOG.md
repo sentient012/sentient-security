@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.11.0
+
+- Call media isolation: `session/secret-ops` gains `callMediaCreate/Step/Install/Rekey/End`, and `session/call/hosted`
+  (`HostedCallPqcHandshake`) lets an app drive the hybrid call handshake that runs INSIDE the isolated host. The media
+  base key, the ephemeral X25519/ML-KEM private keys and every rekey key stay in the host; the app receives wire
+  messages, a security state and an opaque handshake id. `session/key-vault` adds `frameInstallKey(providerId,
+  keyIndex, key)` and the host installs media keys directly into the native WebRTC frame-key provider, so no new
+  bridge call carries key material. `@livekit/react-native-webrtc` is patched (Android `RTCCryptoManager`,
+  iOS `WebRTCModule+RTCFrameCryptor`) to expose a native-only install entry point. Fail-closed: without the native
+  hand-off the call does not enable media. Interoperates with peers that run the handshake directly (Business
+  Terminal, pre-0.11 builds). docs/secret-host.md, test/call-media-host.test.mjs.
+- `session/anon-membership` (new, experimental, NOT activated): Sentient's independent implementation of the
+  keyed-verification anonymous credential of Chase-Perrin-Zaverucha (eprint 2019/1416 §3) over Ristretto255 —
+  algebraic MAC over group and scalar attributes, blinded presentation with a keyed `Z` recomputation, hidden holder
+  secret, disclosed group/role/epoch/expiry, per-scope pseudonyms, request binding, epoch-based revocation. Issuance
+  takes a public holder commitment, so the server never holds anything that can present. Host ops `pgmNewHolder`,
+  `pgmCommitment`, `pgmAccept`, `pgmPresent`, `pgmWipe` keep the holder secret and credentials sealed. No Signal code,
+  no AGPL dependency. Verifiable encryption (the paper's per-member identification tag) is NOT implemented and is
+  documented as the next increment; the construction has not been independently reviewed. docs/anon-membership.md,
+  test/anon-membership.test.mjs, test/pgm-host.test.mjs.
+
 ## 0.10.0
 
 - `session/secret-ops` (new): one SecretOps interface for every secret-bearing session step, a direct implementation,

@@ -464,9 +464,31 @@ function isFreshAt(createdAt: string, nowMs: number): boolean {
 // Handshake state machine
 // ============================================================================
 export type CallPqcHandshakeResult = {
-  mediaBaseKey: Uint8Array;
+  /**
+   * The per-call media base key. NULL when the handshake ran inside the isolated host (lib/call/hosted.ts): the key
+   * then exists only behind the host/native boundary and is installed through `installMediaKey`, never returned.
+   */
+  mediaBaseKey: Uint8Array | null;
   peerAttestationVerified: boolean;
+  /** Hosted handshakes only: install the host-held media key into the native frame key provider. */
+  installMediaKey?(providerId: string, keyIndex?: number): Promise<void>;
+  /** Hosted handshakes only: authenticated rekeying whose keys never leave the host. */
+  createRekeyer?(): CallRekeyDriver;
 };
+
+/**
+ * The rekey driver both implementations expose (lib/call/rekey.ts's CallRekeyer, and the hosted one in
+ * lib/call/hosted.ts). `currentEpoch()` is synchronous from local state in both.
+ */
+export type CallRekeyDriver = {
+  maybeStart(force?: boolean): Promise<unknown | null>;
+  handle(message: unknown): Promise<unknown | null>;
+  currentEpoch(): number;
+  dispose(): void;
+};
+
+/** What a completed handshake hands to the call engine (realm-held or host-held media key). */
+export type CallMediaGrant = CallPqcHandshakeResult;
 
 export type CallPqcHandshakeCallbacks = {
   onSecurityState?: (state: CallPqcSecurityState) => void;
