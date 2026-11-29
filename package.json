@@ -115,6 +115,12 @@
       "types": "./dist/experimental/key-vault.d.ts",
       "default": "./dist/experimental/key-vault.js"
     },
+    "./session/secret-ops": {
+      "types": "./dist/experimental/secret-ops.d.ts",
+      "default": "./dist/experimental/secret-ops.js"
+    },
+    "./host/sentient-secret-host.js": "./dist/host/sentient-secret-host.js",
+    "./host/sentient-secret-host.js.sha256": "./dist/host/sentient-secret-host.js.sha256",
     "./session/ratchet": {
       "types": "./dist/experimental/ratchet.d.ts",
       "default": "./dist/experimental/ratchet.js"
@@ -181,7 +187,7 @@
     }
   },
   "scripts": {
-    "build": "node tools/clean.mjs && tsc -p tsconfig.build.json",
+    "build": "node tools/clean.mjs && tsc -p tsconfig.build.json && node tools/build-host-bundle.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && tsc -p tsconfig.experimental.json && node --test test/*.test.mjs",
     "test:packed": "node tools/test-packed.mjs",
@@ -195,6 +201,7 @@
     "@scure/base": "2.2.0"
   },
   "devDependencies": {
+    "esbuild": "0.25.12",
     "typescript": "5.9.3"
   },
   "keywords": [
