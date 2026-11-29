@@ -39,8 +39,8 @@ import { bytesToHex, concatBytes, randomBytes, utf8ToBytes } from "@noble/hashes
 import { canonicalBytes, fromB64, toB64 } from "../encoding/index.js";
 import { hybridSigningInput, signHybrid, signingKeysFromSeeds, verifyHybrid } from "../business/core.js";
 import { ed25519 } from "@noble/curves/ed25519.js";
-import { pqProvider } from "./crypto-provider.js";
-import { RATCHET_PROTOCOL, decrypt, encrypt, initInitiator, initResponder, type RatchetMessage, type RatchetState } from "./ratchet.js";
+import { pqProvider, wipe } from "./crypto-provider.js";
+import { RATCHET_PROTOCOL, decrypt, decryptAsync, encrypt, encryptAsync, initInitiator, initInitiatorAsync, initResponder, type RatchetMessage, type RatchetState } from "./ratchet.js";
 
 export const PQXDH_PROTOCOL = "sentient-pqxdh-v0-experimental" as const;
 export const EXPERIMENTAL = true as const;
@@ -556,12 +556,23 @@ export async function initiateAsync(params: Parameters<typeof initiate>[0]): Pro
   const pqpk = b.pqopk && pqopkOk ? b.pqopk : b.pqspk;
 
   const ikA = fromB64(params.self.ikPriv);
-  const ekPriv = rand(32);
-  const ekPub = x25519.getPublicKey(ekPriv);
-  const spkB = fromB64(b.spk.pub);
-  const dhs = [x25519.getSharedSecret(ikA, spkB), x25519.getSharedSecret(ekPriv, fromB64(b.identity.ik)), x25519.getSharedSecret(ekPriv, spkB)];
-  if (useOpk) dhs.push(x25519.getSharedSecret(ekPriv, fromB64(useOpk.pub)));
   const provider = pqProvider();
+  const spkB = fromB64(b.spk.pub);
+  // X25519 on the native provider when it has it (off the JavaScript thread on phones).
+  const nativeDh = provider.x25519 && provider.x25519Generate ? provider.x25519.bind(provider) : null;
+  let ekPriv: Uint8Array;
+  let ekPub: Uint8Array;
+  if (nativeDh && provider.x25519Generate) {
+    const g = await provider.x25519Generate();
+    ekPriv = g.privateKey;
+    ekPub = g.publicKey;
+  } else {
+    ekPriv = rand(32);
+    ekPub = x25519.getPublicKey(ekPriv);
+  }
+  const dh = (priv: Uint8Array, pub: Uint8Array) => (nativeDh ? nativeDh(priv, pub) : Promise.resolve(x25519.getSharedSecret(priv, pub)));
+  const dhs = await Promise.all([dh(ikA, spkB), dh(ekPriv, fromB64(b.identity.ik)), dh(ekPriv, spkB), ...(useOpk ? [dh(ekPriv, fromB64(useOpk.pub))] : [])]);
+  wipe(ikA);
   const { cipherText, sharedSecret } = provider.mlKem768Encapsulate ? await provider.mlKem768Encapsulate(fromB64(pqpk.pub)) : ml_kem768.encapsulate(fromB64(pqpk.pub), rand(32));
   const { skEc, skPq } = deriveSk(dhs, sharedSecret);
   dhs.forEach((d) => d.fill(0));
@@ -569,8 +580,9 @@ export async function initiateAsync(params: Parameters<typeof initiate>[0]): Pro
   ekPriv.fill(0);
   const me = publicIdentity(params.self);
   const ad = sessionAd(me, b.identity);
-  let state = initInitiator({ skEc, skPq, responderRatchetPub: spkB, ad, rand, pqEpochInterval: params.pqEpochInterval });
-  const first = encrypt(state, params.plaintext, rand);
+  let state = await initInitiatorAsync({ skEc, skPq, responderRatchetPub: spkB, ad, rand, pqEpochInterval: params.pqEpochInterval });
+  wipe(skEc, skPq);
+  const first = await encryptAsync(state, params.plaintext, rand);
   state = first.state;
   const unsigned = {
     v: PQXDH_PROTOCOL,
@@ -634,11 +646,13 @@ export async function respondAsync(params: Parameters<typeof respond>[0]): Promi
   const ikB = fromB64(params.self.ikPriv);
   const spkPriv = fromB64(spkEntry.priv);
   const ekA = fromB64(m.ek);
-  const dhs = [x25519.getSharedSecret(spkPriv, fromB64(m.initiator.ik)), x25519.getSharedSecret(ikB, ekA), x25519.getSharedSecret(spkPriv, ekA)];
-  if (opkPriv) dhs.push(x25519.getSharedSecret(opkPriv, ekA));
   const ct = fromB64(m.pqct);
   if (ct.length !== 1088) throw new PqxdhError("pqct_length");
   const provider = pqProvider();
+  const nativeDh = provider.x25519 ? provider.x25519.bind(provider) : null;
+  const dh = (priv: Uint8Array, pub: Uint8Array) => (nativeDh ? nativeDh(priv, pub) : Promise.resolve(x25519.getSharedSecret(priv, pub)));
+  const dhs = await Promise.all([dh(spkPriv, fromB64(m.initiator.ik)), dh(ikB, ekA), dh(spkPriv, ekA), ...(opkPriv ? [dh(opkPriv, ekA)] : [])]);
+  wipe(ikB);
   const ss = seed && provider.mlKem768DecapsulateSeed ? await provider.mlKem768DecapsulateSeed(fromB64(seed), ct) : ml_kem768.decapsulate(ct, dk);
   const { skEc, skPq } = deriveSk(dhs, ss);
   dhs.forEach((d) => d.fill(0));
@@ -647,7 +661,8 @@ export async function respondAsync(params: Parameters<typeof respond>[0]): Promi
   dk.fill(0);
   const ad = sessionAd(m.initiator, me);
   const state = initResponder({ skEc, skPq, ratchetKeyPair: { pub: x25519.getPublicKey(spkPriv), priv: spkPriv }, ad, pqEpochInterval: params.pqEpochInterval });
-  const opened = decrypt(state, m.first, params.rand);
+  wipe(skEc, skPq);
+  const opened = await decryptAsync(state, m.first, params.rand);
   if (lastResortOnly) {
     store.seenInitial.push(digest);
     while (store.seenInitial.length > MAX_SEEN_INITIAL) store.seenInitial.shift();

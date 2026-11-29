@@ -146,6 +146,10 @@
       "types": "./dist/experimental/witness.d.ts",
       "default": "./dist/experimental/witness.js"
     },
+    "./session/anon-token": {
+      "types": "./dist/experimental/anon-token.d.ts",
+      "default": "./dist/experimental/anon-token.js"
+    },
     "./session/private-group": {
       "types": "./dist/experimental/private-group.d.ts",
       "default": "./dist/experimental/private-group.js"

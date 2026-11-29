@@ -43,6 +43,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { concatBytes, randomBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 
 import { canonicalBytes, fromB64, toB64, utf8Decode } from "../encoding/index.js";
+import { pqProvider, wipe } from "./crypto-provider.js";
 
 export const RATCHET_PROTOCOL = "sentient-tr-v0-experimental" as const;
 export const EXPERIMENTAL = true as const;
@@ -84,8 +85,12 @@ type PqState = {
   send: Chain;
   /** Receiving chains for the current epoch and PQ_RECV_EPOCHS_RETAINED earlier ones. */
   recv: Record<string, Chain>;
-  /** Proposer side: our pending encapsulation key for `epoch`. */
-  proposal: { epoch: number; ek: string; dk: string } | null;
+  /**
+   * Proposer side: our pending encapsulation key for `epoch`. New proposals keep only the
+   * 64-byte FIPS 203 seed (native decapsulation imports it); `dk` (expanded key) is read for
+   * states written before 0.7.0.
+   */
+  proposal: { epoch: number; ek: string; seed?: string; dk?: string } | null;
   /** Responder side: ciphertext to repeat until the proposer acknowledges `epoch`. */
   answer: { epoch: number; ct: string } | null;
   /** Rekey interval (see DEFAULT_PQ_EPOCH_INTERVAL). */
@@ -196,6 +201,33 @@ export function initInitiator(params: { skEc: Uint8Array; skPq: Uint8Array; resp
   };
 }
 
+/** initInitiator() with the ratchet key pair and its DH on the native provider. */
+export async function initInitiatorAsync(params: { skEc: Uint8Array; skPq: Uint8Array; responderRatchetPub: Uint8Array; ad: Uint8Array; rand?: RandomSource; pqEpochInterval?: number }): Promise<RatchetState> {
+  const p = pqProvider();
+  if (!p.x25519 || !p.x25519Generate) return initInitiator(params);
+  const kp = await p.x25519Generate();
+  const dh = await p.x25519(kp.privateKey, params.responderRatchetPub);
+  const { rk, ck } = kdfRk(params.skEc, dh);
+  const state: RatchetState = {
+    v: 1,
+    protocol: RATCHET_PROTOCOL,
+    role: "initiator",
+    ad: toB64(params.ad),
+    dhs: { pub: toB64(kp.publicKey), priv: toB64(kp.privateKey) },
+    dhr: toB64(params.responderRatchetPub),
+    rk: toB64(rk),
+    cks: toB64(ck),
+    ckr: null,
+    ns: 0,
+    nr: 0,
+    pn: 0,
+    skipped: [],
+    pq: initPq("initiator", params.skPq, params.pqEpochInterval),
+  };
+  wipe(dh, kp.privateKey, rk, ck);
+  return state;
+}
+
 /** Responder ("Bob"): its signed prekey pair is the first ratchet key pair. */
 export function initResponder(params: { skEc: Uint8Array; skPq: Uint8Array; ratchetKeyPair: { pub: Uint8Array; priv: Uint8Array }; ad: Uint8Array; pqEpochInterval?: number }): RatchetState {
   return {
@@ -269,6 +301,30 @@ function pqRecvKey(state: RatchetState, epoch: number, n: number): Uint8Array {
   return step.mk;
 }
 
+// --- Expensive operations (sync: Noble; async: the registered native provider) ----------
+type Ops = {
+  decapsulate(ct: Uint8Array, proposal: NonNullable<PqState["proposal"]>): Uint8Array;
+  encapsulate(ek: Uint8Array): { cipherText: Uint8Array; sharedSecret: Uint8Array };
+  dh(priv: Uint8Array, pub: Uint8Array): Uint8Array;
+  dhKeyPair(): { pub: Uint8Array; priv: Uint8Array };
+  kemKeyPair(): { ek: Uint8Array; seed: Uint8Array };
+};
+function nobleOps(rand: RandomSource): Ops {
+  return {
+    decapsulate: (ct, p) => ml_kem768.decapsulate(ct, p.seed ? ml_kem768.keygen(b(p.seed)).secretKey : b(p.dk!)),
+    encapsulate: (ek) => ml_kem768.encapsulate(ek, rand(32)),
+    dh: (priv, pub) => x25519.getSharedSecret(priv, pub),
+    dhKeyPair: () => {
+      const priv = rand(32);
+      return { priv, pub: x25519.getPublicKey(priv) };
+    },
+    kemKeyPair: () => {
+      const seed = rand(64);
+      return { seed, ek: ml_kem768.keygen(seed).publicKey };
+    },
+  };
+}
+
 // --- Post-quantum epoch transitions ------------------------------------------------
 function advanceEpoch(state: RatchetState, epoch: number, ss: Uint8Array) {
   if (epoch !== state.pq.epoch + 1) throw new RatchetError("pq_epoch_order");
@@ -284,21 +340,23 @@ function advanceEpoch(state: RatchetState, epoch: number, ss: Uint8Array) {
   state.skipped = state.skipped.filter(([scope]) => !scope.startsWith("pq|") || Number(scope.split("|")[1]) >= oldest);
 }
 
-function processPqHeader(state: RatchetState, header: RatchetHeader, rand: RandomSource) {
+function processPqHeader(state: RatchetState, header: RatchetHeader, ops: Ops) {
   // Proposer: the peer answered our proposal.
   if (header.pqCt && state.pq.proposal && header.pqCt.epoch === state.pq.proposal.epoch) {
     const ct = b(header.pqCt.ct);
     if (ct.length !== ML_KEM_CT_BYTES) throw new RatchetError("pq_ct_length");
-    const ss = ml_kem768.decapsulate(ct, b(state.pq.proposal.dk));
+    const ss = ops.decapsulate(ct, state.pq.proposal);
     advanceEpoch(state, state.pq.proposal.epoch, ss);
-    state.pq.proposal = null; // dk deleted
+    wipe(ss);
+    state.pq.proposal = null; // decapsulation key (seed) deleted
   }
   // Responder: the peer proposes the next epoch and it is the peer's turn.
   if (header.pqEk && header.pqEk.epoch === state.pq.epoch + 1 && proposerOf(header.pqEk.epoch) !== state.role) {
     const ek = b(header.pqEk.ek);
     if (ek.length !== ML_KEM_EK_BYTES) throw new RatchetError("pq_ek_length");
-    const { cipherText, sharedSecret } = ml_kem768.encapsulate(ek, rand(32));
+    const { cipherText, sharedSecret } = ops.encapsulate(ek);
     advanceEpoch(state, header.pqEk.epoch, sharedSecret);
+    wipe(sharedSecret);
     state.pq.answer = { epoch: header.pqEk.epoch, ct: toB64(cipherText) };
   }
   // The proposer used the new epoch: our answer arrived.
@@ -314,16 +372,45 @@ function messageAd(state: RatchetState, header: RatchetHeader) {
   return concatBytes(b(state.ad), canonicalBytes(header));
 }
 
+/** Whether the next encrypt() proposes a post-quantum epoch (so needs a fresh ML-KEM key pair). */
+function needsProposal(state: RatchetState) {
+  const next = state.pq.epoch + 1;
+  return !state.pq.proposal && !state.pq.answer && proposerOf(next) === state.role && state.pq.send.n + 1 >= state.pq.interval;
+}
+
 export function encrypt(input: RatchetState, plaintext: string, rand: RandomSource = randomBytes): { state: RatchetState; message: RatchetMessage } {
+  return encryptWith(input, plaintext, nobleOps(rand));
+}
+
+/**
+ * encrypt() with the ML-KEM key generation on the registered native provider
+ * (session/crypto-provider), off the JavaScript thread on phones. Same output format.
+ */
+export async function encryptAsync(input: RatchetState, plaintext: string, rand: RandomSource = randomBytes): Promise<{ state: RatchetState; message: RatchetMessage }> {
+  let kem: { ek: Uint8Array; seed: Uint8Array } | null = null;
+  const p = pqProvider();
+  if (input.cks !== null && needsProposal(input) && p.mlKem768Generate) {
+    const g = await p.mlKem768Generate();
+    kem = { ek: g.publicKey, seed: g.seed };
+  }
+  const fallback = nobleOps(rand);
+  try {
+    return encryptWith(input, plaintext, { ...fallback, kemKeyPair: () => (kem ? { ek: kem.ek, seed: kem.seed.slice() } : fallback.kemKeyPair()) });
+  } finally {
+    wipe(kem?.seed);
+  }
+}
+
+function encryptWith(input: RatchetState, plaintext: string, ops: Ops): { state: RatchetState; message: RatchetMessage } {
   const state = clone(input);
   if (state.cks === null) throw new RatchetError("not_ready", "The responder cannot send before receiving the first message.");
   const bytes = utf8ToBytes(plaintext);
   if (bytes.length > MAX_PLAINTEXT_BYTES) throw new RatchetError("too_large");
   // Our turn to propose the next post-quantum epoch?
-  const next = state.pq.epoch + 1;
-  if (!state.pq.proposal && !state.pq.answer && proposerOf(next) === state.role && state.pq.send.n + 1 >= state.pq.interval) {
-    const kp = ml_kem768.keygen(rand(64));
-    state.pq.proposal = { epoch: next, ek: toB64(kp.publicKey), dk: toB64(kp.secretKey) };
+  if (needsProposal(state)) {
+    const kp = ops.kemKeyPair();
+    state.pq.proposal = { epoch: state.pq.epoch + 1, ek: toB64(kp.ek), seed: toB64(kp.seed) };
+    wipe(kp.seed);
   }
   const ec = kdfCk(b(state.cks));
   state.cks = toB64(ec.ck);
@@ -333,8 +420,10 @@ export function encrypt(input: RatchetState, plaintext: string, rand: RandomSour
   if (state.pq.answer) header.pqCt = { epoch: state.pq.answer.epoch, ct: state.pq.answer.ct };
   state.pq.send = { ck: toB64(pqStep.ck), n: state.pq.send.n + 1 };
   state.ns += 1;
-  const { key, nonce } = aeadKeys(kdfHybrid(ec.mk, pqStep.mk));
+  const mk = kdfHybrid(ec.mk, pqStep.mk);
+  const { key, nonce } = aeadKeys(mk);
   const ciphertext = xchacha20poly1305(key, nonce, messageAd(state, header)).encrypt(bytes);
+  wipe(ec.mk, ec.ck, pqStep.mk, pqStep.ck, mk, key);
   return { state, message: { header, nonce: toB64(nonce), ciphertext: toB64(ciphertext) } };
 }
 
@@ -349,6 +438,61 @@ function validateHeader(h: unknown): asserts h is RatchetHeader {
 }
 
 export function decrypt(input: RatchetState, message: RatchetMessage, rand: RandomSource = randomBytes): { state: RatchetState; plaintext: string } {
+  return decryptWith(input, message, nobleOps(rand));
+}
+
+/**
+ * decrypt() with the expensive steps on the registered native provider: ML-KEM decapsulation
+ * (from the stored seed) and encapsulation, both X25519 operations of a DH ratchet step and its
+ * new ratchet key pair. What decryptWith() will ask for is determined from the header and the
+ * state before anything runs; intermediate secrets are wiped. Nothing is committed unless the
+ * AEAD verifies, exactly as in decrypt() (same state transitions, same output).
+ */
+export async function decryptAsync(input: RatchetState, message: RatchetMessage, rand: RandomSource = randomBytes): Promise<{ state: RatchetState; plaintext: string }> {
+  const header = message?.header;
+  validateHeader(header);
+  const p = pqProvider();
+  const fallback = nobleOps(rand);
+  const pre: { decap?: Uint8Array; encap?: { cipherText: Uint8Array; sharedSecret: Uint8Array }; dh1?: Uint8Array; kp?: { pub: Uint8Array; priv: Uint8Array }; dh2?: Uint8Array } = {};
+  try {
+    const prop = input.pq.proposal;
+    const answers = !!(header.pqCt && prop && header.pqCt.epoch === prop.epoch);
+    if (answers && prop!.seed && p.mlKem768DecapsulateSeed) {
+      const ct = b(header.pqCt!.ct);
+      if (ct.length === ML_KEM_CT_BYTES) pre.decap = await p.mlKem768DecapsulateSeed(b(prop!.seed), ct);
+    }
+    const epochAfter = input.pq.epoch + (answers ? 1 : 0);
+    if (header.pqEk && header.pqEk.epoch === epochAfter + 1 && proposerOf(header.pqEk.epoch) !== input.role && p.mlKem768Encapsulate) {
+      const ek = b(header.pqEk.ek);
+      if (ek.length === ML_KEM_EK_BYTES) pre.encap = await p.mlKem768Encapsulate(ek);
+    }
+    const skippedHit = input.skipped.some(([scope]) => scope === `ec|${header.dh}|${header.n}`);
+    if (!skippedHit && header.dh !== input.dhr && p.x25519 && p.x25519Generate) {
+      const peer = b(header.dh);
+      pre.dh1 = await p.x25519(b(input.dhs.priv), peer);
+      const g = await p.x25519Generate();
+      pre.kp = { pub: g.publicKey, priv: g.privateKey };
+      pre.dh2 = await p.x25519(g.privateKey, peer);
+    }
+    let dhCalls = 0;
+    return decryptWith(input, message, {
+      decapsulate: (ct, proposal) => (pre.decap ? pre.decap.slice() : fallback.decapsulate(ct, proposal)),
+      encapsulate: (ek) => (pre.encap ? { cipherText: pre.encap.cipherText, sharedSecret: pre.encap.sharedSecret.slice() } : fallback.encapsulate(ek)),
+      dh: (priv, pub) => {
+        dhCalls += 1;
+        if (dhCalls === 1 && pre.dh1) return pre.dh1.slice();
+        if (dhCalls === 2 && pre.dh2) return pre.dh2.slice();
+        return fallback.dh(priv, pub);
+      },
+      dhKeyPair: () => (pre.kp ? { pub: pre.kp.pub, priv: pre.kp.priv.slice() } : fallback.dhKeyPair()),
+      kemKeyPair: fallback.kemKeyPair,
+    });
+  } finally {
+    wipe(pre.decap, pre.encap?.sharedSecret, pre.dh1, pre.dh2, pre.kp?.priv);
+  }
+}
+
+function decryptWith(input: RatchetState, message: RatchetMessage, ops: Ops): { state: RatchetState; plaintext: string } {
   const header = message?.header;
   validateHeader(header);
   if (typeof message.nonce !== "string" || typeof message.ciphertext !== "string") throw new RatchetError("message_shape");
@@ -358,7 +502,7 @@ export function decrypt(input: RatchetState, message: RatchetMessage, rand: Rand
   // is needed to derive the key of this very message). Nothing is committed
   // unless the AEAD below verifies: `state` is a private copy until returned.
   if (header.pqEpoch + PQ_RECV_EPOCHS_RETAINED < state.pq.epoch) throw new RatchetError("pq_epoch_expired", "Message from an expired post-quantum epoch.");
-  processPqHeader(state, header, rand);
+  processPqHeader(state, header, ops);
   if (header.pqEpoch > state.pq.epoch) throw new RatchetError("pq_epoch_ahead", "Message from a post-quantum epoch this session never agreed.");
 
   // Classical message key (specification 3.5).
@@ -371,13 +515,16 @@ export function decrypt(input: RatchetState, message: RatchetMessage, rand: Rand
       state.ns = 0;
       state.nr = 0;
       state.dhr = header.dh;
-      const r1 = kdfRk(b(state.rk), x25519.getSharedSecret(b(state.dhs.priv), b(state.dhr)));
+      const dh1 = ops.dh(b(state.dhs.priv), b(state.dhr));
+      const r1 = kdfRk(b(state.rk), dh1);
       state.ckr = toB64(r1.ck);
-      const priv = rand(32);
-      state.dhs = { pub: toB64(x25519.getPublicKey(priv)), priv: toB64(priv) };
-      const r2 = kdfRk(r1.rk, x25519.getSharedSecret(priv, b(state.dhr)));
+      const kp = ops.dhKeyPair();
+      state.dhs = { pub: toB64(kp.pub), priv: toB64(kp.priv) };
+      const dh2 = ops.dh(kp.priv, b(state.dhr));
+      const r2 = kdfRk(r1.rk, dh2);
       state.rk = toB64(r2.rk);
       state.cks = toB64(r2.ck);
+      wipe(dh1, dh2, kp.priv, r1.rk, r1.ck, r2.rk, r2.ck);
     }
     if (header.n < state.nr) throw new RatchetError("ec_key_used", "Message key already used (replay or duplicate).");
     skipEc(state, header.n);
@@ -387,13 +534,17 @@ export function decrypt(input: RatchetState, message: RatchetMessage, rand: Rand
     ecMk = step.mk;
   }
   const pqMk = pqRecvKey(state, header.pqEpoch, header.pqN);
-  const { key, nonce } = aeadKeys(kdfHybrid(ecMk, pqMk));
+  const mk = kdfHybrid(ecMk, pqMk);
+  const { key, nonce } = aeadKeys(mk);
+  wipe(ecMk, pqMk, mk);
   if (message.nonce !== toB64(nonce)) throw new RatchetError("nonce_mismatch");
   let bytes: Uint8Array;
   try {
     bytes = xchacha20poly1305(key, nonce, messageAd(state, header)).decrypt(b(message.ciphertext));
   } catch {
     throw new RatchetError("authentication", "Message failed authentication.");
+  } finally {
+    wipe(key);
   }
   return { state, plaintext: utf8Decode(bytes, { fatal: true }) };
 }

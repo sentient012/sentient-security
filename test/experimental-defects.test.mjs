@@ -124,9 +124,9 @@ test("E-4: fork detection by gossip: the same version with a different digest is
   assert.deepEqual(D.compareGossip(forCarol, { version: 1, digest: D.deviceListDigest(v1) }), { status: "peer_behind" });
 });
 
-test("E-5: a sender-key hand-off is accepted only for its authenticated session peer (was: any claimed sender)", () => {
+test("E-5: a sender-key hand-off is accepted only for its authenticated session peer (was: any claimed sender)", async () => {
   const alice = X.newDeviceIdentity("alice", "a1");
-  const { distribution } = G.newSenderChain({ groupId: "g", epoch: 2, sender: alice });
+  const { distribution } = await G.newSenderChain({ groupId: "g", epoch: 2, sender: alice });
   assert.throws(() => G.acceptDistribution(distribution), /unauthenticated/);
   assert.throws(() => G.acceptDistribution(distribution, { userId: "mallory", deviceId: "m1" }), /wrong_sender/, "Mallory relays Alice's chain as if it were hers");
   const victimClaim = { ...distribution, senderUserId: "victim", senderDeviceId: "v1", chainKey: Buffer.from(rnd(32)).toString("base64") };

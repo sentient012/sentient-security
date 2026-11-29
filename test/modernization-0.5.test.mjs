@@ -9,7 +9,6 @@ import { randomBytes } from "node:crypto";
 
 import * as S from "../dist/experimental/sealed-sender.js";
 import * as W from "../dist/experimental/witness.js";
-import * as G from "../dist/experimental/private-group.js";
 import * as B from "../dist/recovery/backup-epochs.js";
 import * as R from "../dist/call/rekey.js";
 import * as F from "../dist/call/frame-web.js";
@@ -139,32 +138,8 @@ test("oblivious directory index: the client gets the same index the directory wr
 });
 
 // ---------------------------------------------------------------- private groups
-test("private groups: opaque roster, encrypted attributes, signed transitions only by admins", () => {
-  const master = G.newGroupMasterKey();
-  const admin = X.newDeviceIdentity("admin", "ad1"), bob = X.newDeviceIdentity("bob", "b1");
-  const adminPub = X.publicIdentity(admin), bobPub = X.publicIdentity(bob);
-  let s = G.genesisState(master, "admin");
-  assert.ok(!Object.keys(s.members).some((k) => /admin|bob/.test(k)) && !JSON.stringify(s).includes('"admin":'), "the stored roster names nobody");
-  const add = G.signChange({ master, state: s, actorUserId: "admin", actorDeviceId: "ad1", ops: [{ op: "add", member: G.memberCiphertext(master, "bob"), role: "member" }], keys: X.signingKeysOf(admin) });
-  s = G.applyChange({ master, state: s, change: add, actorIdentity: adminPub });
-  assert.deepEqual(G.openRoster(master, s).map((m) => m.userId).sort(), ["admin", "bob"]);
-  // A member cannot add someone; the server cannot forge or replay.
-  const sneaky = G.signChange({ master, state: s, actorUserId: "bob", actorDeviceId: "b1", ops: [{ op: "add", member: G.memberCiphertext(master, "eve"), role: "admin" }], keys: X.signingKeysOf(bob) });
-  assert.throws(() => G.applyChange({ master, state: s, change: sneaky, actorIdentity: bobPub }), /not_admin/);
-  assert.throws(() => G.applyChange({ master, state: s, change: add, actorIdentity: adminPub }), /replay_or_rollback/);
-  const forged = { ...G.signChange({ master, state: s, actorUserId: "admin", actorDeviceId: "ad1", ops: [{ op: "remove", member: G.memberCiphertext(master, "bob") }], keys: X.signingKeysOf(bob) }) };
-  assert.throws(() => G.applyChange({ master, state: s, change: forged, actorIdentity: adminPub }), /signature/);
-  const remove = G.signChange({ master, state: s, actorUserId: "admin", actorDeviceId: "ad1", ops: [{ op: "remove", member: G.memberCiphertext(master, "bob") }], keys: X.signingKeysOf(admin) });
-  assert.equal(G.requiresKeyRotation(remove), true);
-  s = G.applyChange({ master, state: s, change: remove, actorIdentity: adminPub });
-  assert.deepEqual(G.openRoster(master, s).map((m) => m.userId), ["admin"]);
-  const title = G.encryptGroupAttribute(master, "name", "Book club");
-  assert.equal(G.decryptGroupAttribute(master, "name", title), "Book club");
-  assert.throws(() => G.decryptGroupAttribute(G.newGroupMasterKey(), "name", title), /attribute/);
-  assert.notEqual(G.memberCiphertext(master, "bob"), G.memberCiphertext(G.newGroupMasterKey(), "bob"), "unlinkable across groups");
-});
+// private groups v1 (identified-actor signatures) was replaced by v2: see test/private-group.test.mjs
 
-// ---------------------------------------------------------------- backup epochs
 test("backup epochs: erasing the supplemental secret makes an old snapshot undecryptable; manifests stop rollback", () => {
   const kb = rnd(32), s1 = rnd(32), s2 = rnd(32);
   const k1 = B.deriveEpochBackupKey({ backupKey: kb, supplemental: s1, userId: "u", epoch: 1 });

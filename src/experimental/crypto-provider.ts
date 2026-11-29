@@ -17,7 +17,8 @@
  */
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
-import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
+import { x25519 } from "@noble/curves/ed25519.js";
+import { bytesToHex, randomBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 
 export type KeyPair = { publicKey: Uint8Array; secretKey: Uint8Array };
 export type AsyncPqProvider = {
@@ -32,13 +33,39 @@ export type AsyncPqProvider = {
   mlKem768Encapsulate?(publicKey: Uint8Array): Promise<{ cipherText: Uint8Array; sharedSecret: Uint8Array }>;
   /** ML-KEM-768 decapsulation with the key given by its 64-byte FIPS 203 seed (d || z). */
   mlKem768DecapsulateSeed?(seed64: Uint8Array, cipherText: Uint8Array): Promise<Uint8Array>;
+  /** A fresh ML-KEM-768 key pair: the public key and its 64-byte FIPS 203 seed (the ratchet stores only the seed). */
+  mlKem768Generate?(): Promise<{ publicKey: Uint8Array; seed: Uint8Array }>;
+  /** A fresh X25519 key pair (RFC 7748): 32-byte private scalar and public key. */
+  x25519Generate?(): Promise<{ publicKey: Uint8Array; privateKey: Uint8Array }>;
+  /** X25519(private, public). MUST reject an all-zero result (low-order peer key). */
+  x25519?(privateKey: Uint8Array, publicKey: Uint8Array): Promise<Uint8Array>;
 };
+
+/** Overwrites secret bytes in place (best effort: JavaScript engines may hold other copies). */
+export function wipe(...buffers: (Uint8Array | null | undefined)[]) {
+  for (const b of buffers) if (b && typeof b.fill === "function") b.fill(0);
+}
+
+const isZero = (b: Uint8Array) => b.every((x) => x === 0);
 
 export const noblePqProvider: AsyncPqProvider = {
   name: "noble",
   mlKem768Encapsulate: async (pk) => ml_kem768.encapsulate(pk),
   mlKem768DecapsulateSeed: async (seed, ct) => ml_kem768.decapsulate(ct, ml_kem768.keygen(seed).secretKey),
   mlKem768Keygen: async (seed) => ml_kem768.keygen(seed),
+  mlKem768Generate: async () => {
+    const seed = randomBytes(64);
+    return { publicKey: ml_kem768.keygen(seed).publicKey, seed };
+  },
+  x25519Generate: async () => {
+    const privateKey = x25519.utils.randomSecretKey();
+    return { privateKey, publicKey: x25519.getPublicKey(privateKey) };
+  },
+  x25519: async (privateKey, publicKey) => {
+    const out = x25519.getSharedSecret(privateKey, publicKey);
+    if (isZero(out)) throw new Error("x25519_low_order");
+    return out;
+  },
   mlDsa65PublicKey: async (seed) => ml_dsa65.keygen(seed).publicKey,
   mlDsa65Sign: async (seed, msg) => ml_dsa65.sign(msg, ml_dsa65.keygen(seed).secretKey),
   mlDsa65Verify: async (pk, msg, sig) => {
@@ -91,9 +118,40 @@ export function webCryptoPqProvider(subtle: any, name = "webcrypto"): AsyncPqPro
     }
     return k!;
   };
+  const X = { name: "X25519" };
+  // PKCS#8 PrivateKeyInfo for an X25519 key (RFC 8410): fixed 16-byte prefix || 32-byte scalar.
+  const X_PKCS8_PREFIX = Uint8Array.from([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04, 0x20]);
   return {
     name,
     mlKem768Keygen: noblePqProvider.mlKem768Keygen,
+    mlKem768Generate: async () => {
+      const kp = await subtle.generateKey(kem, true, ["encapsulateBits", "decapsulateBits"]);
+      const seed = new Uint8Array(await subtle.exportKey("raw-seed", kp.privateKey));
+      const publicKey = new Uint8Array(await subtle.exportKey("raw-public", kp.publicKey));
+      if (seed.length !== 64) throw new Error("ml_kem_seed_length");
+      return { publicKey, seed };
+    },
+    x25519Generate: async () => {
+      const kp = await subtle.generateKey(X, true, ["deriveBits"]);
+      const pkcs8 = new Uint8Array(await subtle.exportKey("pkcs8", kp.privateKey));
+      const privateKey = pkcs8.slice(pkcs8.length - 32);
+      wipe(pkcs8);
+      return { privateKey, publicKey: new Uint8Array(await subtle.exportKey("raw", kp.publicKey)) };
+    },
+    x25519: async (privateKey, publicKey) => {
+      const der = new Uint8Array(48);
+      der.set(X_PKCS8_PREFIX);
+      der.set(privateKey, 16);
+      try {
+        const priv = await subtle.importKey("pkcs8", der, X, false, ["deriveBits"]);
+        const pub = await subtle.importKey("raw", publicKey, X, true, []);
+        const out = new Uint8Array(await subtle.deriveBits({ name: "X25519", public: pub }, priv, 256));
+        if (isZero(out)) throw new Error("x25519_low_order");
+        return out;
+      } finally {
+        wipe(der);
+      }
+    },
     mlKem768Encapsulate: async (publicKey) => {
       const k = await subtle.importKey("raw-public", publicKey, kem, false, ["encapsulateBits"]);
       const out = await subtle.encapsulateBits(kem, k);
@@ -151,6 +209,25 @@ export async function checkProvider(candidate: AsyncPqProvider): Promise<string 
     if (candidate.mlKem768DecapsulateSeed) {
       const enc = ml_kem768.encapsulate(refKem.publicKey);
       if (bytesToHex(await candidate.mlKem768DecapsulateSeed(kemSeed, enc.cipherText)) !== bytesToHex(enc.sharedSecret)) return "ml_kem_decapsulation_mismatch";
+    }
+    if (candidate.mlKem768Generate) {
+      const g = await candidate.mlKem768Generate();
+      if (g.seed.length !== 64 || bytesToHex(ml_kem768.keygen(g.seed).publicKey) !== bytesToHex(g.publicKey)) return "ml_kem_generate_mismatch";
+    }
+    if (candidate.x25519Generate || candidate.x25519) {
+      if (!candidate.x25519Generate || !candidate.x25519) return "x25519_incomplete";
+      const a = await candidate.x25519Generate();
+      if (bytesToHex(x25519.getPublicKey(a.privateKey)) !== bytesToHex(a.publicKey)) return "x25519_public_key_mismatch";
+      const bPriv = new Uint8Array(32).map((_, i) => (i * 11 + 9) & 0xff);
+      const bPub = x25519.getPublicKey(bPriv);
+      if (bytesToHex(await candidate.x25519(a.privateKey, bPub)) !== bytesToHex(x25519.getSharedSecret(bPriv, a.publicKey))) return "x25519_shared_secret_mismatch";
+      let lowOrderRejected = false;
+      try {
+        await candidate.x25519(a.privateKey, new Uint8Array(32));
+      } catch {
+        lowOrderRejected = true;
+      }
+      if (!lowOrderRejected) return "x25519_accepts_low_order";
     }
     return null;
   } catch (error) {
