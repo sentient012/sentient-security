@@ -225,3 +225,51 @@ export async function verifyPresentation(params: { presentation: Presentation; k
 
 /** Day number (UTC) used for expiry and for day scopes. */
 export const sacDay = (at = new Date()) => dayOf(at);
+
+// --- Authenticated issuer keys (0.9.0, F-17) ---------------------------------------------------------------
+// 0.8.0 clients pinned each issuer key on FIRST USE (TOFU). From 0.9.0 the issuer public keys are published in an
+// ISSUER KEY SET signed OFFLINE by pinned SAC root keys (hybrid Ed25519 + ML-DSA-65; tools/sac-keyset.mjs):
+//   KeySet = { v: "sentient-sac-keyset-v1", version, validFrom, validUntil, keys: [{ purpose, kid, publicKey }],
+//              revokedKids: [] } + signatures [{ rootId, signature }] (>= threshold distinct pinned roots).
+// A client accepts an issuer key only if (kid, publicKey) is in a valid, unexpired set and the kid is not revoked;
+// a newer version supersedes older ones (stored; never rolled back). Rotation = a new set with the next quarters'
+// keys, signed before the old set expires; compromise = a set revoking the kid.
+// Note: BBS over BLS12-381 is a CLASSICAL construction (not post-quantum); only the key-set signatures are hybrid.
+import { signHybrid, verifyHybrid } from "../business/core.js";
+export const SAC_KEYSET_PROTOCOL = "sentient-sac-keyset-v1" as const;
+const KEYSET_CONTEXT = `${SAC_KEYSET_PROTOCOL}/keyset`;
+export type SacRoot = { rootId: string; ed25519_public_key: string; ml_dsa_public_key: string };
+export type IssuerKeySetBody = { v: typeof SAC_KEYSET_PROTOCOL; version: number; validFrom: string; validUntil: string; keys: { purpose: string; kid: string; publicKey: string }[]; revokedKids: string[] };
+export type IssuerKeySet = IssuerKeySetBody & { signatures: { rootId: string; signature: { ed25519: string; mlDsa: string } }[] };
+type RootSigningKeys = { ed25519PrivateKey: Uint8Array; ed25519PublicKey: Uint8Array; mlDsaSecretKey: Uint8Array; mlDsaPublicKey: Uint8Array };
+const keysetBody = (s: IssuerKeySetBody): IssuerKeySetBody => ({ v: s.v, version: s.version, validFrom: s.validFrom, validUntil: s.validUntil, keys: s.keys.map((k) => ({ purpose: k.purpose, kid: k.kid, publicKey: k.publicKey })), revokedKids: [...(s.revokedKids || [])] });
+
+export function signIssuerKeySet(body: IssuerKeySetBody, signers: { rootId: string; keys: RootSigningKeys }[]): IssuerKeySet {
+  if (body.v !== SAC_KEYSET_PROTOCOL || !Number.isSafeInteger(body.version) || body.version < 1 || !(Date.parse(body.validUntil) > Date.parse(body.validFrom))) throw new Error("sac_keyset_shape");
+  const fields = keysetBody(body);
+  return { ...fields, signatures: signers.map((s) => ({ rootId: s.rootId, signature: signHybrid(KEYSET_CONTEXT, fields, s.keys) })) };
+}
+
+/** Verifies a key set against pinned roots; `minVersion`: the newest version this client already accepted. */
+export function verifyIssuerKeySet(set: unknown, roots: { keys: SacRoot[]; threshold: number }, opts: { now?: Date; minVersion?: number } = {}): { ok: true; set: IssuerKeySet } | { ok: false; reason: string } {
+  const s = set as IssuerKeySet;
+  const now = (opts.now ?? new Date()).getTime();
+  if (!s || s.v !== SAC_KEYSET_PROTOCOL || !Number.isSafeInteger(s.version) || !Array.isArray(s.keys) || !Array.isArray(s.signatures)) return { ok: false, reason: "shape" };
+  if ((opts.minVersion ?? 0) > s.version) return { ok: false, reason: "rollback" };
+  if (!(Date.parse(s.validFrom) <= now && now < Date.parse(s.validUntil))) return { ok: false, reason: "validity" };
+  const fields = keysetBody(s);
+  const good = new Set<string>();
+  for (const sig of s.signatures) {
+    const r = roots.keys.find((k) => k.rootId === sig?.rootId);
+    if (r && !good.has(r.rootId) && verifyHybrid(KEYSET_CONTEXT, fields, sig.signature, r).both) good.add(r.rootId);
+  }
+  if (good.size < Math.max(1, roots.threshold)) return { ok: false, reason: "signatures" };
+  return { ok: true, set: s };
+}
+
+/** The authenticated public key of `kid` for `purpose`, or null (unknown, mismatching or revoked). */
+export function issuerKeyFromSet(set: IssuerKeySet, purpose: string, kid: string, publicKey: string): string | null {
+  if (set.revokedKids.includes(kid)) return null;
+  const k = set.keys.find((x) => x.kid === kid && x.purpose === purpose);
+  return k && k.publicKey === publicKey ? k.publicKey : null;
+}
