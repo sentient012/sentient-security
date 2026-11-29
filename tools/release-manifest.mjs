@@ -1,0 +1,159 @@
+// Release integrity for @sentient012/security and the projects that use it (PMA-15).
+//
+//   node tools/release-manifest.mjs sbom <projectDir> <out.json>
+//       CycloneDX 1.5 SBOM from <projectDir>/package-lock.json (every installed npm package with version, license,
+//       resolved URL and the lockfile's integrity hash), plus, when present, the project's Edge Functions
+//       (supabase/functions/*: deno.json import maps, remote imports, vendored library files with SHA-256) and the
+//       native modules declared in app.json/app.config plugins.
+//   node tools/release-manifest.mjs manifest <out.json> --tarball <tgz> [--app <dir>] [--website <dir>]
+//       Versioned release manifest: library version, git commit and tag, tarball SHA-512 (npm integrity) and
+//       SHA-256, every file in the tarball with SHA-256, the commits of the consuming repositories, SHA-256 of every
+//       migration and of every Edge Function source file. Plain data, no signature (signing is CI's job:
+//       .github/workflows/release.yml uses npm provenance / Sigstore; nothing here claims a signature).
+//   node tools/release-manifest.mjs check --tarball <tgz> [--app <dir>] [--website <dir>]
+//       Release consistency (exit 1 on any mismatch): the tarball's package.json version equals this library's
+//       version and its dist/ equals a fresh build of this source; every consumer's package.json, lockfile entry
+//       (version AND integrity) and installed node_modules copy name exactly that version and tarball; vendored Edge
+//       Function libraries match the tarball byte for byte and every Edge Function imports the current vendor
+//       version only. This is the check that would have caught "manifest and lockfile say 0.6.0, node_modules has
+//       0.7.0".
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, relative, resolve } from "node:path";
+
+const LIB = resolve(new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
+const sha = (alg, buf) => createHash(alg).update(buf).digest(alg === "sha512" ? "base64" : "hex");
+const json = (p) => JSON.parse(readFileSync(p, "utf8"));
+const args = process.argv.slice(2);
+const opt = (name) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : undefined; };
+const git = (dir, ...a) => { try { return execFileSync("git", ["-C", dir, ...a], { encoding: "utf8" }).trim(); } catch { return null; } };
+
+function walk(dir, filter = () => true, base = dir) {
+  if (!existsSync(dir)) return [];
+  const out = [];
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, e.name);
+    if (e.isDirectory()) { if (e.name !== "node_modules" && e.name !== ".git") out.push(...walk(full, filter, base)); }
+    else if (filter(full)) out.push(relative(base, full).replace(/\\/g, "/"));
+  }
+  return out.sort();
+}
+
+function extract(tarball) {
+  const dir = mkdtempSync(join(tmpdir(), "sentient-tgz-"));
+  execFileSync("tar", ["--force-local", "-xzf", tarball, "-C", dir]);
+  return { dir: join(dir, "package"), cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+// ---------------------------------------------------------------------------------------------
+function sbom(projectDir) {
+  const lock = json(join(projectDir, "package-lock.json"));
+  const pkg = json(join(projectDir, "package.json"));
+  const components = [];
+  for (const [path, info] of Object.entries(lock.packages || {})) {
+    if (!path) continue;
+    const name = info.name || path.split("node_modules/").pop();
+    const comp = { type: "library", "bom-ref": `${name}@${info.version}`, name, version: info.version, purl: `pkg:npm/${name.startsWith("@") ? "%40" + name.slice(1) : name}@${info.version}`, scope: info.dev ? "optional" : "required" };
+    if (info.license) comp.licenses = [{ license: { id: String(info.license) } }];
+    if (info.integrity) { const [alg, b64] = String(info.integrity).split("-"); comp.hashes = [{ alg: alg.toUpperCase().replace("SHA", "SHA-"), content: Buffer.from(b64, "base64").toString("hex") }]; }
+    if (info.resolved) comp.externalReferences = [{ type: "distribution", url: info.resolved }];
+    components.push(comp);
+  }
+  const fnDir = join(projectDir, "supabase", "functions");
+  for (const fn of existsSync(fnDir) ? readdirSync(fnDir) : []) {
+    const dir = join(fnDir, fn);
+    if (!statSync(dir).isDirectory() || fn.startsWith("_") || !existsSync(join(dir, "index.ts"))) continue;
+    const files = walk(dir, (f) => /\.(ts|js|json)$/.test(f) && !f.endsWith("deno.lock"));
+    const imports = new Set();
+    for (const f of files) for (const m of readFileSync(join(dir, f), "utf8").matchAll(/from\s+["'](https?:\/\/[^"']+|npm:[^"']+|jsr:[^"']+|\.\.\/_vendor\/[^/"']+)/g)) imports.add(m[1]);
+    const map = existsSync(join(dir, "deno.json")) ? json(join(dir, "deno.json")).imports || {} : {};
+    components.push({ type: "application", "bom-ref": `edge-function:${fn}`, name: `edge-function/${fn}`, hashes: [{ alg: "SHA-256", content: sha("sha256", Buffer.concat(files.map((f) => readFileSync(join(dir, f))))) }],
+      properties: [...[...imports].sort().map((v) => ({ name: "sentient:import", value: v })), ...Object.entries(map).map(([k, v]) => ({ name: "sentient:import-map", value: `${k} -> ${v}` }))] });
+  }
+  const vendorRoot = join(fnDir, "_vendor");
+  for (const v of existsSync(vendorRoot) ? readdirSync(vendorRoot) : []) {
+    const sums = join(vendorRoot, v, "SHA256SUMS");
+    if (!existsSync(sums)) continue;
+    components.push({ type: "library", "bom-ref": `vendored:${v}`, name: `@sentient012/security (vendored ${v})`, version: v.replace(/^security-/, ""), properties: readFileSync(sums, "utf8").trim().split("\n").map((l) => ({ name: "sentient:file-sha256", value: l })) });
+  }
+  return { bomFormat: "CycloneDX", specVersion: "1.5", serialNumber: `urn:uuid:${crypto.randomUUID()}`, version: 1,
+    metadata: { timestamp: new Date().toISOString(), tools: [{ vendor: "Sentient", name: "release-manifest.mjs", version: json(join(LIB, "package.json")).version }],
+      component: { type: "application", name: pkg.name, version: pkg.version, properties: [{ name: "sentient:git-commit", value: git(projectDir, "rev-parse", "HEAD") || "unknown" }] } },
+    components };
+}
+
+// ---------------------------------------------------------------------------------------------
+function manifest(tarball, consumers) {
+  const bytes = readFileSync(tarball);
+  const { dir, cleanup } = extract(tarball);
+  try {
+    const pkg = json(join(dir, "package.json"));
+    const repoManifest = (d) => d && ({
+      commit: git(d, "rev-parse", "HEAD"), branch: git(d, "rev-parse", "--abbrev-ref", "HEAD"), dirty: !!git(d, "status", "--porcelain", "--untracked-files=no"),
+      dependency: json(join(d, "package.json")).dependencies?.["@sentient012/security"] ?? null,
+      migrations: walk(join(d, "supabase", "migrations"), (f) => f.endsWith(".sql")).map((f) => ({ file: f, sha256: sha("sha256", readFileSync(join(d, "supabase", "migrations", f))) })),
+      edgeFunctions: walk(join(d, "supabase", "functions"), (f) => /\.(ts|js|json)$/.test(f) && !/deno\.lock$/.test(f) && !/[\\/]_vendor[\\/]/.test(f)).map((f) => ({ file: f, sha256: sha("sha256", readFileSync(join(d, "supabase", "functions", f))) })),
+    });
+    return {
+      v: "sentient-release-manifest-v1",
+      library: { name: pkg.name, version: pkg.version, commit: git(LIB, "rev-parse", "HEAD"), tag: git(LIB, "describe", "--tags", "--exact-match", "HEAD"), dirty: !!git(LIB, "status", "--porcelain", "--untracked-files=no") },
+      tarball: { file: tarball.replace(/\\/g, "/").split("/").pop(), integrity: `sha512-${sha("sha512", bytes)}`, sha256: sha("sha256", bytes), files: walk(dir).map((f) => ({ file: f, sha256: sha("sha256", readFileSync(join(dir, f))) })) },
+      consumers: Object.fromEntries(Object.entries(consumers).filter(([, d]) => d).map(([k, d]) => [k, repoManifest(d)])),
+      signatures: "none in this file; see .github/workflows/release.yml (npm provenance) for signed attestations",
+      createdAt: new Date().toISOString(),
+    };
+  } finally { cleanup(); }
+}
+
+// ---------------------------------------------------------------------------------------------
+function check(tarball, consumers) {
+  const problems = [];
+  const bytes = readFileSync(tarball);
+  const integrity = `sha512-${sha("sha512", bytes)}`;
+  const { dir, cleanup } = extract(tarball);
+  try {
+    const pkg = json(join(dir, "package.json"));
+    const lib = json(join(LIB, "package.json"));
+    if (pkg.version !== lib.version) problems.push(`tarball is ${pkg.version}, library source is ${lib.version}`);
+    for (const f of walk(join(dir, "dist"))) {
+      const local = join(LIB, "dist", f);
+      if (!existsSync(local) || sha("sha256", readFileSync(local)) !== sha("sha256", readFileSync(join(dir, "dist", f)))) problems.push(`tarball dist/${f} differs from this source's build`);
+    }
+    for (const [name, d] of Object.entries(consumers)) {
+      if (!d) continue;
+      const dep = json(join(d, "package.json")).dependencies?.["@sentient012/security"];
+      if (dep !== pkg.version) problems.push(`${name}: package.json pins ${dep}, release is ${pkg.version}`);
+      const entry = json(join(d, "package-lock.json")).packages?.["node_modules/@sentient012/security"];
+      if (entry?.version !== pkg.version) problems.push(`${name}: lockfile has ${entry?.version}`);
+      if (entry?.integrity !== integrity) problems.push(`${name}: lockfile integrity ${entry?.integrity} != tarball ${integrity}`);
+      const installed = join(d, "node_modules", "@sentient012", "security", "package.json");
+      if (existsSync(installed) && json(installed).version !== pkg.version) problems.push(`${name}: node_modules has ${json(installed).version}`);
+      const fnDir = join(d, "supabase", "functions");
+      for (const f of walk(fnDir, (p) => /\.ts$/.test(p) && !/[\\/]_vendor[\\/]/.test(p))) {
+        for (const m of readFileSync(join(fnDir, f), "utf8").matchAll(/_vendor\/security-([0-9.]+)\//g)) if (m[1] !== pkg.version) problems.push(`${name}: supabase/functions/${f} imports vendored ${m[1]}`);
+      }
+      const vendor = join(fnDir, "_vendor", `security-${pkg.version}`);
+      if (existsSync(join(vendor, "SHA256SUMS"))) {
+        for (const line of readFileSync(join(vendor, "SHA256SUMS"), "utf8").trim().split("\n")) {
+          const [h, f] = line.trim().split(/\s+/);
+          const inTar = join(dir, "dist", f);
+          if (!existsSync(inTar) || sha("sha256", readFileSync(inTar)) !== h) problems.push(`${name}: vendored ${f} does not match the tarball`);
+          if (!existsSync(join(vendor, f)) || sha("sha256", readFileSync(join(vendor, f))) !== h) problems.push(`${name}: vendored ${f} differs from its SHA256SUMS`);
+        }
+      }
+    }
+  } finally { cleanup(); }
+  return problems;
+}
+
+const [cmd] = args;
+const consumers = { app: opt("app"), website: opt("website") };
+if (cmd === "sbom") { writeFileSync(args[2], JSON.stringify(sbom(resolve(args[1])), null, 2) + "\n"); console.log(`SBOM written: ${args[2]}`); }
+else if (cmd === "manifest") { writeFileSync(args[1], JSON.stringify(manifest(opt("tarball"), consumers), null, 2) + "\n"); console.log(`manifest written: ${args[1]}`); }
+else if (cmd === "check") {
+  const problems = check(opt("tarball"), consumers);
+  if (problems.length) { console.error(problems.map((p) => `MISMATCH ${p}`).join("\n")); process.exit(1); }
+  console.log("release consistent: library, tarball, lockfiles, installed copies and vendored Edge Function code agree");
+} else { console.error("usage: release-manifest.mjs sbom|manifest|check ..."); process.exit(2); }

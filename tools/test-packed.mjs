@@ -20,6 +20,9 @@ cpSync(join(root, "test", "vectors"), join(project, "test", "vectors"), { recurs
 // negative.test.mjs reaches into dist/internal for one helper; map it to the installed package.
 mkdirSync(join(project, "dist", "internal"), { recursive: true });
 writeFileSync(join(project, "dist", "internal", "time.js"), 'export * from "../../node_modules/@sentient012/security/dist/internal/time.js";\n');
+// legacy-parity.test.mjs and scenarios.mjs import the test-vector helpers from dist/testing (shipped in the package).
+mkdirSync(join(project, "dist", "testing"), { recursive: true });
+writeFileSync(join(project, "dist", "testing", "index.js"), 'export * from "../../node_modules/@sentient012/security/dist/testing/index.js";\n');
 try {
   sh("node", ["--test", "test/legacy-parity.test.mjs", "test/negative.test.mjs"], project);
   console.log(`packed-package tests passed against ${tarball}`);

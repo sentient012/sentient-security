@@ -1,7 +1,24 @@
+# Signed release of @sentient012/security (PMA-15).
+#
+# MANUAL ONLY (changed in 0.8.0; before, any pushed v*.*.* tag started this job): the founder publishes, so pushing
+# a release tag never starts a publication by itself. The protected "npm-publish" environment still requires a
+# maintainer's approval.
+#
+# Owner setup (once): npmjs.com -> @sentient012/security -> Settings -> Trusted publishing: add the GitHub Actions
+# publisher sentient012/sentient-security, workflow release.yml, environment npm-publish. No npm token is stored.
+# Run: Actions -> release -> Run workflow with the tag (e.g. v0.8.0) and the SHA-512 integrity of the reviewed
+# tarball in D:\Sentient\npm-release. The job publishes only a tarball it rebuilt from that tag whose integrity
+# equals the reviewed one, with npm provenance (Sigstore) and a GitHub build-provenance attestation.
 name: release
 on:
-  push:
-    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.8.0)"
+        required: true
+      integrity:
+        description: "npm integrity of the reviewed tarball (sha512-...)"
+        required: true
 permissions:
   contents: read
 jobs:
@@ -11,9 +28,10 @@ jobs:
     permissions:
       contents: read
       id-token: write          # npm trusted publishing (OIDC) + provenance
+      attestations: write      # build-provenance attestation of the tarball
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with: { persist-credentials: false }
+        with: { ref: "${{ inputs.tag }}", persist-credentials: false }
       - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
         with: { node-version: "24.11.1", registry-url: "https://registry.npmjs.org" }
       - run: npm install -g npm@11.6.2
@@ -21,7 +39,26 @@ jobs:
       - run: npm test
       - run: npm run verify:pack
       - name: Tag matches package version
+        env: { TAG: "${{ inputs.tag }}" }
         run: |
           version="$(node -p "require('./package.json').version")"
-          test "v${version}" = "${GITHUB_REF_NAME}"
-      - run: npm publish --provenance --access public
+          test "v${version}" = "${TAG}"
+      - name: Rebuilt tarball equals the reviewed one
+        env: { EXPECTED: "${{ inputs.integrity }}" }
+        run: |
+          npm pack
+          file="$(ls sentient012-security-*.tgz)"
+          got="sha512-$(openssl dgst -sha512 -binary "$file" | base64 -w0)"
+          echo "built ${file} ${got}"
+          test "${got}" = "${EXPECTED}" || { echo "The rebuilt tarball differs from the reviewed one; not publishing."; exit 1; }
+      - name: SBOM (CycloneDX)
+        run: node tools/release-manifest.mjs sbom . sbom.cdx.json
+      - uses: actions/attest-build-provenance@v2
+        with: { subject-path: "sentient012-security-*.tgz" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ inputs.tag }}
+          path: |
+            sentient012-security-*.tgz
+            sbom.cdx.json
+      - run: npm publish sentient012-security-*.tgz --provenance --access public

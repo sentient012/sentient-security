@@ -9,8 +9,10 @@ const [info] = JSON.parse(out);
 const files = info.files.map((f) => f.path).sort();
 // src/ is shipped on purpose: reviewers can read the exact source next to the build output.
 const allowed = [
-  /^dist\/[a-z0-9-]+(\/[a-z0-9-]+)*\.(js|d\.ts)$/,
-  /^src\/(?!testing\/.*vector)[a-z0-9-]+(\/[a-z0-9-]+)*\.(js|ts)$/,
+  /^dist\/[a-z0-9_-]+(\/[a-z0-9_-]+)*\.(js|d\.ts)$/,
+  /^src\/(?!testing\/.*vector)[a-z0-9_-]+(\/[a-z0-9_-]+)*\.(js|ts)$/,
+  // Vendored BSD-3-Clause code: its license, provenance note and upstream checksums ship with it.
+  /^src\/third_party\/bbs-signatures\/(LICENSE|README\.md|UPSTREAM-SHA256SUMS)$/,
   /^(LICENSE|NOTICE|README\.md|SECURITY\.md|THREAT_MODEL\.md|PROTOCOLS\.md|CHANGELOG\.md|THIRD_PARTY_NOTICES\.md|RESEARCHERS\.md|ROADMAP\.md|docs\/session-protocols\.md|package\.json)$/,
 ];
 const bad = files.filter((f) => !allowed.some((re) => re.test(f)));

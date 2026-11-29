@@ -129,3 +129,11 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
+
+## @digitalbazaar/bbs-signatures 3.1.0 (vendored in src/third_party/bbs-signatures)
+
+BSD-3-Clause. Copyright (c) 2022-2026 Digital Bazaar, Inc. All rights reserved. The full license text is in
+`src/third_party/bbs-signatures/LICENSE` (shipped in the package). Source: the npm tarball
+@digitalbazaar/bbs-signatures@3.1.0 (checksums in `src/third_party/bbs-signatures/UPSTREAM-SHA256SUMS`). Only
+`lib/crypto.js` is changed (platform CSPRNG through @noble/hashes); `lib/crypto-browser.js` is omitted. Used by
+`session/anon-credential` for BBS signatures, Blind BBS and BBS pseudonyms over @noble/curves BLS12-381.
