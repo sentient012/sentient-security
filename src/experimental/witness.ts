@@ -32,6 +32,8 @@ import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 
 import { signHybrid, verifyHybrid } from "../business/core.js";
 import { type LogPublicKey, type SignedTreeHead, verifyConsistency, verifyTreeHead } from "./transparency.js";
+import { canonicalize } from "../encoding/index.js";
+import { sha256 } from "@noble/hashes/sha2.js";
 
 export const WITNESS_PROTOCOL = "sentient-kt-witness-v1" as const;
 const COSIGN_CONTEXT = `${WITNESS_PROTOCOL}/cosignature`;
@@ -181,3 +183,121 @@ export function finalizeIndex(params: { accountId: string; blind: string; blinde
   }
 }
 
+
+// --- Dynamic witness trust configuration (0.9.0, F-04 / PMA-06) ------------------------------------------
+//
+// Clients no longer hard-code "these witnesses, this quorum". They pin CONFIGURATION ROOT keys and a bootstrap
+// configuration (by hash); later configurations are signed documents:
+//   WitnessConfig = { v, logId, version, prevHash, issuedAt, expiresAt, quorum, minOperators,
+//                     witnesses: [{ witnessId, ed25519_public_key, ml_dsa_public_key, operator, independent,
+//                                   validFrom, revokedAt? }],
+//                     roots: { keys: [hybrid public keys], threshold } }
+//   signatures: [{ rootId, signature }], at least `threshold` distinct roots OF THE CURRENT configuration.
+// Update rules (verifyWitnessConfigUpdate):
+//   * version = current.version + 1 and prevHash = configHash(current) (hash chain; no rollback, no fork);
+//   * signed by the current roots' threshold (root rotation = a config naming new roots, signed by the old ones);
+//   * quorum and minOperators never decrease, and a non-revoked independent witness is never dropped without a
+//     revocation entry, unless EVERY current root signs (one compromised root cannot weaken trust);
+//   * witness keys are immutable per id (rotation = new id + revocation of the old); revocations are permanent;
+//   * expired configs are refused; clients keep the newest accepted version (rollback protection).
+// Head acceptance (verifyCosignedHeadWithConfig): `quorum` distinct, unrevoked, currently valid witnesses cosigned
+// exactly the head, from at least `minOperators` distinct operators. `independent` is the operator attestation
+// published in the config; software counts operators, it cannot prove organisational independence.
+export const WITNESS_CONFIG_PROTOCOL = "sentient-kt-witness-config-v1" as const;
+const CONFIG_CONTEXT = `${WITNESS_CONFIG_PROTOCOL}/config`;
+export type RootPublicKey = { rootId: string; ed25519_public_key: string; ml_dsa_public_key: string };
+export type ConfiguredWitness = WitnessPublicKey & { operator: string; independent: boolean; validFrom: string; revokedAt?: string | null };
+export type WitnessConfigBody = {
+  v: typeof WITNESS_CONFIG_PROTOCOL; logId: string; version: number; prevHash: string | null; issuedAt: string; expiresAt: string;
+  quorum: number; minOperators: number; witnesses: ConfiguredWitness[]; roots: { keys: RootPublicKey[]; threshold: number };
+};
+export type WitnessConfig = WitnessConfigBody & { signatures: { rootId: string; signature: HybridSig }[] };
+
+const configBody = (c: WitnessConfigBody | WitnessConfig): WitnessConfigBody => ({
+  v: c.v, logId: c.logId, version: c.version, prevHash: c.prevHash, issuedAt: c.issuedAt, expiresAt: c.expiresAt, quorum: c.quorum, minOperators: c.minOperators,
+  witnesses: c.witnesses.map((w) => ({ witnessId: w.witnessId, ed25519_public_key: w.ed25519_public_key, ml_dsa_public_key: w.ml_dsa_public_key, operator: w.operator, independent: !!w.independent, validFrom: w.validFrom, revokedAt: w.revokedAt ?? null })),
+  roots: { keys: c.roots.keys.map((k) => ({ rootId: k.rootId, ed25519_public_key: k.ed25519_public_key, ml_dsa_public_key: k.ml_dsa_public_key })), threshold: c.roots.threshold },
+});
+export function configHash(c: WitnessConfigBody | WitnessConfig): string {
+  return bytesToHex(sha256(utf8ToBytes(canonicalize(configBody(c)))));
+}
+
+function checkConfigShape(c: WitnessConfigBody): string | null {
+  const int = (x: unknown) => Number.isSafeInteger(x) && (x as number) >= 0;
+  if (!c || c.v !== WITNESS_CONFIG_PROTOCOL || typeof c.logId !== "string" || !int(c.version) || c.version < 1) return "shape";
+  if (!int(c.quorum) || c.quorum < 1 || !int(c.minOperators) || c.minOperators < 1 || !Array.isArray(c.witnesses) || c.witnesses.length > 64) return "shape";
+  if (!Number.isFinite(Date.parse(c.issuedAt)) || !Number.isFinite(Date.parse(c.expiresAt)) || Date.parse(c.expiresAt) <= Date.parse(c.issuedAt)) return "dates";
+  const ids = new Set(c.witnesses.map((w) => w.witnessId));
+  if (ids.size !== c.witnesses.length || c.witnesses.some((w) => typeof w.operator !== "string" || !w.operator || !Number.isFinite(Date.parse(w.validFrom)))) return "witnesses";
+  const live = c.witnesses.filter((w) => !w.revokedAt);
+  if (live.length < c.quorum) return "quorum_unreachable";
+  if (new Set(live.map((w) => w.operator)).size < c.minOperators) return "operators_unreachable";
+  if (!c.roots || !Array.isArray(c.roots.keys) || !c.roots.keys.length || !int(c.roots.threshold) || c.roots.threshold < 1 || c.roots.threshold > c.roots.keys.length) return "roots";
+  if (new Set(c.roots.keys.map((k) => k.rootId)).size !== c.roots.keys.length) return "roots";
+  return null;
+}
+
+/** Root signing (offline tooling: tools/witness-config.mjs). */
+export function signWitnessConfig(body: WitnessConfigBody, signers: { rootId: string; keys: SigningKeys }[]): WitnessConfig {
+  const problem = checkConfigShape(body);
+  if (problem) throw new WitnessError(`config_${problem}`);
+  const fields = configBody(body);
+  return { ...fields, signatures: signers.map((s) => ({ rootId: s.rootId, signature: signHybrid(CONFIG_CONTEXT, fields, s.keys) })) };
+}
+
+function rootsSigning(c: WitnessConfig, roots: RootPublicKey[]): Set<string> {
+  const fields = configBody(c);
+  const ok = new Set<string>();
+  for (const s of c.signatures || []) {
+    const k = roots.find((r) => r.rootId === s?.rootId);
+    if (k && !ok.has(k.rootId) && verifyHybrid(CONFIG_CONTEXT, fields, s.signature, k).both) ok.add(k.rootId);
+  }
+  return ok;
+}
+
+/** Bootstrap: the pinned configuration must match the pinned hash and carry its own root threshold. */
+export function verifyBootstrapConfig(c: WitnessConfig, pinnedHash: string): { ok: true } | { ok: false; reason: string } {
+  const problem = checkConfigShape(c);
+  if (problem) return { ok: false, reason: problem };
+  if (configHash(c) !== pinnedHash) return { ok: false, reason: "pinned_hash" };
+  if (rootsSigning(c, c.roots.keys).size < c.roots.threshold) return { ok: false, reason: "signatures" };
+  return { ok: true };
+}
+
+/** Accepts `next` only as the direct, authorized successor of `current`. */
+export function verifyWitnessConfigUpdate(current: WitnessConfig, next: unknown, now: Date = new Date()): { ok: true; config: WitnessConfig } | { ok: false; reason: string } {
+  const n = next as WitnessConfig;
+  const problem = checkConfigShape(n);
+  if (problem) return { ok: false, reason: problem };
+  if (n.logId !== current.logId) return { ok: false, reason: "log" };
+  if (n.version <= current.version) return { ok: false, reason: "rollback" };
+  if (n.version !== current.version + 1 || n.prevHash !== configHash(current)) return { ok: false, reason: "chain" };
+  if (Date.parse(n.expiresAt) <= now.getTime()) return { ok: false, reason: "expired" };
+  const signed = rootsSigning(n, current.roots.keys);
+  if (signed.size < current.roots.threshold) return { ok: false, reason: "signatures" };
+  const weakens = n.quorum < current.quorum || n.minOperators < current.minOperators
+    || current.witnesses.some((w) => w.independent && !w.revokedAt && !n.witnesses.some((x) => x.witnessId === w.witnessId));
+  if (weakens && signed.size < current.roots.keys.length) return { ok: false, reason: "weakening_needs_all_roots" };
+  for (const w of n.witnesses) {
+    const old = current.witnesses.find((x) => x.witnessId === w.witnessId);
+    if (old && (old.ed25519_public_key !== w.ed25519_public_key || old.ml_dsa_public_key !== w.ml_dsa_public_key)) return { ok: false, reason: "witness_key_changed" };
+    if (old?.revokedAt && !w.revokedAt) return { ok: false, reason: "unrevoke" };
+  }
+  return { ok: true, config: n };
+}
+
+/** Witnesses that count at `now` (valid, not revoked). */
+export function activeWitnesses(c: WitnessConfig, now: Date = new Date()): ConfiguredWitness[] {
+  return c.witnesses.filter((w) => Date.parse(w.validFrom) <= now.getTime() && (!w.revokedAt || Date.parse(w.revokedAt) > now.getTime()));
+}
+
+/** Head acceptance under a configuration: quorum distinct active witnesses from at least minOperators operators. */
+export function verifyCosignedHeadWithConfig(params: { head: Checkpoint; cosignatures: unknown[]; config: WitnessConfig; now?: Date }): { ok: boolean; count: number; operators: number; witnesses: string[]; reason?: string } {
+  const now = params.now ?? new Date();
+  if (Date.parse(params.config.expiresAt) <= now.getTime()) return { ok: false, count: 0, operators: 0, witnesses: [], reason: "config_expired" };
+  const active = activeWitnesses(params.config, now);
+  const r = verifyCosignedHead({ head: params.head, cosignatures: params.cosignatures, witnesses: active, quorum: params.config.quorum, now });
+  const operators = new Set(r.witnesses.map((id) => active.find((w) => w.witnessId === id)!.operator)).size;
+  const ok = r.ok && operators >= params.config.minOperators;
+  return { ok, count: r.count, operators, witnesses: r.witnesses, ...(ok ? {} : { reason: r.ok ? "operators" : "quorum" }) };
+}
