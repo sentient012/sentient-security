@@ -58,6 +58,7 @@ import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import { canonicalBytes, canonicalize, fromB64, toB64, utf8Decode } from "../encoding/index.js";
 import { hybridSigningInput } from "../business/core.js";
 import { pqProvider } from "./crypto-provider.js";
+import { padToBucket } from "./sealed-sender.js";
 
 export const PRIVATE_GROUP_PROTOCOL = "sentient-private-group-v2" as const;
 const CHANGE_CONTEXT = `${PRIVATE_GROUP_PROTOCOL}/change`;
@@ -635,7 +636,8 @@ export function sealMailboxItem(p: { stateKey: string; groupId: string; keyEpoch
   if (!/^[0-9a-f]{32}$/.test(p.groupId) || !Number.isSafeInteger(p.keyEpoch) || !Number.isSafeInteger(p.epoch) || p.keyEpoch < 0 || p.epoch < 0) throw fail("format");
   const n = (p.rand ?? randomBytes)(24);
   const k = mailboxKey(p.stateKey, p.groupId, p.keyEpoch, p.epoch);
-  const c = xchacha20poly1305(k, n, mailboxAad(p.groupId, p.keyEpoch, p.epoch)).encrypt(canonicalBytes(p.message));
+  // F-12: padded to a size bucket (sealed-sender padToBucket); openMailboxItem returns the message without it.
+  const c = xchacha20poly1305(k, n, mailboxAad(p.groupId, p.keyEpoch, p.epoch)).encrypt(padToBucket({ m: p.message }));
   k.fill(0);
   return { v: MAILBOX_PROTOCOL, n: toB64(n), c: toB64(c) };
 }
@@ -644,7 +646,8 @@ export function openMailboxItem<T = unknown>(p: { stateKey: string; groupId: str
   if (!p.item || p.item.v !== MAILBOX_PROTOCOL || typeof p.item.n !== "string" || typeof p.item.c !== "string") throw fail("format");
   const k = mailboxKey(p.stateKey, p.groupId, p.keyEpoch, p.epoch);
   try {
-    return JSON.parse(utf8Decode(xchacha20poly1305(k, fromB64(p.item.n), mailboxAad(p.groupId, p.keyEpoch, p.epoch)).decrypt(fromB64(p.item.c)), { fatal: true })) as T;
+    const opened = JSON.parse(utf8Decode(xchacha20poly1305(k, fromB64(p.item.n), mailboxAad(p.groupId, p.keyEpoch, p.epoch)).decrypt(fromB64(p.item.c)), { fatal: true }));
+    return (opened && typeof opened === "object" && "m" in opened && "pad" in opened ? opened.m : opened) as T;
   } catch {
     throw fail("mailbox");
   } finally {

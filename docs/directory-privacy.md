@@ -1,0 +1,37 @@
+# Directory (key-transparency index) privacy — what the operator learns, and the two-operator path
+
+## Deployed (0.8.0 + 0.9.0)
+* Index = VOPRF_k(account) (ristretto255, RFC 9497 suite), evaluated blindly by kt-log; the app verifies the DLEQ proof
+  against the pinned public key. The account id never appears in the log or in lookups.
+* Lookups are session-less (no account token) — 0.8.0.
+* 0.9.0: every indexed lookup is a batch of exactly 8 anonymous queries (`kt_find_indexed_entries`): the real query at a
+  random position, decoys from indices this device resolved before, random filler.
+
+## What the operator can still learn (stated exactly)
+* It holds k and the account→index table (`private.kt_directory_index`, needed to append entries and to redact them on
+  account deletion), so it can recognise an index as an account.
+* Per request: up to 8 indices, of which the random filler is recognisable (no entry). It cannot tell which of the real
+  ones was wanted, but it learns that the requester knows all real ones in the batch (they are earlier lookups).
+* Network metadata: IP address and timing; there is no relay.
+* Sentient's mutual-contact architecture already gives the server the contact graph; directory privacy cannot hide what
+  the contact tables reveal.
+
+## Two non-colluding operators (protocol ready; needs an independent operator — external)
+Index' = VOPRF_kB( VOPRF_kA(account) ), A = Sentient, B = an independent organisation.
+1. Client blinds the account for A (existing `oprf` action), unblinds, obtains i_A, verifies A's DLEQ proof.
+2. Client blinds i_A (as the input bytes of the same RFC 9497 suite) for B; B runs the identical evaluation service
+   (the kt-log `oprf` action code with its own key, no other state); client unblinds, verifies B's proof → Index'.
+3. Neither A nor B alone can map an account to Index'. The log writer must not learn the mapping either: entries are
+   appended with an index the client computed, together with an authorization the server can check without the
+   mapping (e.g. the account session + a one-time binding the client signs with its device key, verified by A before
+   accepting, then forgotten). Account deletion: the client (or a recovery path) must supply Index' to redact.
+4. Migration: re-index every account (both clients and log entries) under Index'; dual lookup for one release.
+Software needed once B exists: B's deployment (same function, own secret), a pinned B public key in the apps, the
+chained client computation (two calls to the existing blind/finalize functions), the append-authorization RPC and the
+re-index migration. Until then this path is not enabled and nothing claims operator-private lookups.
+
+## Stronger alternatives evaluated
+* PIR (e.g. SimplePIR/DoublePIR): hides the queried index from a single operator; costs MBs per query at this log size
+  growth and needs new server infrastructure — not deployable without new paid resources.
+* Mixnet/relay separation (Oblivious HTTP with an independent relay): hides IP from the operator; needs an independent
+  relay operator (external) — the app's anonymous client is compatible with an OHTTP gateway in front of the functions.

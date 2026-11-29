@@ -203,7 +203,9 @@ export function sealMessage(params: {
   recipient: SealedRecipient;
   rand?: RandomSource;
 }): SealedEnvelope {
-  const inner = canonicalBytes({ v: SEALED_SENDER_PROTOCOL, certificate: params.certificate, content: params.content, to: params.recipient.deviceId });
+  // F-12 (0.9.0): the sealed plaintext is padded to a size bucket (512 B, then powers of two) with a field the
+  // recipient ignores, so the delivery server sees a coarse size class instead of the exact message length.
+  const inner = padToBucket({ v: SEALED_SENDER_PROTOCOL, certificate: params.certificate, content: params.content, to: params.recipient.deviceId });
   if (inner.length > MAX_CONTENT_BYTES) throw fail("too_large");
   return hybridSeal({
     plaintext: inner,
@@ -294,4 +296,13 @@ export function assertSenderMatches(certificate: SenderCertificate, authenticate
 /** Server-side deduplication tag for an envelope (no content, no sender). */
 export function envelopeTag(envelope: SealedEnvelope): string {
   return bytesToHex(sha256(utf8ToBytes(`${envelope.ephemeralX25519PublicKey}|${envelope.mlKemCiphertext}|${envelope.nonce}`))).slice(0, 32);
+}
+
+/** Canonical JSON padded with a "pad" field to the next size bucket (512 B minimum, then powers of two). */
+export function padToBucket(value: Record<string, unknown>): Uint8Array {
+  const base = canonicalBytes({ ...value, pad: "" });
+  let bucket = 512;
+  while (bucket < base.length) bucket *= 2;
+  const padLen = bucket - base.length;
+  return canonicalBytes({ ...value, pad: "0".repeat(padLen) });
 }
