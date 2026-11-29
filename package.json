@@ -35,7 +35,10 @@
     "docs/witness-operators.md",
     "docs/triple-ratchet-v1.md",
     "docs/key-vault.md",
-    "docs/directory-privacy.md"
+    "docs/directory-privacy.md",
+    "tools/directory-operator.mjs",
+    "docs/directory-operators.md",
+    "tools/oblivious-relay-worker.mjs"
   ],
   "exports": {
     "./package.json": "./package.json",
@@ -119,6 +122,10 @@
       "types": "./dist/experimental/secret-ops.d.ts",
       "default": "./dist/experimental/secret-ops.js"
     },
+    "./session/oblivious-directory": {
+      "types": "./dist/experimental/oblivious-directory.d.ts",
+      "default": "./dist/experimental/oblivious-directory.js"
+    },
     "./host/sentient-secret-host.js": "./dist/host/sentient-secret-host.js",
     "./host/sentient-secret-host.js.sha256": "./dist/host/sentient-secret-host.js.sha256",
     "./session/ratchet": {
@@ -201,6 +208,8 @@
     "@scure/base": "2.2.0"
   },
   "devDependencies": {
+    "@hpke/chacha20poly1305": "1.8.1",
+    "@hpke/core": "1.10.1",
     "esbuild": "0.25.12",
     "typescript": "5.9.3"
   },
