@@ -227,3 +227,60 @@ test("older iOS split: classical keys in the native vault, ML-DSA/ML-KEM as host
   assert.ok([...kvStore.keys()].some((k) => k.includes("mldsa65")), "ML-DSA key persisted by native storage, not in app storage");
   assert.ok(![...kvStore.keys()].some((k) => k.includes(":ik") || k.includes("ed25519")), "classical keys stay in the native vault");
 });
+
+test("SAC/BBS holder in the host: issuance, finalization and unlinkable presentation; holder secret and blinds sealed", async () => {
+  const S = await import("../dist/experimental/anon-credential.js");
+  const { ops } = nativeHost();
+  const key = S.issuerKeyPair(new Uint8Array(32).fill(7), "att-upload:2026q4");
+  const today = S.sacDay();
+  const attributes = { purpose: "att-upload", policyClass: "adult", context: "*", expiryDay: today + 1 };
+  const holder = await ops.sacNewHolder();
+  assert.ok(SO.isSealed(holder) && holder.k === "sacholder");
+  const req = await ops.sacRequest(holder);
+  assert.ok(SO.isSealed(req.pending) && !JSON.stringify(req).includes("secretProverBlind"));
+  const response = await S.issueCredential({ key, commitment: req.commitment, attributes, entropy: 5n });
+  const cred = await ops.sacFinalize(holder, req.pending, { response, issuer: S.publicOf(key), expect: { purpose: "att-upload" } });
+  assert.ok(SO.isSealed(cred) && cred.k === "saccred" && !JSON.stringify(cred).includes("secretProverBlind"));
+  assert.equal(ops.sacAttributes(cred).expiryDay, today + 1);
+  const binding = { aud: "sealed-attachment/create", scope: `day:${today}`, request: S.requestDigest({ size: 10 }) };
+  const p1 = await ops.sacPresent(cred, holder, binding);
+  const p2 = await ops.sacPresent(cred, holder, { ...binding, scope: `day:${today + 1}` });
+  assert.equal((await S.verifyPresentation({ presentation: p1, keys: [S.publicOf(key)], binding, purpose: "att-upload", classes: ["adult"] })).pseudonym, p1.pseudonym, "verifies (throws otherwise)");
+  assert.notEqual(p1.pseudonym, p2.pseudonym, "different scopes: unlinkable pseudonyms");
+  // A legacy hex holder secret (SecureStore, < 0.10.0) is adopted once; credentials made with it keep working.
+  const legacy = S.generateHolderSecret();
+  const hex = Buffer.from(legacy).toString("hex");
+  const adopted = await ops.adopt("sacholder", hex);
+  const pending2 = await S.requestCredential(legacy);
+  const resp2 = await S.issueCredential({ key, commitment: pending2.commitment, attributes, entropy: 6n });
+  const plainCred = await S.finalizeCredential({ holderSecret: legacy, pending: pending2, response: resp2, issuer: S.publicOf(key), expect: { purpose: "att-upload" } });
+  const sealedCred = await ops.adopt("saccred", plainCred);
+  const p3 = await ops.sacPresent(sealedCred, adopted, binding);
+  assert.equal((await S.verifyPresentation({ presentation: p3, keys: [S.publicOf(key)], binding, purpose: "att-upload", classes: ["adult"] })).pseudonym, p3.pseudonym);
+});
+
+test("backup key in the host: wrap/unwrap, epoch seal/open, manifest and head interoperate with the library", async () => {
+  const RK = await import("../dist/recovery/keys.js");
+  const BE = await import("../dist/recovery/backup-epochs.js");
+  const { ops } = nativeHost();
+  const userId = "11111111-2222-3333-4444-555555555555";
+  const legacyKey = randomBytes(32);
+  const bk = await ops.adopt("backupkey", b64(legacyKey));
+  assert.ok(SO.isSealed(bk) && bk.k === "backupkey");
+  const wrapKey = randomBytes(32);
+  const wrapped = await ops.backup(bk, "wrap", { wrapKey: b64(wrapKey), userId });
+  assert.deepEqual(Buffer.from(RK.unwrapBackupKey(wrapKey, wrapped, userId)), Buffer.from(legacyKey), "the library unwraps what the host wrapped");
+  const bk2 = await ops.backupUnwrap(b64(wrapKey), wrapped, userId);
+  const supplemental = b64(randomBytes(32));
+  const body = await ops.backup(bk2, "epochSeal", { supplemental, userId, epoch: 3, version: 7, snapshot: { messages: [{ id: "m", text: "hi" }] } });
+  const epochKey = BE.deriveEpochBackupKey({ backupKey: legacyKey, supplemental: Buffer.from(supplemental, "base64"), userId, epoch: 3 });
+  assert.equal(RK.openBackup(epochKey, userId, body).snapshot.messages[0].text, "hi");
+  assert.equal((await ops.backup(bk, "epochOpen", { supplemental, userId, epoch: 3, body })).version, 7);
+  const manifest = await ops.backup(bk, "sealManifest", { userId, epoch: 3, counter: 7, chunks: [body] });
+  assert.equal(BE.verifyManifest({ backupKey: legacyKey, manifest, userId, minCounter: 7 }).counter, 7);
+  const head = await ops.backup(bk, "sealHead", { userId, manifest, previous: null });
+  assert.equal((await ops.backup(bk, "verifyHead", { userId, head })).counter, BE.verifyBackupHead({ backupKey: legacyKey, userId, head }).counter);
+  assert.equal(await ops.backup(bk, "headIndex", { userId }), BE.backupHeadIndex(legacyKey, userId));
+  await assert.rejects(ops.backup(bk, "export", {}), (e) => e.code === "op");
+  assert.ok(!JSON.stringify(bk).includes(b64(legacyKey)));
+});

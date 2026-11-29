@@ -41,11 +41,14 @@ import * as R from "./ratchet.js";
 import * as G from "./group-sender-keys.js";
 import * as SS from "./sealed-sender.js";
 import * as F from "./franking.js";
+import * as SAC from "./anon-credential.js";
+import * as RK from "../recovery/keys.js";
+import * as BE from "../recovery/backup-epochs.js";
 import { isVaultRef, type KeyVault, type VaultInfo, type VaultKind, VaultError } from "./key-vault.js";
 
 export const SEALED_ENVELOPE = "sentient-sealed-v1" as const;
 export const SECRET_OPS_HOST_PROTOCOL = "sentient-secret-ops-host-v1" as const;
-export type SealedKind = "identity" | "prekeys" | "session" | "gchain" | "franking";
+export type SealedKind = "identity" | "prekeys" | "session" | "gchain" | "franking" | "sacholder" | "sacpending" | "saccred" | "backupkey";
 export type SealedEnvelope = { v: typeof SEALED_ENVELOPE; k: SealedKind; s: string; g: number; m: Record<string, unknown>; n: string; c: string };
 export class SecretOpsError extends Error {
   code: string;
@@ -101,7 +104,21 @@ export interface SecretOps {
 
   newFrankingEphemeral(): Promise<unknown>;
   frankMessage(params: { token: unknown; ephemeral: unknown; fields: Record<string, unknown> }): Promise<unknown>;
+
+  /** SAC / BBS holder (anonymous credentials): the holder secret and prover blinds never leave the host. */
+  sacNewHolder(): Promise<unknown>;
+  sacRequest(holder: unknown): Promise<{ commitment: string; pending: unknown }>;
+  sacFinalize(holder: unknown, pending: unknown, params: { response: unknown; issuer: { kid: string; publicKey: string }; expect: Record<string, unknown> }): Promise<unknown>;
+  sacPresent(credential: unknown, holder: unknown, binding: { aud: string; scope: string; request: string }): Promise<SAC.Presentation>;
+  /** Public attributes of a (sealed or plain) credential. */
+  sacAttributes(credential: unknown): Record<string, unknown> | null;
+
+  /** Backup key (history backups): generated, unwrapped and used only in the host. */
+  backupNewKey(): Promise<unknown>;
+  backupUnwrap(wrapKey: string, wrapped: string, userId: string): Promise<unknown>;
+  backup(backupKey: unknown, fn: BackupFn, params: Record<string, any>): Promise<any>;
 }
+export type BackupFn = "wrap" | "epochSeal" | "epochOpen" | "legacyOpen" | "sealManifest" | "verifyManifest" | "sealHead" | "verifyHead" | "headIndex";
 
 /* ------------------------------ direct implementation ------------------------------------------ */
 
@@ -175,6 +192,36 @@ export function directSecretOps(): SecretOps {
     decryptGroupV0: async (chain, m, identity) => G.decryptGroupV0(any(chain), any(m), any(identity)),
     newFrankingEphemeral: () => F.newFrankingEphemeral(),
     frankMessage: (p) => F.frankMessage({ token: any(p.token), ephemeral: any(p.ephemeral), fields: any(p.fields) }),
+    sacNewHolder: async () => ({ hs: toB64(SAC.generateHolderSecret()) }),
+    sacRequest: async (holder) => {
+      const pending = await SAC.requestCredential(fromB64(any(holder).hs));
+      return { commitment: pending.commitment, pending };
+    },
+    sacFinalize: (holder, pending, p) => SAC.finalizeCredential({ holderSecret: fromB64(any(holder).hs), pending: any(pending), response: any(p.response), issuer: p.issuer, expect: any(p.expect) }),
+    sacPresent: (credential, holder, binding) => SAC.present({ credential: any(credential), holderSecret: fromB64(any(holder).hs), binding }),
+    sacAttributes: (c) => (isSealed(c) ? ((c.m.attributes as Record<string, unknown>) ?? null) : (any(c)?.attributes ?? null)),
+    backupNewKey: async () => ({ k: toB64(randomBytes(32)) }),
+    backupUnwrap: async (wrapKey, wrapped, userId) => ({ k: toB64(RK.unwrapBackupKey(fromB64(wrapKey), wrapped, userId)) }),
+    backup: async (bk, fn, p) => {
+      const backupKey = fromB64(any(bk).k);
+      const epochKey = () => BE.deriveEpochBackupKey({ backupKey, supplemental: fromB64(p.supplemental), userId: p.userId, epoch: p.epoch });
+      try {
+        switch (fn) {
+          case "wrap": return RK.wrapBackupKey(fromB64(p.wrapKey), backupKey, p.userId);
+          case "epochSeal": { const k = epochKey(); try { return RK.sealBackup(k, p.userId, p.version, p.snapshot); } finally { k.fill(0); } }
+          case "epochOpen": { const k = epochKey(); try { return RK.openBackup(k, p.userId, p.body); } finally { k.fill(0); } }
+          case "legacyOpen": return RK.openBackup(backupKey, p.userId, p.sealed);
+          case "sealManifest": return BE.sealManifest({ backupKey, userId: p.userId, epoch: p.epoch, counter: p.counter, chunks: p.chunks, anchoredCounter: p.anchoredCounter });
+          case "verifyManifest": return BE.verifyManifest({ backupKey, manifest: p.manifest, userId: p.userId, minCounter: p.minCounter });
+          case "sealHead": return BE.sealBackupHead({ backupKey, userId: p.userId, manifest: p.manifest, previous: p.previous });
+          case "verifyHead": return BE.verifyBackupHead({ backupKey, userId: p.userId, head: p.head });
+          case "headIndex": return BE.backupHeadIndex(backupKey, p.userId);
+          default: throw new SecretOpsError("op");
+        }
+      } finally {
+        backupKey.fill(0);
+      }
+    },
   };
 }
 
@@ -213,6 +260,13 @@ const SPEC: Record<string, { in: Record<number, SealedKind | `${SealedKind}?` | 
   decryptGroupV0: { in: { 0: "gchain" }, out: { state: "gchain" }, derive: "0" },
   newFrankingEphemeral: { in: {}, out: "franking" },
   frankMessage: { in: { 0: "plain" }, out: null },
+  sacNewHolder: { in: {}, out: "sacholder" },
+  sacRequest: { in: { 0: "sacholder" }, out: { pending: "sacpending" } },
+  sacFinalize: { in: { 0: "sacholder", 1: "sacpending" }, out: "saccred" },
+  sacPresent: { in: { 0: "saccred", 1: "sacholder" }, out: null },
+  backupNewKey: { in: {}, out: "backupkey" },
+  backupUnwrap: { in: {}, out: "backupkey" },
+  backup: { in: { 0: "backupkey" }, out: null },
 };
 export const SECRET_OPS = Object.keys(SPEC);
 
@@ -223,6 +277,10 @@ function metaOf(kind: SealedKind, obj: any): Record<string, unknown> {
     case "gchain": return { v: obj?.v ?? null, iteration: Number(obj?.iteration ?? 0) };
     case "identity": return { vault: isVaultRef(obj?.ikPriv), pub: obj?.pub ?? null };
     case "franking": return { publicKey: obj?.publicKey ?? null };
+    case "sacholder": return {};
+    case "sacpending": return {};
+    case "saccred": return { kid: obj?.kid ?? null, attributes: obj?.attributes ?? null };
+    case "backupkey": return {};
   }
 }
 
@@ -281,7 +339,19 @@ export function createIsolatedHost(env: HostEnv) {
     }
     if (req.op === "adoptPlain") {
       const kind = req.args[0] as SealedKind;
-      if (!["session", "prekeys", "gchain", "franking"].includes(kind)) throw new SecretOpsError("op");
+      if (!["session", "prekeys", "gchain", "franking", "sacholder", "saccred", "backupkey"].includes(kind)) throw new SecretOpsError("op");
+      if (kind === "backupkey" && !isSealed(req.args[1])) {
+        // Legacy backup key (base64, 32 bytes) kept in SecureStore before 0.10.0.
+        const raw = fromB64(String(req.args[1] ?? ""));
+        if (raw.length !== 32) throw new SecretOpsError("backup_key");
+        return seal("backupkey", { k: toB64(raw) });
+      }
+      if (kind === "sacholder" && !isSealed(req.args[1])) {
+        // Legacy holder secret (hex, 48 bytes) kept in SecureStore before 0.10.0.
+        const hex = String(req.args[1] ?? "");
+        if (!/^[0-9a-f]{96}$/.test(hex)) throw new SecretOpsError("sac_holder");
+        return seal("sacholder", { hs: toB64(Uint8Array.from(hex.match(/../g)!, (x) => parseInt(x, 16))) });
+      }
       return isSealed(req.args[1]) ? req.args[1] : seal(kind, req.args[1]);
     }
     const lineage = new Map<string, { s: string; g: number }>();
@@ -391,6 +461,7 @@ export function hostSecretOps(transport: (requestJson: string) => Promise<string
       if (scopes.length && opts.commit) await opts.commit(scopes);
     },
   } as any;
+  self.sacAttributes = (c: unknown) => (isSealed(c) ? ((c.m.attributes as Record<string, unknown>) ?? null) : ((c as any)?.attributes ?? null));
   for (const op of SECRET_OPS) if (op !== "adoptPlain") self[op] = (...args: unknown[]) => call(op, ...args);
   return self;
 }
