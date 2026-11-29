@@ -41,7 +41,11 @@ import { xchacha20poly1305 } from "@noble/ciphers/chacha.js";
 import { bytesToHex, randomBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 
 import { canonicalBytes, constantTimeEqualText, fromB64, toB64, utf8Decode } from "../encoding/index.js";
-import { hybridOpen, hybridSeal, type SealedBox } from "../kem/index.js";
+import { hybridOpen, hybridOpenAsync, hybridSeal, type SealedBox } from "../kem/index.js";
+import { assertNotVault, handleOfRef, isVaultRef, keyVault } from "./key-vault.js";
+import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
+import { x25519 } from "@noble/curves/ed25519.js";
+import { pqProvider } from "./crypto-provider.js";
 import { signHybrid, verifyHybrid } from "../business/core.js";
 
 export const SEALED_SENDER_PROTOCOL = "sentient-sealed-sender-v1" as const;
@@ -218,10 +222,46 @@ export function openSealedMessage(params: { envelope: unknown; keys: SealedOpenK
   if (!env || env.v !== SEALED_SENDER_PROTOCOL || typeof env.pq !== "string") throw fail("format");
   if (env.to !== params.keys.deviceId) throw fail("not_for_this_device");
   const pqSecret = params.keys.pqSecretById(env.pq);
+  assertNotVault(params.keys.ikPriv, pqSecret);
   if (!pqSecret) throw fail("unknown_prekey", "The PQ prekey this envelope was sealed to is no longer held.");
   const plain = hybridOpen({
     box: env,
     recipientPrivate: { x25519PrivateKey: params.keys.ikPriv, mlKemSecretKey: pqSecret },
+    kdfInfo: SEAL_INFO,
+    fail: (code) => fail(code),
+  });
+  let inner: any;
+  try {
+    inner = JSON.parse(utf8Decode(plain, { fatal: true }));
+  } catch {
+    throw fail("format");
+  }
+  if (inner?.v !== SEALED_SENDER_PROTOCOL || inner.to !== params.keys.deviceId) throw fail("binding");
+  if (!verifySenderCertificate(inner.certificate, params.roots, params.now)) throw fail("certificate", "The sender certificate is invalid, expired or from an unknown issuer.");
+  return { certificate: inner.certificate, content: inner.content };
+}
+
+
+/**
+ * openSealedMessage with the private keys given by key-vault handles ("vault:..."): the identity X25519 key and the
+ * signed ML-KEM prekey (its 64-byte seed handle), or by raw values (then the registered native provider is used).
+ * Identical checks and output.
+ */
+export async function openSealedMessageAsync(params: { envelope: unknown; keys: SealedOpenKeys; roots: CertificateTrustRoot[]; now?: Date }): Promise<{ certificate: SenderCertificate; content: unknown }> {
+  const env = params.envelope as SealedEnvelope;
+  if (!env || env.v !== SEALED_SENDER_PROTOCOL || typeof env.pq !== "string") throw fail("format");
+  if (env.to !== params.keys.deviceId) throw fail("not_for_this_device");
+  const pqSecret = params.keys.pqSecretById(env.pq);
+  if (!pqSecret) throw fail("unknown_prekey", "The PQ prekey this envelope was sealed to is no longer held.");
+  const ik = params.keys.ikPriv;
+  const plain = await hybridOpenAsync({
+    box: env,
+    x25519: async (eph) => {
+      if (isVaultRef(ik)) return keyVault().x25519(handleOfRef(ik), eph);
+      const p = pqProvider();
+      return p.x25519 ? p.x25519(fromB64(ik), eph) : x25519.getSharedSecret(fromB64(ik), eph);
+    },
+    decapsulate: async (ct) => (isVaultRef(pqSecret) ? keyVault().mlKemDecapsulate(handleOfRef(pqSecret), ct) : ml_kem768.decapsulate(ct, fromB64(pqSecret))),
     kdfInfo: SEAL_INFO,
     fail: (code) => fail(code),
   });

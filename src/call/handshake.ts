@@ -58,6 +58,7 @@ import { concatBytes, randomBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import { base64 } from "@scure/base";
 
 import { canonicalBytesCallV1, canonicalizeCallV1 } from "../encoding/index.js";
+import { handleOfRef, keyVault } from "../experimental/key-vault.js";
 
 
 // ============================================================================
@@ -225,6 +226,8 @@ export type LocalSigningKeys = {
   mlDsaSeed: Uint8Array;
   mlDsaSecretKey: Uint8Array;
   mlDsaPublicKey: Uint8Array;
+  /** 0.9.0 (PMA-09): when set, the private keys live in the key vault and the byte fields above are empty. */
+  vault?: { ed25519: string; mlDsa: string };
 };
 
 export function createSigningDeviceKeyId(credentialId: string) {
@@ -275,6 +278,14 @@ export function signTranscriptHybrid(
     ed25519Signature: bytesToBase64(ed25519.sign(transcript, identity.ed25519PrivateKey)),
     mlDsaSignature: bytesToBase64(ml_dsa65.sign(transcript, identity.mlDsaSecretKey)),
   };
+}
+
+/** signTranscriptHybrid for vault-held call identities (key-vault handles); raw identities sign as before. */
+export async function signTranscriptHybridAsync(transcript: Uint8Array, identity: LocalSigningKeys): Promise<HybridSignature> {
+  if (!identity.vault) return signTranscriptHybrid(transcript, identity);
+  const v = keyVault();
+  const [ed, ml] = await Promise.all([v.sign(handleOfRef(identity.vault.ed25519), transcript), v.sign(handleOfRef(identity.vault.mlDsa), transcript)]);
+  return { ed25519Signature: bytesToBase64(ed), mlDsaSignature: bytesToBase64(ml) };
 }
 
 export function verifyTranscriptHybrid(
@@ -594,7 +605,7 @@ export class CallPqcHandshake {
       createdAt: this.nowIso(),
     };
     this.helloFields = fields;
-    const signature = signTranscriptHybrid(signedTranscriptOf(fields), this.localIdentity);
+    const signature = await signTranscriptHybridAsync(signedTranscriptOf(fields), this.localIdentity);
     return { ...fields, signingDeviceKeyId: this.localDeviceKeyId, signature };
   }
 
@@ -655,7 +666,7 @@ export class CallPqcHandshake {
       createdAt: this.nowIso(),
     };
     this.acceptFields = fields;
-    const signature = signTranscriptHybrid(signedTranscriptOf(fields), this.localIdentity);
+    const signature = await signTranscriptHybridAsync(signedTranscriptOf(fields), this.localIdentity);
     this.state = {
       ...this.state,
       classicalSignatureVerified: true,
@@ -738,7 +749,7 @@ export class CallPqcHandshake {
     (this as any)._pendingMediaBaseKey = mediaBaseKey;
     (this as any)._pendingTranscript = transcript;
 
-    const signature = signTranscriptHybrid(signedTranscriptOf(fields), this.localIdentity);
+    const signature = await signTranscriptHybridAsync(signedTranscriptOf(fields), this.localIdentity);
     this.state = {
       ...this.state,
       classicalSignatureVerified: true,
@@ -813,7 +824,7 @@ export class CallPqcHandshake {
       confirmationMac: bytesToBase64(ownMac),
       createdAt: this.nowIso(),
     };
-    const signature = signTranscriptHybrid(signedTranscriptOf(fields), this.localIdentity);
+    const signature = await signTranscriptHybridAsync(signedTranscriptOf(fields), this.localIdentity);
 
     this.result = { mediaBaseKey, peerAttestationVerified: this.peerBundle.attestation_verified };
     wipeBytes(confirmKey);

@@ -37,7 +37,7 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import { canonicalBytes } from "../encoding/index.js";
 import { signHybrid, verifyHybrid } from "../business/core.js";
 import type { PublicIdentity } from "./pqxdh.js";
-import { signingKeysOf, verifyPublicIdentity, type DeviceIdentitySecrets } from "./pqxdh.js";
+import { signHybridWithIdentityAsync, signingKeysOf, verifyPublicIdentity, type DeviceIdentitySecrets } from "./pqxdh.js";
 
 export const DEVICE_LIST_PROTOCOL = "sentient-device-list-v0-experimental" as const;
 const CONTEXT = `${DEVICE_LIST_PROTOCOL}/statement`;
@@ -89,6 +89,20 @@ export function signDeviceList(params: { signer: DeviceIdentitySecrets; userId: 
   if (!(Date.parse(expiresAt) > Date.parse(issuedAt))) throw new DeviceListError("expiry");
   const unsigned = { v: DEVICE_LIST_PROTOCOL, userId: params.userId, version: params.version, devices: params.devices, issuedAt, expiresAt, signerDeviceId: params.signer.deviceId } as const;
   return { ...unsigned, signature: signHybrid(CONTEXT, body(unsigned), signingKeysOf(params.signer)) };
+}
+
+/** signDeviceList for vault-held signers (key-vault handles; 0.9.0). Same statement format. */
+export async function signDeviceListAsync(params: Parameters<typeof signDeviceList>[0]): Promise<DeviceListStatement> {
+  if (!Number.isSafeInteger(params.version) || params.version < 1) throw new DeviceListError("version");
+  if (params.devices.length === 0 || params.devices.length > MAX_DEVICES) throw new DeviceListError("device_count");
+  const ids = new Set(params.devices.map((d) => d.deviceId));
+  if (ids.size !== params.devices.length) throw new DeviceListError("duplicate_device");
+  if (!ids.has(params.signer.deviceId)) throw new DeviceListError("signer_not_listed");
+  const issuedAt = params.issuedAt ?? new Date().toISOString();
+  const expiresAt = params.expiresAt ?? new Date(Date.parse(issuedAt) + DEVICE_LIST_LIFETIME_MS).toISOString();
+  if (!(Date.parse(expiresAt) > Date.parse(issuedAt))) throw new DeviceListError("expiry");
+  const unsigned = { v: DEVICE_LIST_PROTOCOL, userId: params.userId, version: params.version, devices: params.devices, issuedAt, expiresAt, signerDeviceId: params.signer.deviceId } as const;
+  return { ...unsigned, signature: (await signHybridWithIdentityAsync(CONTEXT, body(unsigned) as Record<string, unknown>, params.signer)) as DeviceListStatement["signature"] };
 }
 
 /** Structural and self-signature checks; does not decide trust (see evaluateDeviceList). */

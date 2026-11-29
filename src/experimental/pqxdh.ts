@@ -41,6 +41,7 @@ import { hybridSigningInput, signHybrid, signingKeysFromSeeds, verifyHybrid } fr
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { pqProvider, wipe } from "./crypto-provider.js";
 import { RATCHET_PROTOCOL, decrypt, decryptAsync, encrypt, encryptAsync, initInitiator, initInitiatorAsync, initResponder, type RatchetMessage, type RatchetState } from "./ratchet.js";
+import { assertNotVault, handleOfRef, hasKeyVault, isVaultRef, keyVault, vaultRef } from "./key-vault.js";
 
 export const PQXDH_PROTOCOL = "sentient-pqxdh-v0-experimental" as const;
 export const EXPERIMENTAL = true as const;
@@ -63,7 +64,11 @@ type SigningKeys = ReturnType<typeof signingKeysFromSeeds>;
 type HybridSig = { ed25519: string; mlDsa: string };
 
 /** A device's long-term identity: signing seeds plus an X25519 DH identity key. Stored by the app (secure storage). */
-export type DeviceIdentitySecrets = { userId: string; deviceId: string; ed25519Seed: string; mlDsaSeed: string; ikPriv: string };
+/**
+ * Device identity secrets. Since 0.9.0 each private field may be a key-vault handle ("vault:<hex>", session/key-vault):
+ * the key then never enters JavaScript, `pub` carries the public halves, and only the *Async functions accept it.
+ */
+export type DeviceIdentitySecrets = { userId: string; deviceId: string; ed25519Seed: string; mlDsaSeed: string; ikPriv: string; pub?: { ik: string; ed25519: string; mlDsa: string } };
 
 /** Public identity as published and as pinned by peers. */
 export type PublicIdentity = {
@@ -81,6 +86,7 @@ export function newDeviceIdentity(userId: string, deviceId: string, rand: Random
 }
 
 export function signingKeysOf(id: DeviceIdentitySecrets): SigningKeys {
+  assertNotVault(id.ed25519Seed, id.mlDsaSeed, id.ikPriv);
   return signingKeysFromSeeds({ ed25519Seed: fromB64(id.ed25519Seed), mlDsaSeed: fromB64(id.mlDsaSeed) });
 }
 
@@ -280,26 +286,19 @@ export async function addOneTimePrekeysAsync(identity: DeviceIdentitySecrets, in
   if (!Number.isSafeInteger(count) || count < 1) throw new PqxdhError("prekey_count");
   const store: PrekeyStore = JSON.parse(JSON.stringify(input));
   if (Object.keys(store.opks).length + count > MAX_ONE_TIME_PREKEYS) throw new PqxdhError("prekey_count", "Too many one-time prekeys.");
-  const provider = pqProvider();
-  const keys = signingKeysOf(identity);
-  const signAsync = async (kind: SignedPrekey["kind"], id: string, pub: Uint8Array): Promise<SignedPrekey> => {
-    const fields = { v: PQXDH_PROTOCOL, kind, id, pub: toB64(pub), userId: identity.userId, deviceId: identity.deviceId };
-    const message = hybridSigningInput(SIGN_CONTEXT, fields);
-    const mlDsa = await provider.mlDsa65Sign(fromB64(identity.mlDsaSeed), message);
-    return { kind, id, pub: toB64(pub), signature: { ed25519: toB64(ed25519.sign(message, keys.ed25519PrivateKey)), mlDsa: toB64(mlDsa) } };
-  };
+  const signAsync = (kind: SignedPrekey["kind"], id: string, pub: Uint8Array) => signPrekeyAsync(identity, kind, id, pub);
   const opks: SignedPrekey[] = [];
   const pqopks: SignedPrekey[] = [];
   for (let i = 0; i < count; i++) {
-    const opkPriv = rand(32);
+    // Vault-held identities keep one-time X25519 and ML-KEM prekeys in the vault too (destroyed when consumed).
+    const opk = await newX25519Prekey(identity, rand, true);
     const opkId = "opk-" + bytesToHex(rand(8));
-    store.opks[opkId] = toB64(opkPriv);
-    const pqSeed = rand(64);
-    const pq = await provider.mlKem768Keygen(pqSeed);
+    store.opks[opkId] = opk.priv;
+    const pq = await newPqPrekey(identity, rand);
     const pqId = "pqopk-" + bytesToHex(rand(8));
-    store.pqopks[pqId] = toB64(pq.secretKey);
-    (store.pqSeeds ||= {})[pqId] = toB64(pqSeed);
-    const [o, q] = await Promise.all([signAsync("x25519-one-time", opkId, x25519.getPublicKey(opkPriv)), signAsync("mlkem768-one-time", pqId, pq.publicKey)]);
+    store.pqopks[pqId] = pq.dk ?? pq.seed;
+    (store.pqSeeds ||= {})[pqId] = pq.seed;
+    const [o, q] = await Promise.all([signAsync("x25519-one-time", opkId, opk.pub), signAsync("mlkem768-one-time", pqId, pq.pub)]);
     opks.push(o);
     pqopks.push(q);
   }
@@ -515,9 +514,189 @@ async function verifyHybridAsync(context: string, fields: Record<string, unknown
 
 async function signHybridAsync(context: string, fields: Record<string, unknown>, self: DeviceIdentitySecrets) {
   const message = hybridSigningInput(context, fields);
+  return signMessageAsync(self, message);
+}
+
+/** Hybrid signature over a prepared signing input with this identity (vault handles or raw seeds). */
+async function signMessageAsync(self: DeviceIdentitySecrets, message: Uint8Array): Promise<{ ed25519: string; mlDsa: string }> {
+  if (isVaultRef(self.ed25519Seed) || isVaultRef(self.mlDsaSeed)) {
+    if (!isVaultRef(self.ed25519Seed) || !isVaultRef(self.mlDsaSeed)) throw new PqxdhError("vault_partial", "Both signing keys must be in the vault.");
+    const [ed, ml] = await Promise.all([keyVault().sign(handleOfRef(self.ed25519Seed), message), keyVault().sign(handleOfRef(self.mlDsaSeed), message)]);
+    return { ed25519: toB64(ed), mlDsa: toB64(ml) };
+  }
   const keys = signingKeysOf(self);
   const mlDsa = await pqProvider().mlDsa65Sign(fromB64(self.mlDsaSeed), message);
   return { ed25519: toB64(ed25519.sign(message, keys.ed25519PrivateKey)), mlDsa: toB64(mlDsa) };
+}
+
+/** Generic hybrid signing with an identity for other modules (device lists, KT, call bindings). */
+export async function signHybridWithIdentityAsync(context: string, fields: Record<string, unknown>, self: DeviceIdentitySecrets) {
+  return signHybridAsync(context, fields, self);
+}
+
+/** X25519 with a private key given as a vault handle, raw base64, or bytes. */
+async function dhAny(priv: string | Uint8Array, pub: Uint8Array): Promise<Uint8Array> {
+  if (typeof priv === "string" && isVaultRef(priv)) return keyVault().x25519(handleOfRef(priv), pub);
+  const raw = typeof priv === "string" ? fromB64(priv) : priv;
+  const p = pqProvider();
+  return p.x25519 ? p.x25519(raw, pub) : x25519.getSharedSecret(raw, pub);
+}
+async function decapAny(ref: { seed?: string; dk?: string }, ct: Uint8Array): Promise<Uint8Array> {
+  if (ref.seed && isVaultRef(ref.seed)) return keyVault().mlKemDecapsulate(handleOfRef(ref.seed), ct);
+  const p = pqProvider();
+  if (ref.seed && p.mlKem768DecapsulateSeed) return p.mlKem768DecapsulateSeed(fromB64(ref.seed), ct);
+  if (ref.dk && !isVaultRef(ref.dk)) return ml_kem768.decapsulate(ct, fromB64(ref.dk));
+  if (ref.seed) return ml_kem768.decapsulate(ct, ml_kem768.keygen(fromB64(ref.seed)).secretKey);
+  throw new PqxdhError("pq_key_missing");
+}
+
+// --- Key vault (0.9.0, F-10 / PMA-09) -----------------------------------------------------------------
+/** A new identity whose private keys are generated INSIDE the registered key vault (never in JavaScript). */
+export async function newDeviceIdentityAsync(userId: string, deviceId: string, opts: { label?: string } = {}): Promise<DeviceIdentitySecrets> {
+  if (!hasKeyVault()) return newDeviceIdentity(userId, deviceId);
+  const v = keyVault();
+  const label = opts.label ?? `${userId}:${deviceId}`;
+  const [ik, ed, ml] = await Promise.all([v.generate("x25519", { label: `${label}:ik` }), v.generate("ed25519", { label: `${label}:ed25519` }), v.generate("mldsa65", { label: `${label}:mldsa65` })]);
+  return { userId, deviceId, ikPriv: vaultRef(ik.handle), ed25519Seed: vaultRef(ed.handle), mlDsaSeed: vaultRef(ml.handle), pub: { ik: toB64(ik.publicKey), ed25519: toB64(ed.publicKey), mlDsa: toB64(ml.publicKey) } };
+}
+
+/**
+ * Moves an existing JavaScript-held identity into the vault (one-time migration). The vault keys are checked to
+ * have exactly the old public keys before the caller replaces its stored secrets; on any mismatch the imported keys
+ * are destroyed and the old identity stays as it was (an interrupted migration simply runs again).
+ */
+export async function migrateIdentityToVault(id: DeviceIdentitySecrets, opts: { label?: string } = {}): Promise<DeviceIdentitySecrets> {
+  if (isVaultRef(id.ikPriv) && isVaultRef(id.ed25519Seed) && isVaultRef(id.mlDsaSeed)) return id;
+  const v = keyVault();
+  const label = opts.label ?? `${id.userId}:${id.deviceId}`;
+  const expected = { ik: toB64(x25519.getPublicKey(fromB64(id.ikPriv))), ...((k) => ({ ed25519: toB64(k.ed25519PublicKey), mlDsa: toB64(k.mlDsaPublicKey) }))(signingKeysOf(id)) };
+  const raw = [fromB64(id.ikPriv), fromB64(id.ed25519Seed), fromB64(id.mlDsaSeed)];
+  const created: string[] = [];
+  try {
+    const ik = await v.importKey("x25519", raw[0], { label: `${label}:ik` });
+    created.push(ik.handle);
+    const ed = await v.importKey("ed25519", raw[1], { label: `${label}:ed25519` });
+    created.push(ed.handle);
+    const ml = await v.importKey("mldsa65", raw[2], { label: `${label}:mldsa65` });
+    created.push(ml.handle);
+    const got = { ik: toB64(ik.publicKey), ed25519: toB64(ed.publicKey), mlDsa: toB64(ml.publicKey) };
+    if (got.ik !== expected.ik || got.ed25519 !== expected.ed25519 || got.mlDsa !== expected.mlDsa) throw new PqxdhError("vault_migration", "Imported keys do not match the identity.");
+    return { userId: id.userId, deviceId: id.deviceId, ikPriv: vaultRef(ik.handle), ed25519Seed: vaultRef(ed.handle), mlDsaSeed: vaultRef(ml.handle), pub: got };
+  } catch (error) {
+    for (const h of created) await v.destroy(h).catch(() => {});
+    throw error;
+  } finally {
+    raw.forEach((r) => r.fill(0));
+  }
+}
+
+function publicHalves(id: DeviceIdentitySecrets): { ik: string; ed25519: string; mlDsa: string } {
+  if (id.pub) return id.pub;
+  const keys = signingKeysOf(id);
+  return { ik: toB64(x25519.getPublicKey(fromB64(id.ikPriv))), ed25519: toB64(keys.ed25519PublicKey), mlDsa: toB64(keys.mlDsaPublicKey) };
+}
+
+export async function publicIdentityAsync(id: DeviceIdentitySecrets): Promise<PublicIdentity> {
+  const p = publicHalves(id);
+  const fields = { userId: id.userId, deviceId: id.deviceId, ik: p.ik, ed25519_public_key: p.ed25519, ml_dsa_public_key: p.mlDsa };
+  return { ...fields, binding: (await signHybridAsync(IDENTITY_CONTEXT, fields, id)) as PublicIdentity["binding"] };
+}
+
+async function signPrekeyAsync(identity: DeviceIdentitySecrets, kind: SignedPrekey["kind"], id: string, pub: Uint8Array): Promise<SignedPrekey> {
+  const fields = { v: PQXDH_PROTOCOL, kind, id, pub: toB64(pub), userId: identity.userId, deviceId: identity.deviceId };
+  return { kind, id, pub: toB64(pub), signature: (await signHybridAsync(SIGN_CONTEXT, fields, identity)) as SignedPrekey["signature"] };
+}
+
+export async function signCapabilitiesAsync(identity: DeviceIdentitySecrets, protocols: string[] = [...DEFAULT_PROTOCOLS]): Promise<PrekeyBundle["capabilities"]> {
+  return { protocols, signature: (await signHybridAsync(`${PQXDH_PROTOCOL}/capabilities`, { protocols, userId: identity.userId, deviceId: identity.deviceId }, identity)) as PrekeyBundle["capabilities"]["signature"] };
+}
+
+/** A new ML-KEM-768 key for a prekey: in the vault when the identity is vault-held, else raw seed. */
+async function newPqPrekey(identity: DeviceIdentitySecrets, rand: RandomSource): Promise<{ seed: string; dk?: string; pub: Uint8Array }> {
+  if (isVaultRef(identity.ikPriv) && hasKeyVault()) {
+    const k = await keyVault().generate("mlkem768");
+    return { seed: vaultRef(k.handle), dk: vaultRef(k.handle), pub: k.publicKey };
+  }
+  const seed = rand(64);
+  const kp = await pqProvider().mlKem768Keygen(seed);
+  return { seed: toB64(seed), dk: toB64(kp.secretKey), pub: kp.publicKey };
+}
+async function newX25519Prekey(identity: DeviceIdentitySecrets, rand: RandomSource, persist: boolean): Promise<{ priv: string; pub: Uint8Array }> {
+  if (persist && isVaultRef(identity.ikPriv) && hasKeyVault()) {
+    const k = await keyVault().generate("x25519");
+    return { priv: vaultRef(k.handle), pub: k.publicKey };
+  }
+  const priv = rand(32);
+  return { priv: toB64(priv), pub: x25519.getPublicKey(priv) };
+}
+
+/**
+ * generatePrekeys for vault-held identities. The signed X25519 prekey stays in JavaScript (it is also the first
+ * Double Ratchet key pair and is rotated weekly); ML-KEM prekeys and one-time X25519 prekeys are vault keys.
+ */
+export async function generatePrekeysAsync(identity: DeviceIdentitySecrets, opts: { oneTimeCount?: number; protocols?: string[]; rand?: RandomSource } = {}) {
+  const rand = opts.rand ?? randomBytes;
+  const spkPriv = rand(32);
+  const pq = await newPqPrekey(identity, rand);
+  let store: PrekeyStore = { spk: { id: "spk-" + bytesToHex(rand(8)), priv: toB64(spkPriv) }, pqspk: { id: "pqspk-" + bytesToHex(rand(8)), dk: pq.dk ?? pq.seed, seed: pq.seed, pub: toB64(pq.pub) } as PrekeyStore["pqspk"], opks: {}, pqopks: {}, pqSeeds: {}, seenInitial: [] };
+  let opks: SignedPrekey[] = [];
+  let pqopks: SignedPrekey[] = [];
+  if ((opts.oneTimeCount ?? 20) > 0) ({ store, opks, pqopks } = await addOneTimePrekeysAsync(identity, store, opts.oneTimeCount ?? 20, rand));
+  const [identityPub, capabilities, spk, pqspk] = await Promise.all([publicIdentityAsync(identity), signCapabilitiesAsync(identity, opts.protocols ?? [...DEFAULT_PROTOCOLS]), signPrekeyAsync(identity, "x25519-signed", store.spk.id, x25519.getPublicKey(spkPriv)), signPrekeyAsync(identity, "mlkem768-signed", store.pqspk.id, pq.pub)]);
+  const base = { v: PQXDH_PROTOCOL, identity: identityPub, capabilities, spk, pqspk } as const;
+  return {
+    store,
+    bundle(index?: number): PrekeyBundle {
+      return { ...base, ...(index !== undefined && opks[index] ? { opk: opks[index], pqopk: pqopks[index] } : {}) };
+    },
+  };
+}
+
+export async function rotateSignedPrekeysAsync(identity: DeviceIdentitySecrets, input: PrekeyStore, opts: { rand?: RandomSource; now?: Date; graceMs?: number } = {}) {
+  const rand = opts.rand ?? randomBytes;
+  const now = opts.now ?? new Date();
+  const store: PrekeyStore = JSON.parse(JSON.stringify(input));
+  const retired = store.retired ?? { spks: [], pqspks: [] };
+  retired.spks.push({ id: store.spk.id, priv: store.spk.priv, retiredAt: now.toISOString() });
+  retired.pqspks.push({ id: store.pqspk.id, dk: store.pqspk.dk, ...(store.pqspk.seed ? { seed: store.pqspk.seed } : {}), retiredAt: now.toISOString() });
+  store.retired = retired;
+  const spkPriv = rand(32);
+  const pq = await newPqPrekey(identity, rand);
+  store.spk = { id: "spk-" + bytesToHex(rand(8)), priv: toB64(spkPriv), createdAt: now.toISOString() };
+  store.pqspk = { id: "pqspk-" + bytesToHex(rand(8)), dk: pq.dk ?? pq.seed, seed: pq.seed, pub: toB64(pq.pub), createdAt: now.toISOString() } as PrekeyStore["pqspk"];
+  const pruned = pruneRetiredPrekeys(store, now, opts.graceMs);
+  // Pruned retired vault keys: the caller destroys them with releaseVaultKeys(input, store) after persisting.
+  return { store: pruned, spk: await signPrekeyAsync(identity, "x25519-signed", store.spk.id, x25519.getPublicKey(spkPriv)), pqspk: await signPrekeyAsync(identity, "mlkem768-signed", store.pqspk.id, pq.pub) };
+}
+
+export async function publicSignedPrekeysAsync(identity: DeviceIdentitySecrets, store: PrekeyStore) {
+  const pq = store.pqspk as PrekeyStore["pqspk"] & { pub?: string };
+  const pqPub = pq.pub ? fromB64(pq.pub) : ml_kem768.getPublicKey(fromB64(pq.dk));
+  return { spk: await signPrekeyAsync(identity, "x25519-signed", store.spk.id, x25519.getPublicKey(fromB64(store.spk.priv))), pqspk: await signPrekeyAsync(identity, "mlkem768-signed", store.pqspk.id, pqPub) };
+}
+
+const vaultRefsOf = (s: PrekeyStore) => {
+  const out = new Set<string>();
+  const add = (v: unknown) => isVaultRef(v) && out.add(v);
+  add(s.pqspk?.seed);
+  add(s.pqspk?.dk);
+  Object.values(s.opks || {}).forEach(add);
+  Object.values(s.pqopks || {}).forEach(add);
+  Object.values(s.pqSeeds || {}).forEach(add);
+  for (const r of s.retired?.pqspks ?? []) add(r.seed), add(r.dk);
+  for (const r of s.retired?.spks ?? []) add(r.priv);
+  return out;
+};
+/** Destroys vault keys referenced by `before` but no longer by `after` (consumed or expired prekeys). */
+export async function releaseVaultKeys(before: PrekeyStore, after: PrekeyStore): Promise<number> {
+  if (!hasKeyVault()) return 0;
+  const keep = vaultRefsOf(after);
+  let n = 0;
+  for (const ref of vaultRefsOf(before)) if (!keep.has(ref)) {
+    await keyVault().destroy(handleOfRef(ref)).catch(() => {});
+    n++;
+  }
+  return n;
 }
 
 const prekeyFields = (identity: PublicIdentity, prekey: SignedPrekey, kind: SignedPrekey["kind"]) =>
@@ -555,7 +734,7 @@ export async function initiateAsync(params: Parameters<typeof initiate>[0]): Pro
   const useOpk = b.opk && opkOk ? b.opk : undefined;
   const pqpk = b.pqopk && pqopkOk ? b.pqopk : b.pqspk;
 
-  const ikA = fromB64(params.self.ikPriv);
+  const ikA = params.self.ikPriv; // vault handle or raw (dhAny)
   const provider = pqProvider();
   const spkB = fromB64(b.spk.pub);
   // X25519 on the native provider when it has it (off the JavaScript thread on phones).
@@ -571,14 +750,14 @@ export async function initiateAsync(params: Parameters<typeof initiate>[0]): Pro
     ekPub = x25519.getPublicKey(ekPriv);
   }
   const dh = (priv: Uint8Array, pub: Uint8Array) => (nativeDh ? nativeDh(priv, pub) : Promise.resolve(x25519.getSharedSecret(priv, pub)));
-  const dhs = await Promise.all([dh(ikA, spkB), dh(ekPriv, fromB64(b.identity.ik)), dh(ekPriv, spkB), ...(useOpk ? [dh(ekPriv, fromB64(useOpk.pub))] : [])]);
-  wipe(ikA);
+  const dhs = await Promise.all([dhAny(ikA, spkB), dh(ekPriv, fromB64(b.identity.ik)), dh(ekPriv, spkB), ...(useOpk ? [dh(ekPriv, fromB64(useOpk.pub))] : [])]);
+
   const { cipherText, sharedSecret } = provider.mlKem768Encapsulate ? await provider.mlKem768Encapsulate(fromB64(pqpk.pub)) : ml_kem768.encapsulate(fromB64(pqpk.pub), rand(32));
   const { skEc, skPq } = deriveSk(dhs, sharedSecret);
   dhs.forEach((d) => d.fill(0));
   sharedSecret.fill(0);
   ekPriv.fill(0);
-  const me = publicIdentity(params.self);
+  const me = await publicIdentityAsync(params.self);
   const ad = sessionAd(me, b.identity);
   let state = await initInitiatorAsync({ skEc, skPq, responderRatchetPub: spkB, ad, rand, pqEpochInterval: params.pqEpochInterval });
   wipe(skEc, skPq);
@@ -602,7 +781,8 @@ export async function initiateAsync(params: Parameters<typeof initiate>[0]): Pro
 export async function respondAsync(params: Parameters<typeof respond>[0]): Promise<ReturnType<typeof respond>> {
   const m = params.message;
   if (!m || m.v !== PQXDH_PROTOCOL) throw new PqxdhError("message_version");
-  const me = publicIdentity(params.self);
+  const halves = publicHalves(params.self);
+  const me = { userId: params.self.userId, deviceId: params.self.deviceId, ik: halves.ik, ed25519_public_key: halves.ed25519, ml_dsa_public_key: halves.mlDsa } as PublicIdentity;
   if (m.responder?.ik !== me.ik || m.responder.userId !== me.userId || m.responder.deviceId !== me.deviceId) throw new PqxdhError("wrong_recipient");
   const exp = params.expectedInitiator;
   if (m.initiator.ik !== exp.ik || m.initiator.ed25519_public_key !== exp.ed25519_public_key || m.initiator.ml_dsa_public_key !== exp.ml_dsa_public_key || m.initiator.userId !== exp.userId || m.initiator.deviceId !== exp.deviceId) {
@@ -621,44 +801,35 @@ export async function respondAsync(params: Parameters<typeof respond>[0]): Promi
   const digest = `${m.spkId}|${bytesToHex(sha256(canonicalBytes(unsigned)))}`;
   const lastResortOnly = !m.opkId && m.pqpkKind === "mlkem768-signed";
   if (lastResortOnly && store.seenInitial.includes(digest)) throw new PqxdhError("replay", "Initial message replayed.");
-  let opkPriv: Uint8Array | undefined;
+  let opkPriv: string | undefined; // vault handle or raw base64
   if (m.opkId) {
     const k = store.opks[m.opkId];
     if (!k) throw new PqxdhError("opk_used", "One-time prekey unknown or already used (replay).");
-    opkPriv = fromB64(k);
+    opkPriv = k;
     delete store.opks[m.opkId];
   }
-  let dk: Uint8Array;
-  let seed: string | undefined;
+  let pqRef: { seed?: string; dk?: string };
   if (m.pqpkKind === "mlkem768-one-time") {
     const k = store.pqopks[m.pqpkId];
     if (!k) throw new PqxdhError("pqopk_used");
-    dk = fromB64(k);
-    seed = store.pqSeeds?.[m.pqpkId];
+    pqRef = { dk: k, seed: store.pqSeeds?.[m.pqpkId] };
     delete store.pqopks[m.pqpkId];
     if (store.pqSeeds) delete store.pqSeeds[m.pqpkId];
   } else {
     const pqEntry = m.pqpkId === store.pqspk.id ? store.pqspk : store.retired?.pqspks.find((k) => k.id === m.pqpkId);
     if (!pqEntry) throw new PqxdhError("unknown_pqspk");
-    dk = fromB64(pqEntry.dk);
-    seed = pqEntry.seed;
+    pqRef = { dk: pqEntry.dk, seed: pqEntry.seed };
   }
-  const ikB = fromB64(params.self.ikPriv);
   const spkPriv = fromB64(spkEntry.priv);
   const ekA = fromB64(m.ek);
   const ct = fromB64(m.pqct);
   if (ct.length !== 1088) throw new PqxdhError("pqct_length");
-  const provider = pqProvider();
-  const nativeDh = provider.x25519 ? provider.x25519.bind(provider) : null;
-  const dh = (priv: Uint8Array, pub: Uint8Array) => (nativeDh ? nativeDh(priv, pub) : Promise.resolve(x25519.getSharedSecret(priv, pub)));
-  const dhs = await Promise.all([dh(spkPriv, fromB64(m.initiator.ik)), dh(ikB, ekA), dh(spkPriv, ekA), ...(opkPriv ? [dh(opkPriv, ekA)] : [])]);
-  wipe(ikB);
-  const ss = seed && provider.mlKem768DecapsulateSeed ? await provider.mlKem768DecapsulateSeed(fromB64(seed), ct) : ml_kem768.decapsulate(ct, dk);
+  // Identity and one-time prekey DH by vault handle when held there (the private keys never enter JavaScript).
+  const dhs = await Promise.all([dhAny(spkPriv, fromB64(m.initiator.ik)), dhAny(params.self.ikPriv, ekA), dhAny(spkPriv, ekA), ...(opkPriv ? [dhAny(opkPriv, ekA)] : [])]);
+  const ss = await decapAny(pqRef, ct);
   const { skEc, skPq } = deriveSk(dhs, ss);
   dhs.forEach((d) => d.fill(0));
   ss.fill(0);
-  opkPriv?.fill(0);
-  dk.fill(0);
   const ad = sessionAd(m.initiator, me);
   const state = initResponder({ skEc, skPq, ratchetKeyPair: { pub: x25519.getPublicKey(spkPriv), priv: spkPriv }, ad, pqEpochInterval: params.pqEpochInterval });
   wipe(skEc, skPq);
@@ -667,5 +838,7 @@ export async function respondAsync(params: Parameters<typeof respond>[0]): Promi
     store.seenInitial.push(digest);
     while (store.seenInitial.length > MAX_SEEN_INITIAL) store.seenInitial.shift();
   }
+  // Consumed one-time keys (and pruned retired keys) stay in the vault until the CALLER has persisted the returned
+  // store, then it calls releaseVaultKeys(oldStore, newStore): a crash in between never loses a needed key.
   return { state: opened.state as RatchetState, store, plaintext: opened.plaintext };
 }

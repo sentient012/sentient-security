@@ -33,7 +33,8 @@
     "ROADMAP.md",
     "tools/kt-witness-node.mjs",
     "docs/witness-operators.md",
-    "docs/triple-ratchet-v1.md"
+    "docs/triple-ratchet-v1.md",
+    "docs/key-vault.md"
   ],
   "exports": {
     "./package.json": "./package.json",
@@ -108,6 +109,10 @@
     "./session/pqxdh": {
       "types": "./dist/experimental/pqxdh.d.ts",
       "default": "./dist/experimental/pqxdh.js"
+    },
+    "./session/key-vault": {
+      "types": "./dist/experimental/key-vault.d.ts",
+      "default": "./dist/experimental/key-vault.js"
     },
     "./session/ratchet": {
       "types": "./dist/experimental/ratchet.d.ts",

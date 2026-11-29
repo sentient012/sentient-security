@@ -1,0 +1,207 @@
+/*
+ * Opaque private-key handles (F-10 / PMA-09). Published as @sentient012/security/session/key-vault (0.9.0).
+ *
+ * A KeyVault generates, stores, uses and destroys private keys OUTSIDE the JavaScript heap. JavaScript only ever
+ * holds a handle ("vault:<32 hex>") and public keys. The protocol modules accept a handle wherever they take a
+ * long-term private key (pqxdh identity X25519 / Ed25519 / ML-DSA-65 keys, ML-KEM-768 prekey seeds; sealed-sender
+ * opening) on their *Async paths; their synchronous paths refuse handles (code "vault_async_required").
+ *
+ * Implementations (each reports exactly what it is in info()):
+ *   - Sentient app: modules/sentient-key-vault — Kotlin (Android Keystore AES-256-GCM wrapping key, StrongBox
+ *     when available; X25519/Ed25519/ML-KEM/ML-DSA in BouncyCastle inside the app process) and Swift (Keychain
+ *     ThisDeviceOnly items wrapped by a Secure Enclave P-256 key; CryptoKit Curve25519, MLKEM768, MLDSA65 on
+ *     iOS 26+). Mobile secure hardware does NOT execute X25519 (iOS), ML-KEM or ML-DSA: those run in native
+ *     software with the stored key material protected by OS/hardware key storage.
+ *   - memoryKeyVault(): reference implementation for tests and browsers (keys in a closure, never returned).
+ *     It protects against accidental export and JSON persistence, NOT against code running in the same JS realm.
+ *
+ * Interface rules every implementation must follow (checked by checkKeyVault()):
+ *   - handles are random, unlinkable to the key, and refused after destroy();
+ *   - export is impossible for non-exportable keys; there is no API that returns a private key otherwise;
+ *   - x25519() rejects an all-zero output (low-order peer key);
+ *   - operations on a handle are serialized by the implementation (safe under concurrent calls).
+ */
+import { x25519, ed25519 } from "@noble/curves/ed25519.js";
+import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
+import { bytesToHex, randomBytes } from "@noble/hashes/utils.js";
+
+export const VAULT_PREFIX = "vault:" as const;
+export type VaultKind = "x25519" | "ed25519" | "mldsa65" | "mlkem768";
+export type VaultStorage = "hardware-wrapped" | "os-protected" | "process-memory";
+export type VaultInfo = { name: string; storage: VaultStorage; nativeAlgorithms: VaultKind[]; notes?: string };
+
+export interface KeyVault {
+  info(): Promise<VaultInfo>;
+  /** New key generated inside the vault; persistent unless `ephemeral`. */
+  generate(kind: VaultKind, opts?: { label?: string; ephemeral?: boolean }): Promise<{ handle: string; publicKey: Uint8Array }>;
+  /** One-time migration of an existing key (the caller wipes its copy afterwards). Never exportable. */
+  importKey(kind: VaultKind, secret: Uint8Array, opts?: { label?: string }): Promise<{ handle: string; publicKey: Uint8Array }>;
+  publicKey(handle: string): Promise<Uint8Array>;
+  x25519(handle: string, peerPublicKey: Uint8Array): Promise<Uint8Array>;
+  /** Ed25519 or pure ML-DSA-65 (empty context), by the key's kind. */
+  sign(handle: string, message: Uint8Array): Promise<Uint8Array>;
+  mlKemDecapsulate(handle: string, cipherText: Uint8Array): Promise<Uint8Array>;
+  /** Deletes the key material (persisted copies included). Idempotent. */
+  destroy(handle: string): Promise<void>;
+  /** Handle of a persisted key by label (survives restarts), or null. */
+  find(label: string): Promise<string | null>;
+}
+
+export class VaultError extends Error {
+  code: string;
+  constructor(code: string, message = code) {
+    super(message);
+    this.name = "VaultError";
+    this.code = code;
+  }
+}
+
+let registered: KeyVault | null = null;
+export function registerKeyVault(v: KeyVault | null) {
+  registered = v;
+}
+export function keyVault(): KeyVault {
+  if (!registered) throw new VaultError("vault_unavailable", "No key vault is registered.");
+  return registered;
+}
+export function hasKeyVault(): boolean {
+  return registered !== null;
+}
+
+export const isVaultRef = (value: unknown): value is string => typeof value === "string" && value.startsWith(VAULT_PREFIX) && /^vault:[0-9a-f]{32}$/.test(value);
+export const vaultRef = (handle: string) => `${VAULT_PREFIX}${handle}`;
+export const handleOfRef = (ref: string) => {
+  if (!isVaultRef(ref)) throw new VaultError("vault_ref");
+  return ref.slice(VAULT_PREFIX.length);
+};
+/** Synchronous protocol paths call this for every private-key input. */
+export function assertNotVault(...values: unknown[]) {
+  for (const v of values) if (isVaultRef(v)) throw new VaultError("vault_async_required", "This key is held by the key vault: use the *Async function.");
+}
+
+const zero = (b: Uint8Array) => b.every((x) => x === 0);
+
+/** Reference vault: keys in a closure (tests, browsers). Not a security boundary against same-realm code. */
+export function memoryKeyVault(name = "memory"): KeyVault {
+  const keys = new Map<string, { kind: VaultKind; secret: Uint8Array; publicKey: Uint8Array; label?: string }>();
+  const labels = new Map<string, string>();
+  const chain = new Map<string, Promise<unknown>>();
+  const serial = <T>(h: string, fn: () => Promise<T> | T): Promise<T> => {
+    const prev = chain.get(h) ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+    chain.set(h, next.catch(() => undefined));
+    return next;
+  };
+  const get = (h: string) => {
+    const k = keys.get(h);
+    if (!k) throw new VaultError("vault_handle", "Unknown or destroyed key handle.");
+    return k;
+  };
+  const pub = (kind: VaultKind, secret: Uint8Array) =>
+    kind === "x25519" ? x25519.getPublicKey(secret) : kind === "ed25519" ? ed25519.getPublicKey(secret) : kind === "mldsa65" ? ml_dsa65.keygen(secret).publicKey : ml_kem768.keygen(secret).publicKey;
+  const size = (kind: VaultKind) => (kind === "mlkem768" ? 64 : 32);
+  const put = (kind: VaultKind, secret: Uint8Array, label?: string) => {
+    if (secret.length !== size(kind)) throw new VaultError("vault_key_size");
+    const handle = bytesToHex(randomBytes(16));
+    const publicKey = pub(kind, secret);
+    if (label) {
+      const old = labels.get(label);
+      if (old) keys.get(old)?.secret.fill(0), keys.delete(old);
+      labels.set(label, handle);
+    }
+    keys.set(handle, { kind, secret: secret.slice(), publicKey, label });
+    return { handle, publicKey: publicKey.slice() };
+  };
+  return {
+    info: async () => ({ name, storage: "process-memory", nativeAlgorithms: [], notes: "reference implementation; same-realm code is not excluded" }),
+    generate: async (kind, opts = {}) => {
+      const s = randomBytes(size(kind));
+      try {
+        return put(kind, s, opts.ephemeral ? undefined : opts.label);
+      } finally {
+        s.fill(0);
+      }
+    },
+    importKey: async (kind, secret, opts = {}) => put(kind, secret, opts.label),
+    publicKey: async (h) => get(h).publicKey.slice(),
+    x25519: (h, peer) => serial(h, () => {
+      const k = get(h);
+      if (k.kind !== "x25519") throw new VaultError("vault_kind");
+      const out = x25519.getSharedSecret(k.secret, peer);
+      if (zero(out)) throw new VaultError("x25519_low_order");
+      return out;
+    }),
+    sign: (h, msg) => serial(h, () => {
+      const k = get(h);
+      if (k.kind === "ed25519") return ed25519.sign(msg, k.secret);
+      if (k.kind === "mldsa65") {
+        const sk = ml_dsa65.keygen(k.secret).secretKey;
+        try {
+          return ml_dsa65.sign(msg, sk);
+        } finally {
+          sk.fill(0);
+        }
+      }
+      throw new VaultError("vault_kind");
+    }),
+    mlKemDecapsulate: (h, ct) => serial(h, () => {
+      const k = get(h);
+      if (k.kind !== "mlkem768") throw new VaultError("vault_kind");
+      const sk = ml_kem768.keygen(k.secret).secretKey;
+      try {
+        return ml_kem768.decapsulate(ct, sk);
+      } finally {
+        sk.fill(0);
+      }
+    }),
+    destroy: (h) => serial(h, () => {
+      const k = keys.get(h);
+      if (!k) return;
+      k.secret.fill(0);
+      keys.delete(h);
+      if (k.label && labels.get(k.label) === h) labels.delete(k.label);
+    }),
+    find: async (label) => labels.get(label) ?? null,
+  };
+}
+
+/**
+ * Conformance check for a vault implementation (run at registration in the app): every algorithm interoperates
+ * with Noble, handles are refused after destroy, low-order X25519 is refused, export does not exist.
+ */
+export async function checkKeyVault(v: KeyVault): Promise<string | null> {
+  try {
+    const x = await v.generate("x25519", { ephemeral: true });
+    const peer = randomBytes(32);
+    const ours = await v.x25519(x.handle, x25519.getPublicKey(peer));
+    if (bytesToHex(ours) !== bytesToHex(x25519.getSharedSecret(peer, x.publicKey))) return "x25519";
+    let lowOrder = false;
+    try {
+      await v.x25519(x.handle, new Uint8Array(32));
+    } catch {
+      lowOrder = true;
+    }
+    if (!lowOrder) return "x25519_low_order";
+    const e = await v.generate("ed25519", { ephemeral: true });
+    const msg = randomBytes(40);
+    if (!ed25519.verify(await v.sign(e.handle, msg), msg, e.publicKey)) return "ed25519";
+    const d = await v.generate("mldsa65", { ephemeral: true });
+    if (!ml_dsa65.verify(await v.sign(d.handle, msg), msg, d.publicKey)) return "mldsa65";
+    const k = await v.generate("mlkem768", { ephemeral: true });
+    const enc = ml_kem768.encapsulate(k.publicKey);
+    if (bytesToHex(await v.mlKemDecapsulate(k.handle, enc.cipherText)) !== bytesToHex(enc.sharedSecret)) return "mlkem768";
+    for (const h of [x.handle, e.handle, d.handle, k.handle]) await v.destroy(h);
+    let refused = false;
+    try {
+      await v.sign(e.handle, msg);
+    } catch {
+      refused = true;
+    }
+    if (!refused) return "destroy";
+    if ("export" in (v as object) || "exportKey" in (v as object)) return "export_api";
+    return null;
+  } catch (error) {
+    return `error:${(error as Error)?.message || error}`;
+  }
+}

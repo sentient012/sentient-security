@@ -79,3 +79,28 @@ export function hybridOpen(params: { box: SealedBox; recipientPrivate: KemRecipi
     wipe(x25519Shared, sharedSecret, ikm, kek);
   }
 }
+
+/**
+ * hybridOpen with the two private-key operations supplied by the caller (0.9.0, PMA-09): the X25519 agreement with
+ * the box's ephemeral key and the ML-KEM decapsulation, e.g. by an opaque key-vault handle. Same format and checks.
+ */
+export async function hybridOpenAsync(params: { box: SealedBox; x25519: (ephemeralPublic: Uint8Array) => Promise<Uint8Array>; decapsulate: (cipherText: Uint8Array) => Promise<Uint8Array>; kdfInfo: string; fail: Fail }): Promise<Uint8Array> {
+  const { nonce, sealed, ...sealedHeader } = params.box;
+  const aad = canonicalBytes(sealedHeader);
+  let x25519Shared: Uint8Array;
+  let sharedSecret: Uint8Array;
+  try {
+    [x25519Shared, sharedSecret] = await Promise.all([params.x25519(fromB64(sealedHeader.ephemeralX25519PublicKey)), params.decapsulate(fromB64(sealedHeader.mlKemCiphertext))]);
+  } catch {
+    throw params.fail("seal_kem", "Key encapsulation could not be opened.");
+  }
+  const ikm = concatBytes(x25519Shared, sharedSecret);
+  const kek = hkdf(sha256, ikm, sha256(aad), utf8ToBytes(params.kdfInfo), 32);
+  try {
+    return xchacha20poly1305(kek, fromB64(nonce), aad).decrypt(fromB64(sealed));
+  } catch {
+    throw params.fail("seal_aead", "Sealed key failed authentication.");
+  } finally {
+    wipe(x25519Shared, sharedSecret, ikm, kek);
+  }
+}
