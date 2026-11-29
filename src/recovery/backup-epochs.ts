@@ -64,21 +64,29 @@ export type BackupManifest = {
   chunkCount: number;
   chunkHashes: string[];
   createdAt: string;
+  /**
+   * 0.9.0 (F-08): counter of the newest backup head this device had published (or verified in the log) when it
+   * made this backup; 0 or absent = none known. Authenticated by the manifest MAC. A restore that finds NO head in the
+   * log although the backup itself proves one existed refuses (head suppression), instead of bootstrapping.
+   */
+  anchoredCounter?: number;
   mac: string;
 };
 
 const manifestKey = (backupKey: Uint8Array) => hkdf(sha256, backupKey, utf8ToBytes(BACKUP_EPOCH_PROTOCOL), utf8ToBytes("manifest"), 32);
-const manifestFields = (m: Omit<BackupManifest, "mac">) => ({ v: m.v, userId: m.userId, epoch: m.epoch, counter: m.counter, chunkCount: m.chunkCount, chunkHashes: m.chunkHashes, createdAt: m.createdAt });
+const manifestFields = (m: Omit<BackupManifest, "mac">) => ({ v: m.v, userId: m.userId, epoch: m.epoch, counter: m.counter, chunkCount: m.chunkCount, chunkHashes: m.chunkHashes, createdAt: m.createdAt, ...(m.anchoredCounter ? { anchoredCounter: m.anchoredCounter } : {}) });
 
 export function chunkHash(ciphertext: string | Uint8Array): string {
   return bytesToHex(sha256(typeof ciphertext === "string" ? utf8ToBytes(ciphertext) : ciphertext));
 }
 
-export function sealManifest(params: { backupKey: Uint8Array; userId: string; epoch: number; counter: number; chunks: (string | Uint8Array)[]; now?: Date }): BackupManifest {
+export function sealManifest(params: { backupKey: Uint8Array; userId: string; epoch: number; counter: number; chunks: (string | Uint8Array)[]; now?: Date; anchoredCounter?: number }): BackupManifest {
+  if (params.anchoredCounter !== undefined && (!Number.isSafeInteger(params.anchoredCounter) || params.anchoredCounter < 0 || params.anchoredCounter >= params.counter)) throw new BackupEpochError("anchor");
   if (!Number.isSafeInteger(params.counter) || params.counter < 1) throw new BackupEpochError("counter");
   const unsigned = {
     v: BACKUP_EPOCH_PROTOCOL, userId: params.userId, epoch: params.epoch, counter: params.counter,
     chunkCount: params.chunks.length, chunkHashes: params.chunks.map(chunkHash), createdAt: (params.now ?? new Date()).toISOString(),
+    ...(params.anchoredCounter ? { anchoredCounter: params.anchoredCounter } : {}),
   } as const;
   return { ...unsigned, chunkHashes: [...unsigned.chunkHashes], mac: toB64(hmac(sha256, manifestKey(params.backupKey), canonicalBytes(manifestFields(unsigned)))) };
 }
@@ -156,7 +164,12 @@ export function verifyBackupHead(params: { backupKey: Uint8Array; userId: string
  * (re)published because this backup is newer than the log.
  */
 export function checkAgainstHead(manifest: BackupManifest, head: BackupHead | null): { publish: boolean } {
-  if (!head) return { publish: true };
+  if (!head) {
+    // Head-absence bootstrap is allowed only when the backup does not prove an earlier logged head (F-08).
+    if (manifest.anchoredCounter && manifest.anchoredCounter > 0) throw new BackupEpochError("head_suppressed", "The log shows no backup head although this backup was made after one was published.");
+    return { publish: true };
+  }
+  if (manifest.anchoredCounter && head.counter < manifest.anchoredCounter) throw new BackupEpochError("head_rollback", "The log shows an older backup head than this backup proves existed.");
   if (manifest.counter < head.counter) throw new BackupEpochError("rollback", "A newer backup was made; this one is older.");
   if (manifest.counter === head.counter) {
     if (manifestDigest(manifest) !== head.manifestHash) throw new BackupEpochError("substitution", "This is not the backup the log names.");

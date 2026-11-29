@@ -162,6 +162,10 @@
       "types": "./dist/experimental/private-group.d.ts",
       "default": "./dist/experimental/private-group.js"
     },
+    "./recovery/attestation": {
+      "types": "./dist/recovery/attestation.d.ts",
+      "default": "./dist/recovery/attestation.js"
+    },
     "./recovery/backup-epochs": {
       "types": "./dist/recovery/backup-epochs.d.ts",
       "default": "./dist/recovery/backup-epochs.js"
