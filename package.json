@@ -30,7 +30,9 @@
     "CHANGELOG.md",
     "RESEARCHERS.md",
     "docs/session-protocols.md",
-    "ROADMAP.md"
+    "ROADMAP.md",
+    "tools/kt-witness-node.mjs",
+    "docs/witness-operators.md"
   ],
   "exports": {
     "./package.json": "./package.json",
