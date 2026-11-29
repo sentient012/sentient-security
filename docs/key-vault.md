@@ -4,6 +4,10 @@ Status: library 0.9.0 (`src/experimental/key-vault.ts`, vault paths in `pqxdh.ts
 `call/handshake.ts`); app native module `modules/sentient-key-vault` (Kotlin + Swift) and `lib/key-vault.ts`.
 Native code is written and integrated but NOT compiled or device-tested in this change.
 
+> 0.10.0: the remaining classes listed under "Still in JavaScript" (except call media/rekey keys and legacy
+> hybrid-v1 keys) are now handled by the isolated secret host; see docs/secret-host.md. The iOS < 26 row below is
+> superseded there (split classical/PQ capability).
+
 ## What moves out of JavaScript
 
 | Key | Before (0.8.0) | 0.9.0 with a registered vault |

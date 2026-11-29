@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.10.0
+
+- `session/secret-ops` (new): one SecretOps interface for every secret-bearing session step, a direct implementation,
+  an isolated host (`createIsolatedHost`, bundle `dist/host/sentient-secret-host.js` for a native-owned JavaScript realm)
+  and its client (`hostSecretOps`). Identities, prekey stores (incl. the signed X25519 prekey), 1:1 and hand-off ratchet
+  sessions (root/chain/message/skipped keys, rolling ML-KEM state), sender chains, sealed-sender opening, franking
+  ephemerals, SAC/BBS holder secrets and proofs, and backup keys become sealed envelopes with authenticated
+  scope/generation and native rollback counters. `compositeKeyVault` splits classical (native) and PQ (host software)
+  keys for platforms without native ML-KEM/ML-DSA. Constructions unchanged. docs/secret-host.md.
+- `session/oblivious-directory` (new): RFC 9458 framing over RFC 9180 HPKE base mode (X25519/HKDF-SHA256/
+  ChaCha20-Poly1305), signed versioned gateway key configurations with relay policy, an in-memory rate-limited relay,
+  tools/directory-operator.mjs, tools/oblivious-relay-worker.mjs, docs/directory-operators.md. HPKE interoperability is
+  tested against @hpke/core (dev only).
+- F-18: rekey-window tests (decline/revoke/leave, upkeeper race, departed key).
+- sentient-tr-v1 frozen: verification tests (real wire overhead, crash-before-commit, persistence round trips,
+  multi-device independence, pinned vector hash). No construction change.
+- Witness lifecycle exercise (bootstrap quorum 1 -> independent operators -> quorum 2 -> outages -> split view).
+
 ## 0.9.0
 
 - `session/ratchet` is now **sentient-tr-v1**: Double Ratchet + a ROLLING KEM-based SCKA over ML-KEM-768 (epochs

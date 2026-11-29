@@ -108,3 +108,26 @@ test("an expired configuration accepts no head (clients must fetch the successor
   const short = sign(body(1, null, { issuedAt: later(-2), expiresAt: later(-1) }), ["r1", "r2"]);
   assert.equal(W.verifyCosignedHeadWithConfig({ head, cosignatures: [cosign("a", head), cosign("b", head)], config: short }).reason, "config_expired");
 });
+
+test("exercise: bootstrap (one Sentient witness, quorum 1) -> onboard two independent test operators -> quorum 2 -> outages -> split view", () => {
+  const boot = sign({ ...body(1, null), quorum: 1, minOperators: 1, witnesses: [body(1, null).witnesses[0]] }, ["r1", "r2"]);
+  assert.ok(W.verifyCosignedHeadWithConfig({ head, cosignatures: [cosign("a", head)], config: boot }).ok, "bootstrap: the deployed same-operator state");
+  // Onboarding independent operators keeps quorum 1 first (strengthening: more witnesses), then raises it.
+  const onboard = sign({ ...body(2, boot), quorum: 1, minOperators: 1 }, ["r1", "r2"]);
+  const u1 = W.verifyWitnessConfigUpdate(boot, onboard);
+  assert.ok(u1.ok, "adding independently keyed witnesses is a strengthening update (root threshold)");
+  const raised = sign(body(3, onboard), ["r2", "r3"]);
+  const u2 = W.verifyWitnessConfigUpdate(onboard, raised);
+  assert.ok(u2.ok, "quorum 2 / two operators");
+  // Healthy: Sentient + one independent operator.
+  assert.ok(W.verifyCosignedHeadWithConfig({ head, cosignatures: [cosign("a", head), cosign("b", head)], config: raised }).ok);
+  // Outage of one independent operator: the other independent one still makes quorum.
+  assert.ok(W.verifyCosignedHeadWithConfig({ head, cosignatures: [cosign("a", head), cosign("c", head)], config: raised }).ok);
+  // Outage of both independent operators: fail closed (Sentient alone is no longer enough).
+  assert.equal(W.verifyCosignedHeadWithConfig({ head, cosignatures: [cosign("a", head)], config: raised }).ok, false);
+  // Going back to the bootstrap config is a rollback; lowering quorum needs every root.
+  assert.equal(W.verifyWitnessConfigUpdate(raised, boot).reason, "rollback");
+  assert.equal(W.verifyWitnessConfigUpdate(raised, sign({ ...body(4, raised), quorum: 1, minOperators: 1 }, ["r1", "r2"])).reason, "weakening_needs_all_roots");
+  // Split view: two signed heads of the same size with different roots are evidence against the log.
+  assert.equal(W.detectSplitView(sth(10, "aa".repeat(32)), sth(10, "bb".repeat(32)), logKey), "split_view");
+});
