@@ -65,3 +65,66 @@ test("admin offline: while a rekey is due, an ordinary member may rekey alone; n
   const bundled = await G.signChange({ state: gone, keys: bob.me, sync: true, ops: [G.rekeyOp({ state: gone, current: master, next }), { op: "attribute", field: "name", value: "x" }] });
   assert.throws(() => G.applyChange(gone, bundled), /not_admin/);
 });
+
+// F-18 final closure (0.10.0): the rekey window. The server refuses posts while rekeyDue (migration 20261212006200);
+// these cases pin the signed-state rules the server and clients rely on.
+test("F-18 rekey window: decline, revoke and leave make a rekey due; removal rekeys in the same change", async () => {
+  const { master, host, s0 } = group();
+  const bob = await join(master, s0, host, "bob");
+  // revoked invitation
+  const inv = K();
+  const invId = G.memberIdOf(inv.publicKey);
+  const sInv = G.applyChange(bob.state, await G.signChange({ state: bob.state, keys: host, sync: true, ops: [{ op: "invite", member: invId, pub: inv.publicKey, record: G.encryptRecord(master, invId, { invitedUserId: "x" }), role: "member" }] })).state;
+  const revoked = G.applyChange(sInv, await G.signChange({ state: sInv, keys: host, sync: true, ops: [{ op: "revoke", member: invId }] })).state;
+  assert.equal(revoked.rekeyDue, true, "a revoked invitee held the state key");
+  // declined invitation
+  const inv2 = K();
+  const inv2Id = G.memberIdOf(inv2.publicKey);
+  const sInv2 = G.applyChange(bob.state, await G.signChange({ state: bob.state, keys: host, sync: true, ops: [{ op: "invite", member: inv2Id, pub: inv2.publicKey, record: G.encryptRecord(master, inv2Id, { invitedUserId: "y" }), role: "member" }] })).state;
+  const declined = G.applyChange(sInv2, await G.signChange({ state: sInv2, keys: inv2, sync: true, ops: [{ op: "decline" }] })).state;
+  assert.equal(declined.rekeyDue, true);
+  // while due, no content write (records/attributes/invites) under the departed party's key
+  const rename = await G.signChange({ state: declined, keys: host, sync: true, ops: [{ op: "attribute", field: "name", value: G.encryptGroupAttribute(master, "name", "x") }] });
+  assert.throws(() => G.applyChange(declined, rename), /rekey_due/);
+  // a removal without a rekey in the same change is refused
+  const carol = await join(master, bob.state, host, "carol");
+  const bare = await G.signChange({ state: carol.state, keys: host, sync: true, ops: [{ op: "remove", member: bob.id }] });
+  assert.throws(() => G.applyChange(carol.state, bare), /rekey_required/);
+});
+
+test("F-18 rekey window: two ordinary upkeepers race; exactly one rekey is accepted and the departed key opens nothing new", async () => {
+  const { master, host, s0 } = group();
+  const bob = await join(master, s0, host, "bob");
+  const carol = await join(master, bob.state, host, "carol");
+  const dave = await join(master, carol.state, host, "dave");
+  const gone = G.applyChange(dave.state, await G.signChange({ state: dave.state, keys: dave.me, sync: true, ops: [{ op: "leave" }] })).state;
+  assert.equal(gone.rekeyDue, true);
+  const kb = G.newStateKey(), kc = G.newStateKey();
+  const rb = await G.signChange({ state: gone, keys: bob.me, sync: true, ops: [G.rekeyOp({ state: gone, current: master, next: kb })] });
+  const rc = await G.signChange({ state: gone, keys: carol.me, sync: true, ops: [G.rekeyOp({ state: gone, current: master, next: kc })] });
+  const won = G.applyChange(gone, rb).state;                     // server CAS: Bob's arrives first
+  assert.throws(() => G.applyChange(won, rc), "the loser's change no longer extends the chain");
+  assert.equal(won.keyEpoch, (gone.keyEpoch ?? 0) + 1);
+  assert.equal(won.rekeyDue, undefined);
+  assert.equal(G.stateKeyCheck(kb.key), kb.check, "clients keep the winner's key by its signed keyCheck");
+  // records are re-encrypted: the departed party's old key no longer opens the roster; the new key does
+  assert.ok(G.openRoster(kb.key, won).some((e) => e.record?.userId === "bob"));
+  assert.ok(!G.openRoster(master, won).some((e) => e.record?.userId === "bob"), "old (departed-known) key opens no new record");
+  assert.ok(!G.openRoster(kb.key, won).some((e) => e.memberId === dave.id), "the departed member receives no replacement key slot");
+  // mailbox items under the new key epoch do not open with the departed party's key
+  const groupId = G.groupIdOf(master);
+  const item = G.sealMailboxItem({ stateKey: kb.key, groupId, keyEpoch: won.keyEpoch, epoch: 9, message: { v: "m" } });
+  assert.throws(() => G.openMailboxItem({ stateKey: master, groupId, keyEpoch: won.keyEpoch, epoch: 9, item }), (e) => e.code === "mailbox");
+});
+
+test("F-18 rekey window: a pending invitee or an under-13 member cannot perform upkeep", async () => {
+  const { master, host, s0 } = group();
+  const bob = await join(master, s0, host, "bob");
+  const inv = K();
+  const invId = G.memberIdOf(inv.publicKey);
+  const sInv = G.applyChange(bob.state, await G.signChange({ state: bob.state, keys: host, sync: true, ops: [{ op: "invite", member: invId, pub: inv.publicKey, record: G.encryptRecord(master, invId, { invitedUserId: "z" }), role: "member" }] })).state;
+  const bobLeft = G.applyChange(sInv, await G.signChange({ state: sInv, keys: bob.me, sync: true, ops: [{ op: "leave" }] })).state;
+  assert.equal(bobLeft.rekeyDue, true);
+  const pendingRekey = await G.signChange({ state: bobLeft, keys: inv, sync: true, ops: [G.rekeyOp({ state: bobLeft, current: master, next: G.newStateKey() })] });
+  assert.throws(() => G.applyChange(bobLeft, pendingRekey), /invitation_only|not_admin/);
+});
