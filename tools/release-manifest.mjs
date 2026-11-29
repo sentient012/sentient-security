@@ -29,6 +29,12 @@ const json = (p) => JSON.parse(readFileSync(p, "utf8"));
 const args = process.argv.slice(2);
 const opt = (name) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : undefined; };
 const git = (dir, ...a) => { try { return execFileSync("git", ["-C", dir, ...a], { encoding: "utf8" }).trim(); } catch { return null; } };
+// F-13 (0.9.0): content-clean = no tracked file differs from HEAD in CONTENT (line-ending-only rewrites by the Windows
+// checkout are reported separately, never as a content change).
+const NL = String.fromCharCode(10);
+const contentChanges = (dir) => (git(dir, "diff", "--ignore-cr-at-eol", "--name-only", "HEAD") || "").split(NL).filter(Boolean);
+const eolOnlyChanges = (dir) => { const all = (git(dir, "diff", "--name-only", "HEAD") || "").split(NL).filter(Boolean); const c = new Set(contentChanges(dir)); return all.filter((x) => !c.has(x)); };
+const treeHash = (root, filter = () => true) => { if (!existsSync(root)) return null; const files = walk(root, filter); const h = createHash("sha256"); for (const f of files) h.update(f + "|" + sha("sha256", readFileSync(join(root, f))) + NL); return { files: files.length, sha256: h.digest("hex") }; };
 
 function walk(dir, filter = () => true, base = dir) {
   if (!existsSync(dir)) return [];
@@ -91,17 +97,24 @@ function manifest(tarball, consumers) {
   try {
     const pkg = json(join(dir, "package.json"));
     const repoManifest = (d) => d && ({
-      commit: git(d, "rev-parse", "HEAD"), branch: git(d, "rev-parse", "--abbrev-ref", "HEAD"), dirty: !!git(d, "status", "--porcelain", "--untracked-files=no"),
+      commit: git(d, "rev-parse", "HEAD"), branch: git(d, "rev-parse", "--abbrev-ref", "HEAD"), contentClean: contentChanges(d).length === 0, contentChanges: contentChanges(d), eolOnlyChanges: eolOnlyChanges(d).length,
+      upstream: git(d, "rev-parse", "@{u}"),
+      // Website: the built output that was deployed (dist/), and the Pages Functions; app: native module sources and the
+      // version identifiers a mobile build embeds (the founder records the build ids in docs/release-evidence/).
+      websiteBuild: treeHash(join(d, "dist")),
+      pagesFunctions: treeHash(join(d, "functions")),
+      nativeModules: treeHash(join(d, "modules"), (x) => /.(kt|swift|gradle|podspec|json|ts)$/.test(x) && !/[\/]build[\/]/.test(x)),
+      mobileVersion: existsSync(join(d, "app.json")) ? ((a) => ({ version: a.expo?.version ?? null, iosBuildNumber: a.expo?.ios?.buildNumber ?? null, androidVersionCode: a.expo?.android?.versionCode ?? null }))(json(join(d, "app.json"))) : null,
       dependency: json(join(d, "package.json")).dependencies?.["@sentient012/security"] ?? null,
       migrations: walk(join(d, "supabase", "migrations"), (f) => f.endsWith(".sql")).map((f) => ({ file: f, sha256: sha("sha256", readFileSync(join(d, "supabase", "migrations", f))) })),
       edgeFunctions: walk(join(d, "supabase", "functions"), (f) => /\.(ts|js|json)$/.test(f) && !/deno\.lock$/.test(f) && !/[\\/]_vendor[\\/]/.test(f)).map((f) => ({ file: f, sha256: sha("sha256", readFileSync(join(d, "supabase", "functions", f))) })),
     });
     return {
       v: "sentient-release-manifest-v1",
-      library: { name: pkg.name, version: pkg.version, commit: git(LIB, "rev-parse", "HEAD"), tag: git(LIB, "describe", "--tags", "--exact-match", "HEAD"), dirty: !!git(LIB, "status", "--porcelain", "--untracked-files=no") },
+      library: { name: pkg.name, version: pkg.version, commit: git(LIB, "rev-parse", "HEAD"), tag: git(LIB, "describe", "--tags", "--exact-match", "HEAD"), contentClean: contentChanges(LIB).length === 0, contentChanges: contentChanges(LIB), eolOnlyChanges: eolOnlyChanges(LIB).length },
       tarball: { file: tarball.replace(/\\/g, "/").split("/").pop(), integrity: `sha512-${sha("sha512", bytes)}`, sha256: sha("sha256", bytes), files: walk(dir).map((f) => ({ file: f, sha256: sha("sha256", readFileSync(join(dir, f))) })) },
       consumers: Object.fromEntries(Object.entries(consumers).filter(([, d]) => d).map(([k, d]) => [k, repoManifest(d)])),
-      signatures: "none in this file; see .github/workflows/release.yml (npm provenance) for signed attestations",
+      signatures: [],
       createdAt: new Date().toISOString(),
     };
   } finally { cleanup(); }
@@ -156,4 +169,26 @@ else if (cmd === "check") {
   const problems = check(opt("tarball"), consumers);
   if (problems.length) { console.error(problems.map((p) => `MISMATCH ${p}`).join("\n")); process.exit(1); }
   console.log("release consistent: library, tarball, lockfiles, installed copies and vendored Edge Function code agree");
-} else { console.error("usage: release-manifest.mjs sbom|manifest|check ..."); process.exit(2); }
+} else if (cmd === "sign") {
+  // Offline release signing: node tools/release-manifest.mjs sign <manifest.json> <release-key.json> (key file from
+  // tools/witness-config.mjs root-keygen; SECRET, kept offline by the founder). Signs the manifest without signatures.
+  const { signHybrid, signingKeysFromSeeds, fromB64 } = await import("../dist/business/core.js");
+  const m = json(args[1]);
+  const k = json(args[2]);
+  const keys = signingKeysFromSeeds({ ed25519Seed: fromB64(k.ed25519Seed), mlDsaSeed: fromB64(k.mlDsaSeed) });
+  const { signatures, ...body } = m;
+  const signature = signHybrid("sentient-release-manifest-v1", body, keys);
+  writeFileSync(args[1], JSON.stringify({ ...body, signatures: [...(signatures || []).filter((s) => s.keyId !== k.rootId), { keyId: k.rootId, signature }] }, null, 2) + NL);
+  console.log(`signed by ${k.rootId}`);
+} else if (cmd === "verify") {
+  // node tools/release-manifest.mjs verify <manifest.json> <public-key.json> [--require-clean]
+  const { verifyHybrid } = await import("../dist/business/core.js");
+  const m = json(args[1]);
+  const pub = json(args[2]);
+  const { signatures, ...body } = m;
+  const s = (signatures || []).find((x) => x.keyId === pub.rootId);
+  const ok = !!s && verifyHybrid("sentient-release-manifest-v1", body, s.signature, pub).both;
+  const dirty = [m.library, ...Object.values(m.consumers || {})].some((r) => r && r.contentClean === false);
+  if (!ok || (args.includes("--require-clean") && dirty)) { console.error(ok ? "manifest records content changes (not clean)" : "signature INVALID or missing"); process.exit(1); }
+  console.log(`manifest signature valid (${pub.rootId})${dirty ? "; WARNING: content changes recorded" : "; all trees content-clean"}`);
+} else { console.error("usage: release-manifest.mjs sbom|manifest|check|sign|verify ..."); process.exit(2); }

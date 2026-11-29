@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.9.0
+
+- `session/ratchet` is now **sentient-tr-v1**: Double Ratchet + a ROLLING KEM-based SCKA over ML-KEM-768 (epochs
+  alternate continuously, encapsulation keys and ciphertexts travel in fixed 160-byte erasure-coded chunks, one per
+  message, transitions authenticated by the previous post-quantum epoch). Modelled on SPQR's ML-KEM Braid, NOT
+  wire-compatible, no incremental ML-KEM. sentient-tr-v0 states are decrypt-only (`isRetired`; encrypt refuses them).
+  Spec: docs/triple-ratchet-v1.md; vectors test/vectors/triple-ratchet-v1.json. Not formally analysed or independently
+  reviewed.
+- `session/key-vault` (new): opaque private-key handles; PQXDH (identity, signed/one-time ML-KEM, one-time X25519),
+  Sealed Sender (`openSealedMessageAsync`), device lists (`signDeviceListAsync`) and call handshakes
+  (`signTranscriptHybridAsync`) accept handles on their async paths; sync paths refuse them; `migrateIdentityToVault`;
+  `checkKeyVault` conformance. docs/key-vault.md.
+- `session/franking`: issuer/opener key separation (holder sealed with X25519 + ML-KEM-768 to the opener), key rings
+  with kids and revocation, pinned issuer key lists.
+- `session/private-group`: mailbox items (`sealMailboxItem`/`openMailboxItem`), membership epochs, member-run rekey
+  while a rekey is due.
+- `session/witness`: signed, hash-chained witness trust configurations (root threshold, no silent weakening, rotation,
+  permanent revocation, operator diversity); tools/witness-config.mjs.
+- `session/anon-credential`: root-signed issuer key sets (replace trust on first use); tools/sac-keyset.mjs.
+- `recovery/backup-epochs`: authenticated `anchoredCounter` (head-suppression refusal). `recovery/attestation` (new):
+  key-release policy for attested key services; no verifier bundled (fails closed).
+- Sealed envelopes and group mailbox items are padded to size buckets.
+- tools/release-manifest.mjs: content-clean detection, website/native hashes, offline hybrid sign/verify.
+
 ## 0.8.0
 
 - `session/anon-credential` (new, "sentient-sac-v1"): holder-bound anonymous credentials. BBS signatures

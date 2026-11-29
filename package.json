@@ -34,7 +34,8 @@
     "tools/kt-witness-node.mjs",
     "docs/witness-operators.md",
     "docs/triple-ratchet-v1.md",
-    "docs/key-vault.md"
+    "docs/key-vault.md",
+    "docs/directory-privacy.md"
   ],
   "exports": {
     "./package.json": "./package.json",
