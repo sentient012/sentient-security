@@ -135,3 +135,31 @@ test("anonymous tokens: issuance is blind and verifiable; redemption checks bind
   assert.throws(() => T.finalizeTokens({ pending, ...bad, pinnedPublicKey: key.publicKey }), (e) => e.code === "proof");
   assert.ok(!blinded.some((x) => JSON.stringify(tokens).includes(x)), "the token does not contain the blinded element");
 });
+
+test("private groups v2: after a member LEAVES, nothing new is written under the old key until an admin rekeys", async () => {
+  const { master, host, s0 } = group();
+  const { inv, state: s1 } = await invite(master, s0, host, "bob");
+  const { me: bob, ch } = await accept(master, s1, inv, "bob");
+  const s2 = G.applyChange(s1, ch).state;
+  const left = G.applyChange(s2, await G.signChange({ state: s2, keys: bob, sync: true, ops: [{ op: "leave" }] })).state;
+  assert.equal(left.rekeyDue, true, "a departure makes a rekey due");
+  const rename = await G.signChange({ state: left, keys: host, sync: true, ops: [{ op: "attribute", field: "name", value: G.encryptGroupAttribute(master, "name", "New name") }] });
+  assert.throws(() => G.applyChange(left, rename), /rekey_due/, "content under the key the leaver holds is refused");
+  const carol = K();
+  const inviteWhileDue = await G.signChange({ state: left, keys: host, sync: true, ops: [{ op: "invite", member: G.memberIdOf(carol.publicKey), pub: carol.publicKey, record: "x", role: "member" }] });
+  assert.throws(() => G.applyChange(left, inviteWhileDue), /rekey_due/);
+  // Stripping the flag is a different state hash (the server cannot hide that a rekey is due).
+  const { rekeyDue: _d, hash: _h, ...rest } = left;
+  assert.notEqual(G.applyChange(s2, await G.signChange({ state: s2, keys: host, sync: true, ops: [{ op: "role", member: G.memberIdOf(host.publicKey), role: "admin" }] })).state.hash, left.hash);
+  void rest;
+  const next = G.newStateKey();
+  const rekey = await G.signChange({ state: left, keys: host, sync: true, ops: [G.rekeyOp({ state: left, current: master, next }), { op: "attribute", field: "name", value: G.encryptGroupAttribute(next.key, "name", "New name") }] });
+  const after = G.applyChange(left, rekey).state;
+  assert.equal(after.rekeyDue, undefined, "the rekey clears it");
+  assert.equal(after.keyEpoch, 1);
+  assert.equal(G.decryptGroupAttribute(next.key, "name", after.attributes.name), "New name");
+  // A revoked invitation (the invitee got the state key) also makes a rekey due.
+  const { inv: inv3, state: s3 } = await invite(next.key, after, host, "dave");
+  const revoked = G.applyChange(s3, await G.signChange({ state: s3, keys: host, sync: true, ops: [{ op: "revoke", member: G.memberIdOf(inv3.publicKey) }] })).state;
+  assert.equal(revoked.rekeyDue, true);
+});

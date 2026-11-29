@@ -101,3 +101,66 @@ export function verifyManifest(params: { backupKey: Uint8Array; manifest: unknow
 export function verifyChunk(manifest: BackupManifest, index: number, ciphertext: string | Uint8Array): void {
   if (index < 0 || index >= manifest.chunkCount || chunkHash(ciphertext) !== manifest.chunkHashes[index]) throw new BackupEpochError("chunk", `Chunk ${index} does not match the manifest.`);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Backup-state commitments in key transparency (PMA-08, 0.8.0): "sentient-backup-head-v1".
+//
+// After a backup completes, the uploading device appends a HEAD to the key-transparency log:
+//   { v, index, counter, epoch, manifestHash, prev, mac }
+//   index        = HMAC(backupKey, "index" | userId): opaque and stable; only the account's devices can compute it.
+//   manifestHash = SHA-256 of the canonical authenticated manifest of that backup.
+//   prev         = SHA-256 of the previous head's canonical encoding ("" for the first): a hash chain.
+//   mac          = HMAC(backupKey, canonical fields): only the account can produce a head; the server cannot.
+// The log entry reveals no content, only that the holder of an opaque index made backup number `counter`.
+// Restore (a NEW device whose local minimum counter is 0) looks up the latest head for its index through the
+// witness-verified log and refuses a backup whose counter is lower (rollback), or equal with another manifest
+// (substitution). A newer, authentic but not-yet-logged backup (publication interrupted) is accepted and its
+// head published then: an interrupted publication never makes a backup unusable.
+// Boundaries: this defeats stale responses and rollbacks by a server that does not also control the log's
+// witnesses; an operator controlling the log AND every witness can show a recovering device an older (at most
+// one head-age, 24 h, old) view. Independent witnesses are what close that (see THREAT_MODEL.md, PMA-06).
+export const BACKUP_HEAD_PROTOCOL = "sentient-backup-head-v1" as const;
+export type BackupHead = { v: typeof BACKUP_HEAD_PROTOCOL; index: string; counter: number; epoch: number; manifestHash: string; prev: string; mac: string };
+const headKey = (backupKey: Uint8Array) => hkdf(sha256, backupKey, utf8ToBytes(BACKUP_HEAD_PROTOCOL), utf8ToBytes("head"), 32);
+const headFields = (h: Omit<BackupHead, "mac">) => ({ v: h.v, index: h.index, counter: h.counter, epoch: h.epoch, manifestHash: h.manifestHash, prev: h.prev });
+
+export function backupHeadIndex(backupKey: Uint8Array, userId: string): string {
+  return bytesToHex(hmac(sha256, headKey(backupKey), utf8ToBytes(`index|${userId}`)));
+}
+export function manifestDigest(manifest: BackupManifest): string {
+  return bytesToHex(sha256(canonicalBytes({ ...manifestFields(manifest), mac: manifest.mac })));
+}
+export const headDigest = (h: BackupHead) => bytesToHex(sha256(canonicalBytes({ ...headFields(h), mac: h.mac })));
+
+/** The head to publish for a completed backup (`previous`: the latest head this device knows, or null). */
+export function sealBackupHead(params: { backupKey: Uint8Array; userId: string; manifest: BackupManifest; previous: BackupHead | null }): BackupHead {
+  const { manifest, previous } = params;
+  if (previous && previous.counter >= manifest.counter) throw new BackupEpochError("rollback", "A head may only move forward.");
+  const unsigned = { v: BACKUP_HEAD_PROTOCOL, index: backupHeadIndex(params.backupKey, params.userId), counter: manifest.counter, epoch: manifest.epoch, manifestHash: manifestDigest(manifest), prev: previous ? headDigest(previous) : "" } as const;
+  return { ...unsigned, mac: toB64(hmac(sha256, headKey(params.backupKey), canonicalBytes(headFields(unsigned)))) };
+}
+
+/** Authenticity of a head read from the log (any party could have asked the server to log garbage). */
+export function verifyBackupHead(params: { backupKey: Uint8Array; userId: string; head: unknown }): BackupHead {
+  const h = params.head as BackupHead;
+  if (!h || h.v !== BACKUP_HEAD_PROTOCOL || !Number.isSafeInteger(h.counter) || h.counter < 1 || !Number.isSafeInteger(h.epoch) || typeof h.manifestHash !== "string" || typeof h.prev !== "string") throw new BackupEpochError("format");
+  if (h.index !== backupHeadIndex(params.backupKey, params.userId)) throw new BackupEpochError("head_index");
+  const expected = toB64(hmac(sha256, headKey(params.backupKey), canonicalBytes(headFields(h))));
+  if (!constantTimeEqualText(expected, h.mac)) throw new BackupEpochError("head_auth", "The backup head is not authentic.");
+  return h;
+}
+
+/**
+ * Restore-time decision for a downloaded, authenticated manifest against the latest LOGGED head (null when the
+ * log has none for this account). Throws "rollback" or "substitution"; returns whether the head must be
+ * (re)published because this backup is newer than the log.
+ */
+export function checkAgainstHead(manifest: BackupManifest, head: BackupHead | null): { publish: boolean } {
+  if (!head) return { publish: true };
+  if (manifest.counter < head.counter) throw new BackupEpochError("rollback", "A newer backup was made; this one is older.");
+  if (manifest.counter === head.counter) {
+    if (manifestDigest(manifest) !== head.manifestHash) throw new BackupEpochError("substitution", "This is not the backup the log names.");
+    return { publish: false };
+  }
+  return { publish: true };
+}

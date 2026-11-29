@@ -31,7 +31,7 @@
  *   - under-13 members are admitted only with a sponsor signature by a member key already in the
  *     group (the guardian); removing or losing the sponsor removes the dependent in the same change.
  * Admission policy the server must enforce but cannot see (age tier, guardian relationship, the
- * right to create groups) is proven with anonymous tokens (session/anon-token), bound to the new
+ * right to create groups) is proven with holder-bound anonymous credentials (session/anon-credential), bound to the new
  * member key, outside this chain.
  *
  * KEYS FOR MESSAGES are not M: group messages use sender keys (session/group-sender-keys) whose
@@ -215,7 +215,7 @@ export const MAX_SPONSORSHIP_MS = 31 * 24 * 3600_000;
  * every record and attribute under a fresh random state key, sent end to end only to the remaining members:
  * a removed member's master key opens nothing written afterwards.
  */
-export type GroupState = { groupId: string; version: number; hash: string; members: Record<string, Entry>; attributes: Record<string, string>; dissolved: boolean; keyEpoch: number };
+export type GroupState = { groupId: string; version: number; hash: string; members: Record<string, Entry>; attributes: Record<string, string>; dissolved: boolean; keyEpoch: number; rekeyDue?: true };
 export type ChangeOp =
   | { op: "invite"; member: string; pub: HybridPublic; record: string; role: Role }
   | { op: "revoke"; member: string }
@@ -246,7 +246,7 @@ export type SignedChange = {
 const FIELD = /^[a-z][a-z0-9_]{0,31}$/;
 const MEMBER = /^[0-9a-f]{32}$/;
 function stateHash(s: Omit<GroupState, "hash">): string {
-  return bytesToHex(sha256(utf8ToBytes(canonicalize({ v: PRIVATE_GROUP_PROTOCOL, groupId: s.groupId, version: s.version, members: s.members, attributes: s.attributes, dissolved: s.dissolved, keyEpoch: s.keyEpoch ?? 0 }))));
+  return bytesToHex(sha256(utf8ToBytes(canonicalize({ v: PRIVATE_GROUP_PROTOCOL, groupId: s.groupId, version: s.version, members: s.members, attributes: s.attributes, dissolved: s.dissolved, keyEpoch: s.keyEpoch ?? 0, ...(s.rekeyDue === true ? { rekeyDue: true } : {}) }))));
 }
 const changeBody = (c: Omit<SignedChange, "signature" | "proofs">) => ({ v: c.v, groupId: c.groupId, version: c.version, prevHash: c.prevHash, actor: c.actor, at: c.at, ops: c.ops });
 const possessionBody = (groupId: string, member: string, change: Omit<SignedChange, "signature" | "proofs">) => ({ v: PRIVATE_GROUP_PROTOCOL, groupId, member, change: changeBody(change) });
@@ -454,7 +454,15 @@ function applyWith(state: GroupState, raw: unknown, verify: Verify): { state: Gr
   // An administrator's removal must rotate the state key in the same change. A member leaving (and dependents
   // leaving with it) is followed by a rekey from an administrator's device (the leaver must not pick the key).
   if (c.ops.some((o) => o.op === "remove") && !rekeyed && !dissolved && live.length) throw fail("rekey_required", "A removal must rotate the state key in the same change.");
-  const base = { groupId: s.groupId, version: c.version, members, attributes, dissolved, keyEpoch };
+  // Voluntary departure (leave), a declined or revoked invitation (the invitee received the current state key)
+  // makes a rekey DUE. While due, no change may write new encrypted content (records, attributes, invitations,
+  // admissions) under the key the departed party still holds; only membership reductions, sponsorship, roles,
+  // dissolution and the rekey itself are accepted. The next administrator change must be (or include) the rekey.
+  const wasDue = s.rekeyDue === true;
+  const writesContent = c.ops.some((o) => o.op === "record" || o.op === "attribute" || o.op === "invite" || o.op === "accept");
+  if (wasDue && !rekeyed && writesContent) throw fail("rekey_due", "A member left: an administrator must rotate the state key first.");
+  const rekeyDue = !rekeyed && !dissolved && (wasDue || c.ops.some((o) => o.op === "leave" || o.op === "decline" || o.op === "revoke"));
+  const base = { groupId: s.groupId, version: c.version, members, attributes, dissolved, keyEpoch, ...(rekeyDue ? { rekeyDue: true as const } : {}) };
   return { state: { ...base, hash: stateHash(base) }, removed, added };
 }
 
