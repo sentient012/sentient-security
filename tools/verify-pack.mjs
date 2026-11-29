@@ -9,6 +9,7 @@ const [info] = JSON.parse(out);
 const files = info.files.map((f) => f.path).sort();
 // src/ is shipped on purpose: reviewers can read the exact source next to the build output.
 const allowed = [
+  /^dist\/host\/sentient-secret-host\.js\.sha256$/,
   /^dist\/[a-z0-9_-]+(\/[a-z0-9_-]+)*\.(js|d\.ts)$/,
   /^src\/(?!testing\/.*vector)[a-z0-9_-]+(\/[a-z0-9_-]+)*\.(js|ts)$/,
   // Vendored BSD-3-Clause code: its license, provenance note and upstream checksums ship with it.
