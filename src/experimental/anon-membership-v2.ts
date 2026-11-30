@@ -143,6 +143,7 @@ import {
   scalarFromHex,
   scalarHex,
   scalarOf,
+  strictKeys,
   sum,
   TOKEN,
   type Binding,
@@ -188,6 +189,11 @@ const GEN = {
 
 const ATTR = ["h", "tag", "group", "role", "epoch", "expiry"] as const;
 type AttrName = (typeof ATTR)[number];
+
+/** Exact key sets a presentation may carry. Anything else is refused, never ignored (see strictKeys). */
+const PRESENTATION_KEYS = ["v", "kid", "groupId", "seed", "attributes", "aud", "scope", "request", "nonce", "ts", "C", "N", "proof"] as const;
+const COMMITMENT_KEYS = ["W", "h", "tag", "group", "role", "epoch", "expiry", "x0", "x1", "V"] as const;
+const PROOF_KEYS = ["Tz", "Tw", "Th", "Tn", "Tgroup", "Trole", "Tepoch", "Texpiry"] as const;
 
 /* ------------------------------ attributes ------------------------------ */
 
@@ -602,6 +608,14 @@ export function verifyMembership(params: {
   const pr = params.presentation;
   const key = params.key;
   if (!pr || pr.v !== PGM_V2) throw fail("presentation");
+  // Strict parse first: one canonical encoding per presentation. `spentId` is derived from the proof, so a key the
+  // verifier ignored but the hash covered would let one presentation be spent twice under two different ids.
+  strictKeys(pr, PRESENTATION_KEYS);
+  strictKeys(pr.attributes, ["role", "groupEpoch", "expiryDay"], "attributes");
+  strictKeys(pr.C, COMMITMENT_KEYS);
+  strictKeys(pr.proof, ["T", "s"], "proof");
+  strictKeys(pr.proof.T, PROOF_KEYS, "proof");
+  strictKeys(pr.proof.s, ["z", "h"], "proof");
   if (pr.kid !== key.kid || pr.groupId !== key.groupId || pr.seed !== key.seed) throw fail("issuer_params");
   const b = checkBinding(params.binding);
   if (pr.aud !== b.aud || pr.scope !== b.scope || pr.request !== b.request) throw fail("binding");

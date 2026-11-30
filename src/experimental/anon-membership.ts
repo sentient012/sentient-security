@@ -343,6 +343,20 @@ const checkBinding = (b: Binding): Binding => {
   if (typeof b.request !== "string" || !/^[0-9a-f]{64}$/.test(b.request)) throw fail("binding");
   return { aud: b.aud, scope: b.scope, request: b.request };
 };
+/**
+ * Reject any object whose own enumerable keys are not exactly `keys`. This module keeps its own copy of the helper:
+ * v1 is frozen, so its parsing rules cannot change by accident when the shared module does. The verifier derives the
+ * spent id from the proof, so an extra key it ignored but the hash covered would let one presentation be spent twice.
+ */
+const strictKeys = (value: unknown, keys: readonly string[], code = "presentation") => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw fail(code);
+  const actual = Object.keys(value as object);
+  if (actual.length !== keys.length) throw fail(code);
+  for (const k of keys) if (!Object.prototype.hasOwnProperty.call(value, k)) throw fail(code);
+};
+const PRESENTATION_KEYS = ["v", "kid", "groupId", "seed", "attributes", "aud", "scope", "request", "nonce", "ts", "C", "N", "proof"] as const;
+const COMMITMENT_KEYS = ["W", "h", "group", "role", "epoch", "expiry", "x0", "x1", "V"] as const;
+const PROOF_KEYS = ["Tz", "Tw", "Th", "Tn", "Tgroup", "Trole", "Tepoch", "Texpiry"] as const;
 const nymBase = (b: Binding) => hashPoint(`${GEN.nym}/${b.aud}/${b.scope}`);
 const dayOf = (at: Date) => Math.floor(at.getTime() / 86_400_000);
 
@@ -479,6 +493,12 @@ export function verifyMembership(params: {
   const pr = params.presentation;
   const key = params.key;
   if (!pr || pr.v !== PGM_PROTOCOL) throw fail("presentation");
+  strictKeys(pr, PRESENTATION_KEYS);
+  strictKeys(pr.attributes, ["role", "groupEpoch", "expiryDay"], "attributes");
+  strictKeys(pr.C, COMMITMENT_KEYS);
+  strictKeys(pr.proof, ["T", "s"], "proof");
+  strictKeys(pr.proof.T, PROOF_KEYS, "proof");
+  strictKeys(pr.proof.s, ["z", "h"], "proof");
   if (pr.kid !== key.kid || pr.groupId !== key.groupId || pr.seed !== key.seed) throw fail("issuer_params");
   const b = checkBinding(params.binding);
   if (pr.aud !== b.aud || pr.scope !== b.scope || pr.request !== b.request) throw fail("binding");

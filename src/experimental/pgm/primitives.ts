@@ -106,6 +106,18 @@ export function groupParams(p: Params): Params {
 
 export const gen = (protocol: string, p: Params, label: string): Point => hashPoint(protocol, `${label}/${p.groupId}/${p.seed}`);
 
+/**
+ * Reject any object whose own enumerable keys are not exactly `keys`. Protocol objects are parsed strictly so that a
+ * verifier can never accept two different JSON encodings of one value: a stray key would otherwise change a value
+ * derived from the raw object (a spent id, a challenge) without changing the algebra it proves.
+ */
+export function strictKeys(value: unknown, keys: readonly string[], code = "presentation"): void {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw fail(code);
+  const actual = Object.keys(value as object);
+  if (actual.length !== keys.length) throw fail(code);
+  for (const k of keys) if (!Object.prototype.hasOwnProperty.call(value, k)) throw fail(code);
+}
+
 export type Binding = { aud: string; scope: string; request: string };
 
 export function checkBinding(b: Binding): Binding {
