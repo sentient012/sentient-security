@@ -44,6 +44,8 @@ import * as F from "./franking.js";
 import * as SAC from "./anon-credential.js";
 import * as AM from "./anon-membership.js";
 import * as AM2 from "./anon-membership-v2.js";
+import * as HY from "../hybrid-v1/index.js";
+import * as BCK from "../business/conversation-keys.js";
 import * as CH from "../call/handshake.js";
 import { CallRekeyer, keyIndexForEpoch } from "../call/rekey.js";
 import * as RK from "../recovery/keys.js";
@@ -52,7 +54,7 @@ import { isVaultRef, keyVault, type KeyVault, type VaultInfo, type VaultKind, Va
 
 export const SEALED_ENVELOPE = "sentient-sealed-v1" as const;
 export const SECRET_OPS_HOST_PROTOCOL = "sentient-secret-ops-host-v1" as const;
-export type SealedKind = "identity" | "prekeys" | "session" | "gchain" | "franking" | "sacholder" | "sacpending" | "saccred" | "backupkey" | "pgmcred";
+export type SealedKind = "identity" | "prekeys" | "session" | "gchain" | "franking" | "sacholder" | "sacpending" | "saccred" | "backupkey" | "pgmcred" | "histkeys";
 export type SealedEnvelope = { v: typeof SEALED_ENVELOPE; k: SealedKind; s: string; g: number; m: Record<string, unknown>; n: string; c: string };
 export class SecretOpsError extends Error {
   code: string;
@@ -63,6 +65,21 @@ export class SecretOpsError extends Error {
   }
 }
 export const isSealed = (x: unknown): x is SealedEnvelope => !!x && typeof x === "object" && (x as { v?: unknown }).v === SEALED_ENVELOPE;
+/**
+ * Public identity of a (sealed or plain) historical key set: the credential and the device key id an envelope must
+ * name. Read from authenticated envelope metadata, so matching an envelope to a key never opens the key.
+ */
+export function hybridV1KeyInfo(keys: unknown): { credentialId: string; deviceKeyId: string } | null {
+  if (isSealed(keys)) {
+    const m = keys.m ?? {};
+    const deviceKeyId = typeof m.deviceKeyId === "string" ? m.deviceKeyId : "";
+    const credentialId = typeof m.credentialId === "string" ? m.credentialId : "";
+    return deviceKeyId || credentialId ? { credentialId, deviceKeyId } : null;
+  }
+  const k = keys as { credentialId?: unknown; deviceKeyId?: unknown } | null;
+  if (!k || typeof k !== "object" || typeof k.deviceKeyId !== "string" || !k.deviceKeyId) return null;
+  return { credentialId: String(k.credentialId ?? ""), deviceKeyId: k.deviceKeyId };
+}
 
 /** Plaintext for a pairwise message; a distribution template is expanded INSIDE (the chain key never leaves). */
 export type SessionPlain = string | { distributionOf: unknown; distribution: { groupId: string; epoch: number; senderUserId: string; senderDeviceId: string }; wrap: { threadId: string; senderUserId: string; receiverUserId: string } };
@@ -139,6 +156,23 @@ export interface SecretOps {
   /** Public attributes of a (sealed or plain) credential. */
   sacAttributes(credential: unknown): Record<string, unknown> | null;
 
+  /**
+   * Historical sentient-hybrid-v1 decryption (ENG-05 / SNT-011-16), DECRYPT-ONLY. The historical X25519 private key,
+   * the ML-KEM seed and the message key derived from them never leave the host: the only result is the plaintext the
+   * authorized user already has a ciphertext for. There is deliberately no operation that encrypts with the retired
+   * protocol — the protocol's encryption entry points are not reachable from here at all.
+   */
+  hybridV1Decrypt(keys: unknown, params: HistoricalDecryptParams): Promise<{ plaintext: string }>;
+  /**
+   * Business conversation-key wraps addressed to a HISTORICAL device key (Android keyring restore). Returns the epoch
+   * conversation keys only; the KEM private key that opened them stays in the host.
+   */
+  hybridV1OpenWraps(keys: unknown, params: { state: unknown; recipientKind: string; recipientKeyId: string }): Promise<{ epochs: { epoch: number; key: string }[]; failures: { epoch: number; code: string }[] }>;
+  /** Public identity of a (sealed or plain) historical key set. Never secret material. */
+  hybridV1KeyInfo(keys: unknown): { credentialId: string; deviceKeyId: string } | null;
+  /** Wipe the historical key material (best effort) and return the emptied state the device must persist. */
+  hybridV1Wipe(keys: unknown): Promise<unknown>;
+
   /** Backup key (history backups): generated, unwrapped and used only in the host. */
   backupNewKey(): Promise<unknown>;
   backupUnwrap(wrapKey: string, wrapped: string, userId: string): Promise<unknown>;
@@ -155,6 +189,13 @@ export interface SecretOps {
   callMediaRekey(params: { handshakeId: string; message?: unknown; force?: boolean }): Promise<{ message: unknown | null; epoch: number; keyIndex: number }>;
   callMediaEnd(params: { handshakeId: string }): Promise<{ ok: true }>;
 }
+export type HistoricalDecryptParams = {
+  /** The authenticated transcript context the envelope is bound to (public). */
+  payload: { threadId: string; senderUserId: string; receiverUserId: string };
+  envelope: unknown;
+  /** Optional stricter expectation (P-1 binding), checked inside the host. */
+  expect?: HY.ExpectedContext;
+};
 export type BackupFn = "wrap" | "epochSeal" | "epochOpen" | "legacyOpen" | "sealManifest" | "verifyManifest" | "sealHead" | "verifyHead" | "headIndex";
 
 /** Vault refs of this device's call-signing keys (handles are not secrets). */
@@ -325,6 +366,99 @@ export function directSecretOps(): SecretOps {
     return { ok: true as const };
   };
 
+  // ---- historical sentient-hybrid-v1 decryption (decrypt-only) ----------------------------------
+  // The retired protocol is preserved for reading the history it produced. Its private keys are sealed here and its
+  // decapsulation runs here; the derived message key is wiped before the call returns and only the plaintext leaves.
+  // Nothing in this section can encrypt: the library exposes no hybrid-v1 encryption entry point and no operation
+  // below calls one.
+  const historicalKeysOf = (keys: unknown) => {
+    const k = any(keys);
+    if (!k || typeof k !== "object" || k.v === SEALED_ENVELOPE) throw new SecretOpsError("hist_keys", "Expected an opened historical key set.");
+    let x25519PrivateKey: Uint8Array;
+    let mlKemSeed: Uint8Array;
+    try {
+      x25519PrivateKey = fromB64(String(k.x25519PrivateKey ?? ""));
+      mlKemSeed = fromB64(String(k.mlKemSeed ?? ""));
+    } catch {
+      throw new SecretOpsError("hist_keys", "Historical key material is not the expected encoding.");
+    }
+    if (x25519PrivateKey.length !== 32 || mlKemSeed.length !== 64) {
+      x25519PrivateKey.fill(0);
+      mlKemSeed.fill(0);
+      throw new SecretOpsError("hist_keys", "Historical key material is the wrong size.");
+    }
+    return { x25519PrivateKey, mlKemSeed, credentialId: String(k.credentialId ?? ""), deviceKeyId: String(k.deviceKeyId ?? "") };
+  };
+  const historicalDeviceKeys = (h: ReturnType<typeof historicalKeysOf>) => {
+    let derived: { x25519PublicKey: Uint8Array; mlKemPublicKey: Uint8Array; mlKemSecretKey: Uint8Array };
+    try {
+      derived = HY.deviceKeysFromSecrets(h.x25519PrivateKey, h.mlKemSeed);
+    } catch {
+      h.x25519PrivateKey.fill(0);
+      h.mlKemSeed.fill(0);
+      throw new SecretOpsError("hist_keys", "Historical key material does not expand to a device key.");
+    }
+    // The seed has done its job: the expanded secret key is the only thing decapsulation needs.
+    h.mlKemSeed.fill(0);
+    return { x25519PrivateKey: h.x25519PrivateKey, mlKemSecretKey: derived.mlKemSecretKey, x25519PublicKey: derived.x25519PublicKey, mlKemPublicKey: derived.mlKemPublicKey };
+  };
+  const hybridV1Decrypt = async (keys: unknown, p: HistoricalDecryptParams): Promise<{ plaintext: string }> => {
+    const h = historicalKeysOf(keys);
+    const deviceKeys = historicalDeviceKeys(h);
+    try {
+      const payload = p?.payload;
+      if (!payload || typeof payload.threadId !== "string" || typeof payload.senderUserId !== "string" || typeof payload.receiverUserId !== "string") throw new SecretOpsError("hist_params", "A historical decrypt needs its thread and participant context.");
+      if (payload.threadId.length > 200 || payload.senderUserId.length > 200 || payload.receiverUserId.length > 200) throw new SecretOpsError("hist_params");
+      if (!p?.envelope || typeof p.envelope !== "object" || Array.isArray(p.envelope)) throw new SecretOpsError("hist_params", "A historical decrypt needs the stored envelope.");
+      const plaintext = HY.decryptEnvelope(
+        payload,
+        p.envelope as HY.HybridEnvelope,
+        { deviceKeyId: h.deviceKeyId, x25519PrivateKey: deviceKeys.x25519PrivateKey, mlKemSecretKey: deviceKeys.mlKemSecretKey },
+        p.expect,
+      );
+      return { plaintext };
+    } finally {
+      // Forward secrecy for the window this operation opened: neither secret survives the call.
+      deviceKeys.x25519PrivateKey.fill(0);
+      deviceKeys.mlKemSecretKey.fill(0);
+    }
+  };
+  const hybridV1OpenWraps = async (keys: unknown, p: { state: unknown; recipientKind: string; recipientKeyId: string }) => {
+    const h = historicalKeysOf(keys);
+    if (!p || typeof p.state !== "object" || p.state === null) {
+      h.x25519PrivateKey.fill(0);
+      h.mlKemSeed.fill(0);
+      throw new SecretOpsError("hist_params", "Conversation-key wraps need the key state they belong to.");
+    }
+    if (typeof p.recipientKind !== "string" || !p.recipientKind || typeof p.recipientKeyId !== "string" || !p.recipientKeyId) {
+      h.x25519PrivateKey.fill(0);
+      h.mlKemSeed.fill(0);
+      throw new SecretOpsError("hist_params");
+    }
+    // The wraps are addressed to ONE device key. A caller cannot point them at another key that happens to be here.
+    if (h.deviceKeyId && p.recipientKeyId !== h.deviceKeyId) {
+      h.x25519PrivateKey.fill(0);
+      h.mlKemSeed.fill(0);
+      throw new SecretOpsError("hist_binding", "These wraps are addressed to a different device key.");
+    }
+    const deviceKeys = historicalDeviceKeys(h);
+    try {
+      const out: any = BCK.unwrapMyConversationKeys({
+        state: p.state,
+        recipientPrivate: { x25519PrivateKey: deviceKeys.x25519PrivateKey, mlKemSecretKey: deviceKeys.mlKemSecretKey },
+        recipientKind: p.recipientKind,
+        recipientKeyId: p.recipientKeyId,
+      });
+      return {
+        epochs: [...(out.keys as Map<number, Uint8Array>)].map(([epoch, key]) => ({ epoch: Number(epoch), key: toB64(key) })),
+        failures: (out.failures as { epoch: number; code: string }[]) ?? [],
+      };
+    } finally {
+      deviceKeys.x25519PrivateKey.fill(0);
+      deviceKeys.mlKemSecretKey.fill(0);
+    }
+  };
+
   return {
     isolated: false,
     isSealed: (x) => isSealed(x),
@@ -472,6 +606,19 @@ export function directSecretOps(): SecretOps {
     sacFinalize: (holder, pending, p) => SAC.finalizeCredential({ holderSecret: fromB64(any(holder).hs), pending: any(pending), response: any(p.response), issuer: p.issuer, expect: any(p.expect) }),
     sacPresent: (credential, holder, binding) => SAC.present({ credential: any(credential), holderSecret: fromB64(any(holder).hs), binding }),
     sacAttributes: (c) => (isSealed(c) ? ((c.m.attributes as Record<string, unknown>) ?? null) : (any(c)?.attributes ?? null)),
+    hybridV1KeyInfo,
+    hybridV1Decrypt,
+    hybridV1OpenWraps,
+    hybridV1Wipe: async (keys) => {
+      const k = any(keys);
+      if (k && typeof k === "object") {
+        for (const field of ["x25519PrivateKey", "mlKemSeed"]) {
+          try { fromB64(String(k[field] ?? "")).fill(0); } catch { /* already gone */ }
+          k[field] = "";
+        }
+      }
+      return k;
+    },
     backupNewKey: async () => ({ k: toB64(randomBytes(32)) }),
     backupUnwrap: async (wrapKey, wrapped, userId) => ({ k: toB64(RK.unwrapBackupKey(fromB64(wrapKey), wrapped, userId)) }),
     backup: async (bk, fn, p) => {
@@ -556,6 +703,11 @@ const SPEC: Record<string, { in: Record<number, SealedKind | `${SealedKind}?` | 
   pgmV2SealRecord: { in: { 0: "pgmcred" }, out: null },
   pgmV2Wipe: { in: { 0: "pgmcred" }, out: "pgmcred", derive: "0" },
   backup: { in: { 0: "backupkey" }, out: null },
+  // Historical hybrid-v1 (decrypt-only): the sealed key set is opened in the host and the result is plaintext or the
+  // business epoch keys -- never key material for the retired protocol.
+  hybridV1Decrypt: { in: { 0: "histkeys" }, out: null },
+  hybridV1OpenWraps: { in: { 0: "histkeys" }, out: null },
+  hybridV1Wipe: { in: { 0: "histkeys" }, out: "histkeys", derive: "0" },
   // Call media: no argument is a sealed object. The media key neither enters nor leaves as a value: it is installed
   // into the native frame key provider by the host (see key-vault.ts frameInstallKey), so these ops return no secret.
   callMediaCreate: { in: {}, out: null },
@@ -577,6 +729,7 @@ function metaOf(kind: SealedKind, obj: any): Record<string, unknown> {
     case "sacpending": return {};
     case "saccred": return { kid: obj?.kid ?? null, attributes: obj?.attributes ?? null };
     case "backupkey": return {};
+    case "histkeys": return { credentialId: obj?.credentialId ?? null, deviceKeyId: obj?.deviceKeyId ?? null };
     case "pgmcred": return { groupId: obj?.groupId ?? null, v: obj?.credentials?.[0]?.credential?.v ?? null, kid: obj?.credentials?.[0]?.credential?.kid ?? null, count: Array.isArray(obj?.credentials) ? obj.credentials.length : 0 };
   }
 }
@@ -636,7 +789,31 @@ export function createIsolatedHost(env: HostEnv) {
     }
     if (req.op === "adoptPlain") {
       const kind = req.args[0] as SealedKind;
-      if (!["session", "prekeys", "gchain", "franking", "sacholder", "saccred", "backupkey"].includes(kind)) throw new SecretOpsError("op");
+      if (!["session", "prekeys", "gchain", "franking", "sacholder", "saccred", "backupkey", "histkeys"].includes(kind)) throw new SecretOpsError("op");
+      if (kind === "histkeys" && !isSealed(req.args[1])) {
+        // One-time migration of the pre-0.12.0 plain historical device key (SecureStore: base64 X25519 private key +
+        // base64 64-byte ML-KEM seed). From here on the key set exists only as a sealed envelope.
+        const raw = req.args[1] as any;
+        if (!raw || typeof raw !== "object") throw new SecretOpsError("hist_keys");
+        let x: Uint8Array;
+        let seed: Uint8Array;
+        try {
+          x = fromB64(String(raw.x25519PrivateKey ?? ""));
+          seed = fromB64(String(raw.mlKemSeed ?? ""));
+        } catch {
+          throw new SecretOpsError("hist_keys", "Historical key material is not the expected encoding.");
+        }
+        if (x.length !== 32 || seed.length !== 64) throw new SecretOpsError("hist_keys", "Historical key material is the wrong size.");
+        const sealed = seal("histkeys", {
+          credentialId: String(raw.credentialId ?? ""),
+          deviceKeyId: String(raw.deviceKeyId ?? ""),
+          x25519PrivateKey: toB64(x),
+          mlKemSeed: toB64(seed),
+        });
+        x.fill(0);
+        seed.fill(0);
+        return sealed;
+      }
       if (kind === "backupkey" && !isSealed(req.args[1])) {
         // Legacy backup key (base64, 32 bytes) kept in SecureStore before 0.10.0.
         const raw = fromB64(String(req.args[1] ?? ""));
@@ -759,6 +936,8 @@ export function hostSecretOps(transport: (requestJson: string) => Promise<string
     },
   } as any;
   self.sacAttributes = (c: unknown) => (isSealed(c) ? ((c.m.attributes as Record<string, unknown>) ?? null) : ((c as any)?.attributes ?? null));
+  // Public envelope metadata only: no host round trip, no secret opened.
+  self.hybridV1KeyInfo = (k: unknown) => hybridV1KeyInfo(k);
   for (const op of SECRET_OPS) if (op !== "adoptPlain") self[op] = (...args: unknown[]) => call(op, ...args);
   return self;
 }
@@ -839,6 +1018,18 @@ export async function checkSecretOpsHost(ops: ReturnType<typeof hostSecretOps>):
       if (e?.code !== "sealed_format") return "kind";
     }
     for (const forbidden of ["unseal", "export", "exportKey", "dump"]) if (forbidden in (ops as object)) return "export_api";
+    // The retired protocol must be reachable for DECRYPTION only, and a sealed state of another kind must be refused
+    // rather than reinterpreted (a session envelope is not a historical key set).
+    for (const op of SECRET_OPS) if (/^hybridV1/i.test(op) && !/^hybridV1(Decrypt|OpenWraps|Wipe)$/.test(op)) return "retired_encrypt_api";
+    try {
+      await ops.hybridV1Decrypt(own, { payload: { threadId: "t", senderUserId: "u", receiverUserId: "u" }, envelope: {} });
+      return "hist_kind";
+    } catch (e: any) {
+      // A host bundle that predates the historical-decrypt commands answers "op": nothing to conformance-check there
+      // (the app then keeps the plain keyring path and reports it through secretHostStatus()).
+      if (e?.code === "op") return null;
+      if (e?.code !== "sealed_format") return "hist_kind";
+    }
     return null;
   } catch (error: any) {
     return `error:${error?.code || error?.message || error}`;

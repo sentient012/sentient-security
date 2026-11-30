@@ -32,12 +32,19 @@ a crash between the two never loses state. There is no operation that returns a 
 | Franking ephemeral signing keys | franking envelope |
 | SAC/BBS holder secret, prover blinds, credentials, presentations | holder / pending / credential envelopes; proofs computed in the host |
 | Backup key (wrap, unwrap, epoch seal/open, manifests, heads) | backup-key envelope |
+| Historical sentient-hybrid-v1 device KEM keys, their decapsulation and the message key it yields (0.12.0, decrypt-only) | historical-key envelope; only the plaintext leaves |
+| Business conversation-key wraps opened with a historical device key (0.12.0) | same envelope; only the epoch conversation keys leave |
 
 Not covered (stated exactly):
 - Call media frame keys, call rekey chain keys and call handshake ephemerals: the WebRTC frame cryptor
   (`@livekit/react-native-webrtc`) takes key bytes through its JavaScript API, so the key would leave the host anyway.
   Closing this needs a native-to-native key hand-off inside that module (iOS + Android patch). Blocker recorded.
-- Legacy hybrid-v1 device KEM keys used only to read old messages (`lib/e2ee.ts`).
+- Legacy hybrid-v1 device KEM keys are covered for DECRYPTION (`hybridV1Decrypt` / `hybridV1OpenWraps`): the sealed key
+  set is opened, decapsulated and wiped inside the host. The plain keyring copies in SecureStore remain because the
+  Android keyring BACKUP re-encrypts them into the split-knowledge recovery object (that format carries the keys
+  themselves); moving that would need a host-side keyring backup format change. The realm fallback stays for builds
+  without the host and reports itself through `secretHostStatus()`. There is no hybrid-v1 ENCRYPTION operation in the
+  host at all: the retired protocol is decrypt-only.
 - Plaintext: the app realm legitimately receives decrypted messages and can ask the host to decrypt ciphertext it holds.
 - Builds without the native module, Android devices whose WebView lacks JavaScriptSandbox isolate/promise/console
   support: the engine runs the library in the React Native realm; `secretHostStatus()` says why.
