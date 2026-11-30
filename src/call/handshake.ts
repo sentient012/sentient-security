@@ -135,6 +135,12 @@ export type CallPqcSecurityState = {
   keyConfirmationPassed: boolean;
   currentKeyIndex: number | null;
   fallbackReason: string | null;
+  /**
+   * Where this call's media key lives: "isolated-host" when the key was derived and installed inside the isolated
+   * host and never entered the JavaScript realm, "app-realm" when this build has no host hand-off (the caller decides
+   * whether to allow the call), null before the handshake produces a key.
+   */
+  mediaKeyIsolation?: "isolated-host" | "app-realm" | null;
 };
 
 export function initialCallPqcSecurityState(): CallPqcSecurityState {
