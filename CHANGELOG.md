@@ -17,9 +17,24 @@
   secret, disclosed group/role/epoch/expiry, per-scope pseudonyms, request binding, epoch-based revocation. Issuance
   takes a public holder commitment, so the server never holds anything that can present. Host ops `pgmNewHolder`,
   `pgmCommitment`, `pgmAccept`, `pgmPresent`, `pgmWipe` keep the holder secret and credentials sealed. No Signal code,
-  no AGPL dependency. Verifiable encryption (the paper's per-member identification tag) is NOT implemented and is
-  documented as the next increment; the construction has not been independently reviewed. docs/anon-membership.md,
-  test/anon-membership.test.mjs, test/pgm-host.test.mjs.
+  no AGPL dependency. This module is frozen at v1 for wire compatibility; `session/anon-membership-v2` (below)
+  supersedes it with verifiable encryption and per-member revocation. Neither module has been independently reviewed.
+  docs/anon-membership.md, test/anon-membership.test.mjs, test/pgm-host.test.mjs.
+- `session/anon-membership-v2` (new, experimental, NOT activated): `sentient-pgm-v2`, a second hidden attribute (a
+  per-member tag key `a1`, element `M_tag = a1*G_tag`) and Camenisch-Stadler encryption of a group element
+  (Camenisch-Stadler 2003 §5, as invoked by Chase-Perrin-Zaverucha, eprint 2019/1416) over Ristretto255: `c1 = k*G_ve`,
+  `c2 = T + k*Q` for the registered tag element `T`, plus a four-equation Schnorr proof folded on one challenge
+  (knowledge of the tag scalar, `Q = q*G`, correct `c1`, and `c2 - q*c1 = T`) and a disclosed tag element
+  `E1 = a1*H(aud,group,epoch)`. The registry matches on the disclosed element and stores no element of its own; the
+  sealed membership record stores no element at rest. `groupSeed(groupId)` is public so clients derive the same
+  generators. Host ops `pgmV2NewHolder/Commitment/Accept/Present/SealRecord/Wipe`. Revocation = issuance refusal for a
+  registered tag (`requireRevocation`) plus an epoch bump with the F-18 rekey; no permanent public identifier is
+  introduced. docs/anon-membership.md §4.1 (why the keyed `Z` check already fixes the attribute relation, so no
+  separate `t` proof is needed), §5 (verifiable-encryption mapping), §6 (individual revocation).
+  test/anon-membership-v2.test.mjs, test/pgm-verifiable-encryption.test.mjs, test/pgm-v2-host.test.mjs.
+- `session/pgm/primitives`, `session/pgm/verifiable-encryption` (new): shared Ristretto255/hash-to-group primitives and
+  the `sentient-pgm-ve-v1` encryption-of-a-group-element scheme with the folded proof, used by v2 and by the backend
+  when it verifies a sealed membership record.
 
 ## 0.10.0
 

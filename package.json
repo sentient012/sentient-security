@@ -170,10 +170,14 @@
       "default": "./dist/experimental/witness.js"
     },
     "./session/anon-membership": {
-    "types": "./dist/experimental/anon-membership.d.ts",
-    "default": "./dist/experimental/anon-membership.js"
-  },
-  "./session/anon-credential": {
+      "types": "./dist/experimental/anon-membership.d.ts",
+      "default": "./dist/experimental/anon-membership.js"
+    },
+    "./session/anon-membership-v2": {
+      "types": "./dist/experimental/anon-membership-v2.d.ts",
+      "default": "./dist/experimental/anon-membership-v2.js"
+    },
+    "./session/anon-credential": {
       "types": "./dist/experimental/anon-credential.d.ts",
       "default": "./dist/experimental/anon-credential.js"
     },

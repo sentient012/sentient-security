@@ -43,6 +43,7 @@ import * as SS from "./sealed-sender.js";
 import * as F from "./franking.js";
 import * as SAC from "./anon-credential.js";
 import * as AM from "./anon-membership.js";
+import * as AM2 from "./anon-membership-v2.js";
 import * as CH from "../call/handshake.js";
 import { CallRekeyer, keyIndexForEpoch } from "../call/rekey.js";
 import * as RK from "../recovery/keys.js";
@@ -124,6 +125,17 @@ export interface SecretOps {
   pgmPresent(holder: unknown, binding: { aud: string; scope: string; request: string }, index?: number): Promise<AM.MembershipPresentation>;
   /** Wipe the holder secret and every stored credential; returns the emptied state the device must persist. */
   pgmWipe(holder: unknown): Promise<unknown>;
+  /**
+   * Anonymous group membership credentials, current protocol (sentient-pgm-v2): the holder secret AND the per-member
+   * tag key never leave the host. The host returns the two public commitments, the presentation (with its optional
+   * verifiable-encryption disclosure) and the sealed membership record. It never returns a private scalar.
+   */
+  pgmV2NewHolder(params: { groupId: string; seed: string }): Promise<unknown>;
+  pgmV2Commitment(holder: unknown): Promise<AM2.HolderCommitment>;
+  pgmV2Accept(holder: unknown, params: { credential: unknown; issuer: unknown; record?: unknown }): Promise<unknown>;
+  pgmV2Present(holder: unknown, binding: { aud: string; scope: string; request: string }, opts?: { index?: number; revoke?: boolean }): Promise<AM2.MembershipPresentation>;
+  pgmV2SealRecord(holder: unknown, params: { issuer: unknown; aud: string; epoch: number }): Promise<AM2.TagRecord>;
+  pgmV2Wipe(holder: unknown): Promise<unknown>;
   /** Public attributes of a (sealed or plain) credential. */
   sacAttributes(credential: unknown): Record<string, unknown> | null;
 
@@ -397,6 +409,61 @@ export function directSecretOps(): SecretOps {
       }
       return h;
     },
+    pgmV2NewHolder: async (p: { groupId: string; seed: string }) => {
+      if (typeof p?.groupId !== "string" || typeof p?.seed !== "string") throw new SecretOpsError("pgm_params");
+      const material = AM2.generateHolderMaterial();
+      return { h: toB64(material.h), a1: toB64(material.a1), groupId: p.groupId, seed: p.seed, credentials: [] as unknown[] };
+    },
+    pgmV2Commitment: async (holder) => {
+      const h = any(holder);
+      return AM2.holderCommitment({ h: fromB64(h.h), a1: fromB64(h.a1) }, { groupId: h.groupId, seed: h.seed });
+    },
+    pgmV2Accept: async (holder, p) => {
+      const h = any(holder);
+      if (!h || typeof h !== "object" || !Array.isArray(h.credentials)) throw new SecretOpsError("pgm_holder");
+      if (!p || typeof p.credential !== "object" || typeof p.issuer !== "object") throw new SecretOpsError("pgm_credential");
+      const credential = p.credential as { v?: string; groupId?: string; seed?: string };
+      if (credential.v !== AM2.PGM_V2) throw new SecretOpsError("pgm_credential", "This credential is for another protocol version.");
+      if (credential.groupId !== h.groupId || credential.seed !== h.seed) throw new SecretOpsError("pgm_credential", "This credential is for another group.");
+      // Current and previous epoch only: a credential for an epoch older than the last change cannot be spent.
+      h.credentials = [{ credential: p.credential, issuer: p.issuer, record: p.record ?? null }, ...h.credentials].slice(0, 2);
+      return h;
+    },
+    pgmV2Present: async (holder, binding, opts) => {
+      const h = any(holder);
+      const index = Number.isSafeInteger(opts?.index) ? Number(opts?.index) : 0;
+      const entry = h?.credentials?.[index];
+      if (!entry) throw new SecretOpsError("pgm_no_credential", "This device holds no membership credential for that group.");
+      return AM2.presentMembership({
+        credential: entry.credential,
+        issuer: entry.issuer,
+        material: { h: fromB64(h.h), a1: fromB64(h.a1) },
+        binding,
+        revoke: opts?.revoke === true,
+      });
+    },
+    pgmV2SealRecord: async (holder, p) => {
+      const h = any(holder);
+      if (!h || typeof h !== "object") throw new SecretOpsError("pgm_holder");
+      return AM2.sealTagRecord({
+        material: { h: fromB64(h.h), a1: fromB64(h.a1) },
+        params: { groupId: h.groupId, seed: h.seed },
+        issuer: any(p).issuer,
+        aud: String(any(p).aud ?? ""),
+        epoch: Number(any(p).epoch),
+      });
+    },
+    pgmV2Wipe: async (holder) => {
+      const h = any(holder);
+      if (h && typeof h === "object") {
+        for (const field of ["h", "a1"]) {
+          try { fromB64(h[field]).fill(0); } catch { /* already gone */ }
+          h[field] = "";
+        }
+        h.credentials = [];
+      }
+      return h;
+    },
     sacNewHolder: async () => ({ hs: toB64(SAC.generateHolderSecret()) }),
     sacRequest: async (holder) => {
       const pending = await SAC.requestCredential(fromB64(any(holder).hs));
@@ -482,6 +549,12 @@ const SPEC: Record<string, { in: Record<number, SealedKind | `${SealedKind}?` | 
   pgmAccept: { in: { 0: "pgmcred" }, out: "pgmcred", derive: "0" },
   pgmPresent: { in: { 0: "pgmcred" }, out: null },
   pgmWipe: { in: { 0: "pgmcred" }, out: "pgmcred", derive: "0" },
+  pgmV2NewHolder: { in: {}, out: "pgmcred" },
+  pgmV2Commitment: { in: { 0: "pgmcred" }, out: null },
+  pgmV2Accept: { in: { 0: "pgmcred" }, out: "pgmcred", derive: "0" },
+  pgmV2Present: { in: { 0: "pgmcred" }, out: null },
+  pgmV2SealRecord: { in: { 0: "pgmcred" }, out: null },
+  pgmV2Wipe: { in: { 0: "pgmcred" }, out: "pgmcred", derive: "0" },
   backup: { in: { 0: "backupkey" }, out: null },
   // Call media: no argument is a sealed object. The media key neither enters nor leaves as a value: it is installed
   // into the native frame key provider by the host (see key-vault.ts frameInstallKey), so these ops return no secret.
@@ -504,7 +577,7 @@ function metaOf(kind: SealedKind, obj: any): Record<string, unknown> {
     case "sacpending": return {};
     case "saccred": return { kid: obj?.kid ?? null, attributes: obj?.attributes ?? null };
     case "backupkey": return {};
-    case "pgmcred": return { groupId: obj?.groupId ?? null, kid: obj?.credentials?.[0]?.credential?.kid ?? null, count: Array.isArray(obj?.credentials) ? obj.credentials.length : 0 };
+    case "pgmcred": return { groupId: obj?.groupId ?? null, v: obj?.credentials?.[0]?.credential?.v ?? null, kid: obj?.credentials?.[0]?.credential?.kid ?? null, count: Array.isArray(obj?.credentials) ? obj.credentials.length : 0 };
   }
 }
 

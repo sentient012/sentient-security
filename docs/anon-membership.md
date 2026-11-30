@@ -1,160 +1,285 @@
-# Anonymous group membership credentials (`sentient-pgm-v1`)
+# Anonymous group membership credentials (`sentient-pgm-v2`)
 
 Status: **implemented and staged, not activated for users.** Not independently reviewed.
 
-Module: `@sentient012/security/session/anon-membership` (`src/experimental/anon-membership.ts`).
-Tests: `test/anon-membership.test.mjs` (22 cases, adversarial).
+| | |
+| --- | --- |
+| Current protocol | `sentient-pgm-v2` — `@sentient012/security/session/anon-membership-v2` (`src/experimental/anon-membership-v2.ts`) |
+| Verifiable encryption | `sentient-pgm-ve-v1` — `src/experimental/pgm/verifiable-encryption.ts` |
+| Frozen predecessor | `sentient-pgm-v1` — `src/experimental/anon-membership.ts` (kept for staged rollout and mixed-version handling) |
+| Tests | `test/anon-membership-v2.test.mjs` (30 cases), `test/pgm-verifiable-encryption.test.mjs` (10 cases), `test/anon-membership.test.mjs` (22 v1 cases), `test/pgm-host.test.mjs` (host ops) |
+| Licensing | Apache-2.0; dependencies MIT |
 
 ## 1. What problem this solves
 
-Sentient's private groups already authorize mailbox post/fetch with BBS credentials
-(`session/anon-credential`), which hides *who posted* and *which mailbox* was read. Membership
-issuance, role changes and group-state changes, however, are still tied to a persistent
-per-group member identifier, so the group server (and anyone with its database) can build a
-membership graph and attribute every administrative action to an account.
+Sentient's private groups authorize post/fetch with BBS credentials, which hide *who posted* and
+*which mailbox* was read, but membership issuance, role changes and group-state changes were tied to
+a persistent per-group member identifier, so the server could build a membership graph and attribute
+administrative actions to accounts.
 
-This module adds an anonymous membership credential: the server certifies the attributes it
-decided for a member (group, role, group epoch, expiry) together with a **holder secret that never
-leaves the member's device**. Later requests prove possession of that certification without an
-account identifier, and every request carries a **per-scope pseudonym** instead of an identity.
+This module replaces that with an anonymous membership credential: the server certifies the
+attributes it decided for a member (role, group membership epoch, expiry) together with a **holder
+secret and a per-member tag key that never leave the member's device**. Later requests prove
+possession of that certification without an account identifier, carry a **per-scope pseudonym**
+instead of an identity, and — when the group needs individual revocation — carry a **verifiable
+encryption of the member's tag**, which lets the server exclude one removed member without learning
+who anyone else is.
 
-It is Sentient's own implementation of a published construction. It does not use, link or port
+It is Sentient's own implementation of published constructions. It does not use, link or port
 Signal's `zkgroup`, `libsignal` or `zkcredential` code, and adds no AGPL dependency.
 
-## 2. Selected construction and provenance
+## 2. Constructions and provenance
 
-**Source:** M. Chase, T. Perrin, G. Zaverucha, *The Signal Private Group System and Anonymous
-Credentials Supporting Efficient Verifiable Encryption*, IACR ePrint [2019/1416](https://eprint.iacr.org/2019/1416),
-§3 (new algebraic MAC), §3.2 (issuance and presentation).
+| Piece | Source | Where |
+| --- | --- | --- |
+| Keyed algebraic MAC over group/scalar attributes | Chase, Perrin, Zaverucha, *The Signal Private Group System and Anonymous Credentials Supporting Efficient Verifiable Encryption*, ePrint [2019/1416](https://eprint.iacr.org/2019/1416), §3.1 | `issueMembership`, `verificationElement` |
+| Presentation / keyed verification | ibid. §3.2, §5.12 | `presentMembership`, `verifyMembership` |
+| Verifiable encryption of a discrete logarithm, encryption of a group element | ibid. §5 (as used for the encrypted membership record / `E1`) | `pgm/verifiable-encryption.ts` |
+| Analysis of that encryption and its proof | J. Camenisch, I. Damgård, ePrint [2000/031](https://eprint.iacr.org/2000/031); J. Camenisch, V. Shoup, *Practical Verifiable Encryption and Decryption of Discrete Logarithms*, CRYPTO 2003, §1 | `pgm/verifiable-encryption.ts` header |
+| Proofs of general linear relations among group elements | J. Camenisch, M. Stadler, *Proof Systems for General Statements about Discrete Logarithms*, ETH TR 260, 1997 | every sigma proof in this module |
 
-Implemented: §3.1 keyed algebraic MAC over group and scalar attributes, and the §3.2/§5.12
-presentation proof (commitments + one generalized Schnorr proof + the issuer's keyed `Z`
-recomputation).
+Written from the papers' equations in this repository over MIT-licensed primitives. No code was
+copied or translated from any implementation, including Signal's. The papers' proofs (uf-cmva MAC
+under DDH, KVAC unforgeability, anonymity, blind issuance, and the soundness of the CDS proof
+system) are the assurance argument; this module inherits them only insofar as the mapping in §4–§6
+is faithful. It has not been reviewed by a cryptographer. Passing tests show the implementation
+computes what §4–§6 say; they are not a security proof.
 
-Not implemented: §4/§5.11 verifiable encryption and the encrypted membership record (`E1 =
-H(uid)^a1`, `E2 = E1^a2 · m`), and therefore the paper's *server-side identification of a member
-from a presentation*. See §6 for what that costs.
+## 3. Group parameters and notation
 
-Provenance: written from the paper's equations in this repository, over permissively licensed
-primitives. No code was copied or translated from any implementation of the paper, including
-Signal's. The paper's security proofs (uf-cmva MAC under DDH + MACGGM; KVAC unforgeability,
-anonymity, blind issuance, key-parameter consistency) are the assurance argument for the
-construction; this module inherits that argument only insofar as the mapping in §3 is faithful.
-It has not been reviewed by a cryptographer.
-
-## 3. Mapping from the paper to this code
-
-Additive notation, group `G` of prime order `q` = Ristretto255 (`@noble/curves`).
+Additive notation, prime-order group `G` of order `q` = Ristretto255 (`@noble/curves`).
 
 | Paper | Code |
 | --- | --- |
-| `params`: `G_W, G_W', G_x0, G_x1, G_V, G_y1..G_yn` with unknown dlogs | `gen(params, GEN.*)` — hash-to-curve of `sentient-pgm-v1/gen/<label>/<groupId>/<seed>` |
-| `sk = (w, w', x0, x1, y1..yn)` | `issuerKey()`: HMAC-SHA-512(master, `sentient-pgm-v1/issuer/<groupId>/<kid>/<label>`) reduced mod `q` |
+| `params`: `G_W, G_x0, G_x1, G_V, G_y1..G_yn` with unknown discrete logs | `gen(protocol, params, label)` — Ristretto hash-to-curve of `<protocol>/<label>/<groupId>/<seed>` |
+| `sk = (w, x0, x1, y1..yn)` | `issuerKey()`: HMAC-SHA-512(master, `sentient-pgm-v2/issuer/<groupId>/<kid>/<label>`) reduced mod `q` |
 | `W = G_W^w` | `IssuerParams.W` |
 | `I = G_V / (G_y1^y1 … G_x0^x0 G_x1^x1)` | `verificationElement()` = `G_V − Σ y_i·G_yi − x0·G_x0 − x1·G_x1` |
-| `iparams = (C_W, I)` | `IssuerParams = { v, kid, groupId, seed, W, I }` |
-| `V = W · U^(x0 + x1·t) · Π M_i^(y_i)` | `issueMembership()` |
-| attributes `M_1..M_5` | holder `G_h^h` (hidden), group `G_s^H(groupId)`, role `G_s^H(role)`, epoch `G_s^epoch`, expiry `G_s^day` (disclosed) |
-| presentation commitments `C_yi = G_yi^z · M_i`, `C_x0 = G_x0^z · U`, `C_x1 = G_x1^z · U^t`, `C_V = G_V^z · V` | `C` in `MembershipPresentation` |
-| `Z = C_V / (W · C_x0^x0 · C_x1^x1 · Π C_yi^yi)` | `verifyMembership()` step 1 |
-| `π`: knowledge of `z` and the hidden attributes, with `Z = I^z` | `proof` (`Tz, Tw, Th, Tn, Tgroup, Trole, Tepoch, Texpiry` and responses `s_z, s_h`) |
+| `iparams = (C_W, I)` | `IssuerParams = { v, kid, groupId, seed, W, I, vePublicKey }` |
 
-**One documented deviation.** The paper's presentation also proves the relation
-`C_x1 = C_x0^t · G_x1^z`. That relation is quadratic in the witnesses `(t, z)` and cannot be proven
-by a linear Schnorr equation, and it is not needed for soundness: `t` only randomizes the MAC, and
-the keyed `Z` check already binds `C_x1` into the MAC equation. This implementation therefore does
-not prove knowledge of `t`; `t` remains part of the credential and is used to compute `C_x1`.
-`C_W` is used to bind `z` to `W` but is not part of `Z`, exactly as in the paper (where `C_W` is a
-Pedersen commitment used only for key-parameter consistency; here one generator suffices because
-there is a single issuer).
+Attributes are positional, one blinding generator per position:
 
-## 4. Security properties
+| # | Attribute | Hidden? | Element | Exponent |
+| --- | --- | --- | --- | --- |
+| 0 | holder secret `h` | hidden | `M_h = h·G_h` | `y_h` |
+| 1 | per-member tag key `a1` | hidden | `M_tag = a1·G_tag` | `y_tag` |
+| 2 | group id | disclosed | `M_g = H(groupId)·G_s` | `y_group` |
+| 3 | role | disclosed | `M_r = H(role)·G_s` | `y_role` |
+| 4 | group membership epoch | disclosed | `M_e = epoch·G_s` | `y_epoch` |
+| 5 | credential expiry day | disclosed | `M_d = day·G_s` | `y_expiry` |
+| – | `(U, t·U)` issuer-chosen pair | hidden | `U`, `t·U` | `x0`, `x1` |
+
+## 4. Issuance and presentation
+
+**Issuance.** The holder sends both public commitments `(M_h, M_tag)` and the server returns
+
+```
+V = W + (x0 + x1·t)·U + y_h·M_h + y_tag·M_tag + y_g·M_g + y_r·M_r + y_e·M_e + y_d·M_d
+```
+
+(`issueMembership`). The credential is `{attributes, t, U, V}`: no identifier, no holder secret, no
+tag key. The server records `(M_tag → member record)` and a sealed record (§6), never `a1`.
+
+**Presentation.** One fresh `z`, one commitment per element, one generalized Schnorr proof:
+
+| Paper / derivation | Code field |
+| --- | --- |
+| `C_y = M_y + z·G_y` | `C.h, C.tag, C.group, C.role, C.epoch, C.expiry` |
+| `C_x0 = U + z·G_x0`, `C_x1 = t·U + z·G_x1` | `C.x0, C.x1` |
+| `C_V = V + z·G_V`, `C_W = W + z·G_W` | `C.V, C.W` |
+| `N = h·H(aud, scope)` | `N` |
+| `Z = C_V − (W + x0·C_x0 + x1·C_x1 + Σ y_i·C_yi)` | `verifyMembership` step 1 |
+| `π`: `s_z·I = T_z + e·Z`, plus one opening per disclosed attribute, plus `s_h·G_n = T_n + e·N` | `proof.T`, `proof.s` |
+
+`e` is `hashToScalar(canonicalJSON(kind, version, kid, group, seed, attributes, aud, scope, request,
+nonce, ts, C, N, revocation, T))` — every field that must be bound is inside the challenge.
+
+### 4.1 Why there is no separate proof for `t` — correction of v1's documentation
+
+v1 recorded "no proof for `t`" as an accepted deviation, justified informally. That framing was
+wrong, and the correct statement is stronger.
+
+From two accepting transcripts with the same `T_z` and different challenges, `Z = ẑ·I` for a known
+`ẑ` (standard Schnorr extraction). Substituting the commitments gives the identity
+
+```
+Z = [V_c − W − x0·U_c − x1·X_c − y_h·M_h − y_tag·M_tag − Σ y_i·M_i] + ẑ·I
+```
+
+with the extracted openings `V_c := C_V − ẑG_V`, `U_c := C_x0 − ẑG_x0`, `X_c := C_x1 − ẑG_x1`,
+`M_* := C_* − ẑG_*`. Because the check is `Z = ẑ·I`, those openings satisfy the MAC equation exactly:
+
+```
+V_c = W + x0·U_c + x1·X_c + y_h·M_h + y_tag·M_tag + Σ y_i·M_i
+```
+
+So a presentation is a MAC preimage over the attribute vector `(U, X, M_h, M_tag, group, role, epoch,
+expiry)`. The x1-attribute is the **group element** `X`; `t` is only how the issuer computes it at
+issuance. There is nothing about `t` left to prove: forging a presentation requires forging the MAC,
+which is the property the paper reduces to DDH. An explicit `t` proof is not merely unnecessary, it
+is not expressible in a Schnorr proof without publishing `U` (`C_x0` hides it), and publishing `U`
+would make every presentation of one credential linkable. v2 therefore keeps the keyed check and
+records the argument here; v1's docstring is annotated accordingly.
+
+`C_W` binds `z` to `W` for key-parameter consistency; it is not part of `Z`, as in the paper (one
+generator is enough because there is a single issuer key per `kid`).
+
+## 5. Verifiable encryption (`sentient-pgm-ve-v1`)
+
+Purpose: encrypt the membership identifier — the per-member tag element — so the issuer can
+*exclude* a member without learning anything reusable, and so a presentation can be attributed by a
+custodian process under a registry policy.
+
+Scheme (all in `pgm/verifiable-encryption.ts`):
+
+| Equation | Code |
+| --- | --- |
+| `Q = q·G_ve`, `q` derived from the master with label `<protocol>/ve/<groupId>/<kid>` | `veSecretFromMaster`, `vePublicKey` |
+| `c1 = k·G_ve` | `encryptElement` |
+| `c2 = A + k·Q` | `encryptElement` |
+| `A = c2 − q·c1` (decryption; `A` is an element, never a scalar) | `decryptElement` |
+| `T_A = ra·G_tag`, `T_1 = rk·G_ve`, `T_2 = ra·G_tag + rk·Q` | `veCommit` |
+| `e = H(transcript…)`, `s_a = ra + e·a`, `s_k = rk + e·k` | `veRespond` |
+| `s_a·G_tag = T_A + e·A`; `s_k·G_ve = T_1 + e·c1`; `s_a·G_tag + s_k·Q = T_2 + e·c2` | `veVerify` |
+
+Why the element and not the scalar: extracting a scalar from `a·G` is a discrete logarithm. Every
+decision the server needs (is this the removed member's tag? is this the tag this credential
+certifies?) is a comparison of group elements, so decryption is one scalar multiplication — no
+pairings, no Paillier, no range proofs, no trusted setup.
+
+### 5.1 Composition inside a presentation (folded into one challenge)
+
+```
+C_tag = a1·G_tag + z·G_ytag         (MAC attribute, blinded)
+E1    = a1·H(aud, group, epoch)     (revocation handle, scoped and epoch-bound)
+c1    = k·G_ve
+c2    = a1·G_tag + k·Q
+```
+
+Proved under the presentation's own `e`:
+
+| Relation | Meaning |
+| --- | --- |
+| `s_a·G_tag + s_z·G_ytag = T_tag + e·C_tag` | the disclosed tag is the credential's MAC attribute |
+| `s_a·H_aud = T_E1 + e·E1` | the handle is the same tag key |
+| `s_k·G_ve = T_c1 + e·c1` | knowledge of the encryption randomness |
+| `s_a·G_tag + s_k·Q = T_c2 + e·c2` | the plaintext is that same tag key |
+
+Together: the ciphertext, the MAC attribute and the revocation handle are one `a1`. Attribute
+substitution (presenting someone else's element), ciphertext substitution, a swapped handle, a
+malformed point, a zero response and a non-identity-`c1` violation each fail one of these relations
+or the challenge binding.
+
+### 5.2 Standalone encrypted membership record
+
+At issuance acceptance the holder sends `sealTagRecord(...)`: `{c1, c2, T, s}` with its own
+challenge bound to `(kid, group, seed, aud, epoch, element)`. The record deliberately **does not
+contain the element** — the issuer passes the element it already holds from the issuance request —
+so a stored record reveals nothing about the member. `openDisclosure` is the custodian path and
+returns the element, never `a1`. `verifyTagRecord` rejects a different element, a tampered
+ciphertext and a foreign issuer.
+
+## 6. Individual revocation
+
+Epoch-wide invalidation alone cannot express "this member is out but the group is not rotated".
+v2 adds three coordinated mechanisms:
+
+1. **Issuance refusal.** Issuance authenticates the account and checks current membership; a removed
+   member gets `not_a_member` and cannot obtain a replacement credential. Renewal goes through the
+   same path, so renewal cannot restore revoked authorization.
+2. **Registry enforcement.** The operator keeps a per-`(group, audience, epoch)` registry of revoked
+   tag elements and handles. While a registry is non-empty for the current epoch and audience, the
+   server sets `requireRevocation`, and a presentation without a disclosure is rejected
+   (`revocation_required`); one whose element or handle is in the registry is rejected (`revoked`).
+   Because the element is MAC-bound, a removed member cannot present under a different tag without
+   invalidating the MAC.
+3. **Epoch bump + F-18 rekey.** Membership changes already bump the membership epoch and force a
+   state-key rekey (`rekeyDue`). Old credentials fail `stale_epoch`, and revoked members receive no
+   replacement state-key material.
+
+Privacy cost, stated plainly: while a registry is active for an audience and epoch, one member's
+presentations in that audience and epoch are mutually linkable through `E1`, and the issuer can
+attribute them to an issuance record (through the sealed record or the registry). `E1` is
+`a1·H(aud, group, epoch)`, so it is not a permanent identifier: it changes with the epoch, is
+different in every audience, and never appears in another group. When the epoch rolls, the registry
+resets and presentations return to full unlinkability. This is the deliberate, scoped price of
+individual revocation, and it is the paper's own design intent for `E1`.
+
+Not claimed: prevention of a removed member joining again with a *different* account (account-level,
+not credential-level), or of an operator that refuses to enforce its own registry.
+
+## 7. Security properties
 
 | Property | Mechanism |
 | --- | --- |
-| Membership privacy | No identifier in the credential or the presentation; the holder secret is the only stable value, and it appears only inside commitments and a per-scope pseudonym. |
-| Unlinkable presentations | Fresh `z` per presentation re-randomizes every commitment; the pseudonym base is `H(aud, scope)`, so presentations in different scopes share nothing computable. |
-| Holder binding | `C_h` commits to `G_h^h` and `N = G_n^h` under the same witness; a copied credential without `h` cannot produce a verifying `N`. |
-| Attribute integrity | The issuer's `Z` recomputation plus MAC unforgeability: a presentation with any substituted attribute fails the `Tz` equation. |
-| Role / epoch / expiry policy | Disclosed attributes are hashed into the challenge and checked against server policy (`roles`, `currentEpoch`, `expiryDay`). |
-| Request binding | `aud`, `scope` and `request` (the SHA-256 of the exact request body) are inside the challenge; a presentation is valid for exactly one request. |
-| Replay resistance | `nonce` + `ts` (default ±300 s) and a `spentId` the server records once. |
-| Revocation | Group-epoch bump: credentials carry `groupEpoch`, and any membership change already triggers the F-18 rekey, which bumps the epoch. No per-member revocation without the paper's verifiable encryption (§6). |
-| Issuer-key rotation | `kid` is bound into every credential and presentation; a rotated key rejects all older credentials. |
-| Rollback protection | `groupId`, `seed` and `kid` are bound into the challenge; parameters are part of the group record, not request-supplied. |
+| Membership privacy | No identifier in credential or presentation; both hidden attributes appear only in commitments and in a per-scope pseudonym / scoped handle. |
+| Unlinkable presentations | Fresh `z`, fresh nonce and `ts`; pseudonym base `H(aud, scope)`; no `U`, `t`, `V` or element in clear. |
+| Holder and tag binding | `C_h`/`N` and `C_tag`/`E1` relate to `G_h`, `G_tag`, `H_aud` under one witness. |
+| Attribute integrity | Keyed `Z` recomputation + MAC unforgeability + per-attribute opening equations. |
+| Role / epoch / expiry policy | Disclosed attributes are in the challenge and checked before the equations (`roles`, `currentEpoch`, `expiryDay`). |
+| Request binding | `aud`, `scope`, `request` (SHA-256 of the exact body) are in the challenge. |
+| Cross-group / cross-epoch separation | Generators are derived from `groupId`+`seed`; handles from `aud`+epoch; `kid` bound everywhere. |
+| Replay resistance | `nonce` + `ts` (±300 s) + a `spentId` recorded once, atomically with the effect. |
+| Malformed input | Ristretto canonical decoding, zero-point and zero-response rejection, strict hex/range checks on every scalar, `ve_ciphertext` on empty plaintext. |
+| Issuer key lifecycle | `kid` covers the MAC key and the VE key together; rotation invalidates old credentials. |
+| Rollback protection | `groupId`, `seed`, `kid`, `v` and the epoch are bound; parameters come from the group record, never the request. |
 
-Not claimed: post-quantum security (Ristretto255 is classical), protection against a compromised
-operating system or a compromised group server, or anonymity against an adversary who observes
-network metadata (§7).
+Not claimed: post-quantum security (Ristretto255 is classical), protection against a compromised OS
+or a compromised group server, anonymity against network metadata (§10), or any formal proof that
+this code matches the papers.
 
-## 5. Threat model
+## 8. Threat model
 
-- **Malicious member.** Cannot present attributes it was not issued (`Z` check). Can share its
-  credential and holder secret (bearer sharing) until the epoch ends; per-scope pseudonyms make
-  repeated shared use visible, and epoch rotation ends it.
-- **Former member.** Fails `stale_epoch` immediately after the membership-change rekey; cannot
-  forge.
-- **Outsider.** Cannot forge a MAC without the issuer key (DDH in the group; MACGGM reduction).
-- **Malicious credential holder.** Cannot re-use a presentation for another request, scope,
-  audience, group, key or epoch; cannot present an expired credential.
-- **Malicious or compromised issuer.** Can mint credentials for any attributes and can link
-  issuance to an account (it authenticates the applicant). It cannot link a *presentation* to an
-  account, and cannot distinguish two holders' presentations in the same scope. A compromised
-  issuer can also verify presentations offline; the `I` element is public and leaks nothing under
-  DDH.
-- **Curious infrastructure operator.** Sees the disclosed attributes, the per-scope pseudonym and
-  the request binding. Does not see the account, the holder secret, or other members' credentials.
-- **Replay attacker.** Blocked by `nonce`/`ts` plus the spent-id record.
-- **Colluding participants.** Two members learn nothing about each other beyond their own
-  presentations; a member colluding with the server learns only what the server sees.
-- **Concurrent membership operations.** The server serializes membership changes and epoch bumps
-  in one transaction (`private_group_membership` + `private_groups.membership_epoch`); a credential
-  minted before the bump is dead on arrival, and the client retries issuance.
-- **Rollback / stale state.** Epoch and `kid` are in the challenge; a replayed older presentation
-  fails `stale_epoch` or the spent-id check.
+- **Malicious member.** Cannot present uncertified attributes. Can share credential + holder secret
+  (bearer sharing) until the epoch ends; pseudonyms and handles make repeated shared use visible and
+  epoch rotation ends it. Can withhold a revocation disclosure only if the server forgot to require
+  it — `requireRevocation` is derived from the registry, not from the request.
+- **Removed member / stale device.** Fails `stale_epoch` after the bump, `revoked` while a registry
+  matches, and `not_a_member` at issuance; a queued presentation produced before removal is either
+  rejected or spent once, never both accepted and attributed to the new epoch.
+- **Outsider.** Cannot forge a MAC and cannot produce a valid ciphertext/proof pair without `a1`.
+- **Malicious credential holder.** Cannot re-purpose a presentation across request, scope, audience,
+  group, key or epoch; cannot present expired credentials; cannot substitute another member's
+  element or ciphertext.
+- **Malicious or compromised issuer.** Can mint credentials for any attributes and can link an
+  issuance request to an account (it authenticates it). It cannot present for a member (never learns
+  `h`, `a1`) and, with no registry active, cannot link presentations. With the VE secret — held under
+  split custody in deployment — a custodian can decrypt a disclosed element, which is the intended,
+  audited recovery path.
+- **Curious operator.** Sees disclosed attributes, scope pseudonym, request binding, and (when a
+  registry is active) the scoped handle.
+- **Replay attacker.** Blocked by nonce/ts/spent-id.
+- **Concurrent membership changes.** Membership changes, epoch bumps and registry updates are
+  applied in one transaction server-side; the client re-issues on `stale_epoch`. A presentation
+  accepted during a concurrent change is spent once and must still satisfy the post-change epoch.
+- **Rollback / downgrade.** `v` is in the challenge and the verifier takes an explicit
+  `acceptVersions` policy (backend: `sentient-pgm-v2` only once activated, v1 during rollout), so a
+  v1 presentation cannot be replayed against a v2-only verifier.
 
-## 6. What the missing verifiable encryption costs
-
-The paper lets the server identify a presenting member (`E1`) so it can revoke one member without
-rotating the group. Without it:
-
-- revocation is group-wide (epoch bump) — acceptable here because Sentient already rekeys the whole
-  group on every membership change (F-18), and groups are small;
-- the server cannot answer "which member made this request" — a deliberate property, and a
-  limitation for abuse handling. Abuse handling therefore relies on the per-scope pseudonym
-  (rate limits, bans of a pseudonym within a scope) and on the existing reporting flow, which
-  names the account through the reporting path, not through the credential.
-
-Adding verifiable encryption is the next increment; it needs the paper's §4 proof relations
-(product relations with `z1 = −z·a1`) implemented and reviewed, which is why it is not attempted
-here.
-
-## 7. Residual metadata
-
-The credential hides identity, not traffic. The server still sees: source IP, TLS fingerprint,
-timing, request sizes, the group id, the disclosed role/epoch/expiry, the scope, and the
-correlation between an issuance request (authenticated) and later presentations in the same scope.
-A member who presents twice in one scope is linkable to itself by the pseudonym (by design, for
-rate limiting). Network-level anonymity is out of scope of this module.
-
-## 8. Dependencies and licensing
+## 9. Dependencies and licensing
 
 | Dependency | Licence | Use |
 | --- | --- | --- |
 | `@noble/curves` | MIT | Ristretto255 group operations, hash-to-curve, scalar field |
 | `@noble/hashes` | MIT | SHA-512, HMAC, CSPRNG, encoding |
-| `@scure/base` | MIT | hex/base64 through the encoding helpers (existing dependency) |
+| `@scure/base` | MIT | hex/base64 through the encoding helpers |
 
-No AGPL, GPL or SSPL dependency is introduced. No Signal source is used. The published paper is
-cited as the mathematical source; the code is original. Patent risk: the construction is published
-research with no known patent claim by its authors, but no freedom-to-operate opinion has been
-obtained. This is recorded as an open legal question for the founder, not as a resolved one.
+No AGPL, GPL or SSPL dependency. No Signal source. Patent risk: published research with no known
+patent claim by its authors; no freedom-to-operate opinion has been obtained. Recorded as an open
+legal question for the founder, not as a resolved one.
 
-## 9. Activation boundary
+## 10. Residual metadata
 
-- The module is exported but unused by any default code path.
-- The backend feature flag `pgm_membership_enabled` (default `false`) gates credential issuance and
-  presentation verification; when it is off, the existing per-group membership identifiers and BBS
-  mailbox credentials behave exactly as they do today.
-- No production migration activates the flag, and no real-user credential is issued until a
-  specialist review has been completed.
+The credential hides identity, not traffic. The server still sees source IP, TLS fingerprint,
+timing, sizes, the group id, the disclosed role/epoch/expiry, the scope, the correlation between an
+issuance request (authenticated) and later presentations in the same scope, and — while a registry
+is active — the scoped handle. Network-level anonymity is out of scope.
+
+## 11. Activation boundary
+
+- Both modules are exported; nothing in a default code path uses them.
+- The backend requires `PGM_MEMBERSHIP_ENABLED=1` **and** a 32-byte `PGM_ISSUER_MASTER`; otherwise
+  `private-group` answers `404 {"error":"disabled"}` and never falls back to a weaker check.
+- The app gates issuance and presentation on the same server capability and hides the feature when
+  it is off.
+- No production flag is set and no real-user credential is issued before specialist review.
