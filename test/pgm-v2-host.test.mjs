@@ -1,6 +1,6 @@
 // sentient-pgm-v2 isolation: the holder secret and the per-member tag key live only in the isolated host (the real
-// host bundle, in a separate realm). The app realm receives the two public commitments, the presentation (with its
-// verifiable-encryption disclosure) and the sealed membership record; never a private scalar.
+// host bundle, in a separate realm). The app realm receives the two public commitments, the presentation (which from
+// 0.12.0 carries no revocation material at all) and the sealed membership record; never a private scalar.
 import test from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
@@ -64,7 +64,7 @@ const verify = (presentation, over = {}) =>
 
 test("the app realm only ever sees public values", async () => {
   const { ops, responses, holder, commitment } = await enrolled();
-  const presentation = await ops.pgmV2Present(holder, BINDING, { revoke: true });
+  const presentation = await ops.pgmV2Present(holder, BINDING);
   assert.deepEqual(Object.keys(commitment).sort(), ["groupId", "holder", "seed", "tag", "v"]);
   assert.equal(commitment.v, AM2.PGM_V2);
   assert.match(commitment.holder, /^[0-9a-f]{64}$/);
@@ -74,7 +74,7 @@ test("the app realm only ever sees public values", async () => {
   const strings = Object.values(presentation).filter((v) => typeof v === "string");
   for (const value of strings) assert.match(value, /^[0-9a-z:._-]{1,128}$/);
   assert.deepEqual(Object.keys(presentation).sort(), [
-    "C", "N", "attributes", "aud", "groupId", "kid", "nonce", "proof", "request", "revocation", "scope", "seed", "ts", "v",
+    "C", "N", "attributes", "aud", "groupId", "kid", "nonce", "proof", "request", "scope", "seed", "ts", "v",
   ]);
   const sealed = JSON.stringify(holder);
   assert.match(sealed, /"k":"pgmcred"/);
@@ -82,13 +82,12 @@ test("the app realm only ever sees public values", async () => {
   assert.equal(sealed.includes(b64(Buffer.alloc(48, 1))), false);
 });
 
-test("a host-produced presentation (with disclosure) verifies for exactly one request", async () => {
+test("a host-produced presentation verifies for exactly one request", async () => {
   const { ops, holder } = await enrolled();
-  const presentation = await ops.pgmV2Present(holder, BINDING, { revoke: true });
-  const out = verify(presentation, { requireRevocation: true });
+  const presentation = await ops.pgmV2Present(holder, BINDING);
+  const out = verify(presentation);
   assert.deepEqual(out.attributes, ATTRS);
   assert.equal(out.pseudonym, presentation.N);
-  assert.equal(out.revocation.tagElement, presentation.revocation.A);
   assert.throws(() => verify(presentation, { binding: { ...BINDING, request: "ef".repeat(32) } }));
 });
 
@@ -98,11 +97,18 @@ test("the sealed membership record verifies against the commitment's tag element
   assert.equal(AM2.openDisclosure({ disclosure: record, key: KEY }), commitment.tag);
 });
 
-test("revocation through the registry rejects the removed member's host presentation", async () => {
-  const { ops, holder, commitment } = await enrolled();
-  const presentation = await ops.pgmV2Present(holder, BINDING, { revoke: true });
-  assert.throws(() => verify(presentation, { requireRevocation: true, revoked: { tags: [commitment.tag] } }), (e) => e.code === "revoked");
-  assert.throws(() => verify(presentation, { requireRevocation: true, revoked: { handles: [presentation.revocation.E1] } }), (e) => e.code === "revoked");
+test("0.12.0: the host presents nothing the server can match against its tag table", async () => {
+  const { ops, holder, commitment, record } = await enrolled();
+  const presentation = await ops.pgmV2Present(holder, BINDING);
+  // The record the custodian can open names the element; the presentation does not, in any form.
+  assert.equal(AM2.openDisclosure({ disclosure: record, key: KEY }), commitment.tag);
+  assert.equal(JSON.stringify(presentation).includes(commitment.tag), false);
+  assert.equal(Object.keys(presentation).includes("revocation"), false);
+  // Supplying the old disclosure shape is a hard failure rather than a silently ignored field.
+  const forged = { ...presentation, revocation: { A: commitment.tag, E1: "00".repeat(32), envelope: record.envelope, T: record.T, s: record.s } };
+  assert.throws(() => verify(forged), (e) => e.code === "presentation");
+  // The record is not portable into a presentation: it is bound to its own context and to the issuance element.
+  assert.throws(() => AM2.verifyTagRecord({ record, params: { groupId: GROUP, seed: SEED }, issuer: IPARAMS, element: "00".repeat(32) }));
 });
 
 test("a credential for another group or protocol is refused before it is stored", async () => {
@@ -149,12 +155,11 @@ test("renewal keeps exactly the current and previous credential", async () => {
 test("two devices of one account hold independent secrets, tags and pseudonyms", async () => {
   const one = await enrolled();
   const two = await enrolled();
-  const p1 = await one.ops.pgmV2Present(one.holder, BINDING, { revoke: true });
-  const p2 = await two.ops.pgmV2Present(two.holder, BINDING, { revoke: true });
+  const p1 = await one.ops.pgmV2Present(one.holder, BINDING);
+  const p2 = await two.ops.pgmV2Present(two.holder, BINDING);
   assert.notEqual(one.commitment.holder, two.commitment.holder);
   assert.notEqual(one.commitment.tag, two.commitment.tag);
   assert.notEqual(p1.N, p2.N);
-  assert.notEqual(p1.revocation.E1, p2.revocation.E1);
-  verify(p1, { requireRevocation: true });
-  verify(p2, { requireRevocation: true });
+  verify(p1);
+  verify(p2);
 });

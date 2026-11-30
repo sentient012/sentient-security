@@ -53,36 +53,52 @@
  *    would make every presentation of one credential linkable. The right answer is the extraction argument above,
  *    which is what docs/anon-membership.md now records.
  *
- * 4. PER-MEMBER TAG AND INDIVIDUAL REVOCATION
+ * 4. THE TAG, AND WHY THE PRESENTATION CARRIES NO REVOCATION MATERIAL
  *
- *    The tag key a1 is chosen by the holder and never disclosed. Its element M_tag = a1·G_tag is MAC'd (so a
- *    presentation cannot substitute another member's element) and, while a revocation registry is active for an
- *    (audience, epoch), the presentation discloses the handle
+ *    The tag key a1 is chosen by the holder and never disclosed. Its element M_tag = a1·G_tag is MAC'd, so a
+ *    presentation cannot substitute another member's tag attribute without breaking the MAC relation.
  *
- *      E1 = a1·H(aud, group, membership epoch)
+ *    0.11.0 also transmitted M_tag in plaintext beside a ciphertext of it, plus a per-(audience, epoch) handle
+ *    E1 = a1·H(aud, group, epoch). Both are gone. They were join keys: the server stores a keyed digest of M_tag
+ *    per member, so a plaintext M_tag let it resolve ANY presenting member, not just a removed one, and E1 made one
+ *    member's presentations within an epoch mutually linkable. Sending a ciphertext of a value whose plaintext you
+ *    also send provides no privacy at all.
  *
- *    which is stable for that (audience, epoch) only. The server compares the disclosed tag element and handle
- *    against the registry and rejects a match (`revoked`). Because the element is MAC-bound, a removed member cannot
- *    present under a different tag without invalidating the MAC, and because it is scoped to one audience and one
- *    epoch it is not a permanent identifier: linkability ends when the epoch rolls, and it never applies in another
- *    audience.
+ *    THIS BUILD HAS NO PRESENTATION-TIME REVOCATION CHECK, AND THAT IS THE POINT. There is no way to ask an
+ *    untrusted verifier "is my hidden tag revoked?" without either (a) giving it the tag or a deterministic function
+ *    of it (a permanent join key), or (b) a zero-knowledge set-NON-membership proof against the registry, one
+ *    inequality-of-discrete-logarithms argument per revoked member. (b) is a real construction (Camenisch-Shoup;
+ *    the inequality argument is also in the verifiable-encryption literature) but it has not been implemented here
+ *    and has not been reviewed, so claiming it would be inventing assurance. It is the recorded obligation for the
+ *    next revision (see docs/anon-membership.md and the 0.12.0 proof-obligations report).
  *
- * 5. VERIFIABLE ENCRYPTION (paper Section 5; see ./pgm/verifiable-encryption.ts for the scheme and its analysis)
+ *    What enforces removal instead, none of which needs the verifier to see a tag:
  *
- *    The presentation's disclosure additionally encrypts the tag element to the issuer:
+ *      (i)   issuance refusal: a tag element ever registered as revoked for the group cannot obtain a credential
+ *            again, at any epoch, checked inside the issuance transaction (see ENG-03 / revokeRemovedV3 in the
+ *            backend and service_pgroup_issue_atomic in migration 064).
+ *      (ii)  epoch + key rotation: a presentation carries the group membership epoch as a MAC'd attribute and the
+ *            verifier requires it to equal the current epoch, and the F-18 database gate refuses posts under a
+ *            removed member's key. This is the authoritative content-layer exclusion.
+ *      (iii) record purge: the member's sealed record is destroyed when removal commits.
+ *
+ *    Consequence, stated plainly: a member removed and re-added inside ONE epoch, by an administrator, would hold a
+ *    credential of the same epoch. Re-adding therefore mints a fresh credential only through the ordinary issuance
+ *    path, which refuses the old tag; a new tag has to be committed and the old element stays revoked forever.
+ *
+ * 5. VERIFIABLE ENCRYPTION, USED ONLY AT ISSUANCE (paper Section 5; see ./pgm/verifiable-encryption.ts)
+ *
+ *    The holder seals, against the PUBLIC issuer parameters and BEFORE it holds any credential,
  *
  *      c1 = k·G_ve            c2 = a1·G_tag + k·Q
  *
- *    and proves, under the SAME Fiat-Shamir challenge as the rest of the presentation, the four linear relations
+ *    and proves knowledge of (a1, k) satisfying those two relations and c2 − q·c1 = M_tag, bound to
+ *    (group, seed, kid, audience, epoch, element). The server verifies that record in the SAME request that issues
+ *    the credential, so a usable credential cannot exist without its validated record, and it stores only the
+ *    ciphertext. Only the custodian (issuer VE secret) can open it, and only when the member is removed.
  *
- *      s_a·G_tag + s_z·G_ytag = T_tag + e·C_tag     (the ciphertext encrypts the credential's tag attribute)
- *      s_a·H_aud              = T_E1  + e·E1        (the handle is the same tag key)
- *      s_k·G_ve               = T_c1  + e·c1
- *      s_a·G_tag + s_k·Q      = T_c2  + e·c2
- *
- *    Together: the ciphertext, the MAC attribute and the revocation handle are the same `a1`. The server can decrypt
- *    the element (custodian path, `openDisclosure`) but never the scalar, so it can attribute a presentation to an
- *    issuance record without learning anything reusable.
+ *    The record is not sent with a presentation. A verifier therefore receives no element, no handle and no
+ *    ciphertext, and holds nothing it can join to its member-tag table.
  *
  * WHAT THIS IS NOT (read before using)
  *  - Classical (Ristretto255, ~128-bit). Not post-quantum. Membership authorization must never be the only
@@ -91,11 +107,14 @@
  *  - Issuance is against public commitments: the issuer sees M_h and M_tag at issuance, so it can tell two issuance
  *    requests for one holder apart. It cannot present the credential (it never learns h or a1) and normal
  *    presentations are unlinkable to issuance.
- *  - While a registry is active, one member's presentations in that audience and epoch are mutually linkable through
- *    E1. That is the deliberate, scoped cost of individual revocation and it is documented in
- *    docs/anon-membership.md.
- *  - Revocation is enforced by this verifier against a registry the operator maintains. A malicious operator can
- *    always refuse to serve; the credential is not a proof of delivery.
+ *  - Presentations are unlinkable to each other and to issuance ONLY under the stated assumptions. If the operator
+ *    holds the issuer secret it can mint credentials but still cannot present them; it cannot link two
+ *    presentations. It can, however, refuse service, and the metadata of when and from where a request arrived is
+ *    outside this protocol entirely.
+ *  - There is no presentation-time revocation lookup. Removal is enforced at issuance, by epoch/key rotation and by
+ *    the F-18 post gate. Do not describe this as "revocation checked on every request".
+ *  - The reduced-hash `t`-binding situation is unchanged: the argument in Section 3 is an extraction sketch, not a
+ *    reduction. Still requires independent review before activation.
  *
  * LICENSING: Apache-2.0. Dependencies are MIT (@noble/curves, @noble/hashes).
  */
@@ -133,8 +152,6 @@ import {
 import {
   decryptElement,
   encryptElement,
-  revocationBase,
-  veBase,
   veCommit,
   vePublicKey as vePublicKeyOf,
   veRespond,
@@ -447,15 +464,6 @@ export type Commitments = {
   V: string;
 };
 
-/** Verifiable-encryption disclosure: the tag element, its revocation handle and the CDS proof, all under `e`. */
-export type RevocationDisclosure = {
-  A: string;
-  E1: string;
-  envelope: VeEnvelope;
-  T: { tag: string; E1: string; c1: string; c2: string };
-  s: { a: string; k: string };
-};
-
 export type MembershipPresentation = {
   v: typeof PGM_V2;
   kid: string;
@@ -470,7 +478,6 @@ export type MembershipPresentation = {
   C: Commitments;
   N: string;
   proof: { T: ProveCommitments; s: { z: string; h: string } };
-  revocation?: RevocationDisclosure;
 };
 
 const publicOf = (p: MembershipPresentation) => ({
@@ -486,23 +493,21 @@ const publicOf = (p: MembershipPresentation) => ({
   ts: p.ts,
   C: p.C,
   N: p.N,
-  revocation: p.revocation ? { A: p.revocation.A, E1: p.revocation.E1, envelope: p.revocation.envelope, T: p.revocation.T } : null,
 });
 
 const challengeOf = (p: MembershipPresentation) =>
   ristretto255_hasher.hashToScalar(canonicalBytes({ kind: "presentation-v2", ...publicOf(p), T: p.proof.T }));
 
 /**
- * Holder: an unlinkable presentation bound to exactly one request. With `revoke: true` it also carries the
- * verifiable-encryption disclosure that policy requires while a revocation registry is active for this
- * (audience, epoch). Private material stays in the isolated host.
+ * Holder: an unlinkable presentation bound to exactly one request. It carries no revocation material of any kind - no
+ * tag element, no per-epoch handle and no ciphertext - so a verifier has nothing to join to its records. Private
+ * material stays in the isolated host.
  */
 export function presentMembership(params: {
   credential: MembershipCredential;
   issuer: IssuerParams;
   material: HolderMaterial;
   binding: Binding;
-  revoke?: boolean;
   at?: Date;
   random?: (n: number) => Uint8Array;
 }): MembershipPresentation {
@@ -568,35 +573,8 @@ export function presentMembership(params: {
     Texpiry: pointHex(mul(gen(PGM_V2, p, GEN.yexpiry), rz)),
   };
 
-  let k = 0n;
-  let ra = 0n;
-  let rk = 0n;
-  if (params.revoke) {
-    const Q = pointFromHex(ip.vePublicKey);
-    if (isZero(Q)) throw fail("ve_key");
-    const Gtag = gen(PGM_V2, p, GEN.attrTag);
-    const Eb = revocationBase(PGM_V2, p, b.aud, a.groupEpoch);
-    const sealed = encryptElement({ element: pointHex(M[1]), publicKey: ip.vePublicKey, protocol: PGM_V2, group: p, random: rnd });
-    k = sealed.k;
-    ra = randomScalar(rnd, true);
-    rk = randomScalar(rnd, true);
-    base.revocation = {
-      A: pointHex(M[1]),
-      E1: pointHex(mul(Eb, a1)),
-      envelope: sealed.envelope,
-      T: {
-        tag: pointHex(sum(mul(Gtag, ra), mul(gen(PGM_V2, p, GEN.ytag), rz))),
-        E1: pointHex(mul(Eb, ra)),
-        c1: pointHex(mul(veBase(PGM_V2, p), rk)),
-        c2: pointHex(sum(mul(Gtag, ra), mul(Q, rk))),
-      },
-      s: { a: "", k: "" },
-    };
-  }
-
   const e = challengeOf(base);
   base.proof.s = { z: scalarHex(rz + e * z), h: scalarHex(rh + e * h) };
-  if (base.revocation) base.revocation.s = veRespond({ ra, rk, a: a1, k, e });
   return base;
 }
 
@@ -605,13 +583,12 @@ export type VerifiedMembership = {
   pseudonym: string;
   spentId: string;
   kid: string;
-  /** Present only when the presentation carried a revocation disclosure. */
-  revocation?: { tagElement: string; handle: string };
 };
 
 /**
  * Verifier (group server, holds the issuer secret): recompute the keyed MAC relation on the commitments, check the
- * proof of knowledge, the revocation disclosure if policy requires it, and the caller's policy.
+ * proof of knowledge and the caller's policy. There is deliberately no revocation parameter: this signature cannot
+ * express "compare the presented tag", because the presentation has no tag to compare.
  */
 export function verifyMembership(params: {
   presentation: MembershipPresentation;
@@ -621,8 +598,6 @@ export function verifyMembership(params: {
   currentEpoch: number;
   now?: Date;
   maxSkewSeconds?: number;
-  requireRevocation?: boolean;
-  revoked?: { tags?: string[]; handles?: string[] };
 }): VerifiedMembership {
   const pr = params.presentation;
   const key = params.key;
@@ -681,7 +656,6 @@ export function verifyMembership(params: {
   const sh = scalarFromHex(s.h);
   if (sz === 0n || sh === 0n) throw fail("proof");
   const sBase = gen(PGM_V2, p, GEN.attrS);
-  const Gtag = gen(PGM_V2, p, GEN.attrTag);
   const checks: [Point, Point][] = [
     [mul(I, sz), pointFromHex(T.Tz).add(mul(Z, e))],
     [mul(gen(PGM_V2, p, GEN.W), sz), pointFromHex(T.Tw).add(mul(cW.subtract(W), e))],
@@ -694,49 +668,16 @@ export function verifyMembership(params: {
   ];
   for (const [left, right] of checks) if (!left.equals(right)) throw fail("proof");
 
-  // (3) Revocation disclosure, when policy requires it.
-  const rev = pr.revocation;
-  if (params.requireRevocation && !rev) throw fail("revocation_required");
-  let disclosure: { tagElement: string; handle: string } | undefined;
-  if (rev) {
-    if (!rev.envelope || typeof rev.envelope !== "object") throw fail("ve_ciphertext");
-    if (!rev.T || typeof rev.T !== "object") throw fail("ve_proof");
-    const A = pointFromHex(rev.A);
-    const E1 = pointFromHex(rev.E1);
-    if (isZero(A) || isZero(E1)) throw fail("revocation");
-    const c1 = pointFromHex(rev.envelope.c1);
-    const c2 = pointFromHex(rev.envelope.c2);
-    if (isZero(c1)) throw fail("ve_ciphertext");
-    const Q = pointFromHex(ip.vePublicKey);
-    if (isZero(Q)) throw fail("ve_key");
-    const Ebase = revocationBase(PGM_V2, p, b.aud, a.groupEpoch);
-    const sa = scalarFromHex(rev.s?.a);
-    const kk = scalarFromHex(rev.s?.k);
-    if (sa === 0n || kk === 0n) throw fail("ve_proof");
-    const Gve = veBase(PGM_V2, p);
-    const revChecks: [Point, Point][] = [
-      [sum(mul(Gtag, sa), mul(gen(PGM_V2, p, GEN.ytag), sz)), pointFromHex(rev.T.tag).add(mul(ct, e))],
-      [mul(Ebase, sa), pointFromHex(rev.T.E1).add(mul(E1, e))],
-      [mul(Gve, kk), pointFromHex(rev.T.c1).add(mul(c1, e))],
-      [sum(mul(Gtag, sa), mul(Q, kk)), pointFromHex(rev.T.c2).add(mul(c2, e))],
-    ];
-    for (const [left, right] of revChecks) if (!left.equals(right)) throw fail("ve_proof");
-    const aHex = rev.A.toLowerCase();
-    const e1Hex = rev.E1.toLowerCase();
-    if ((params.revoked?.tags ?? []).some((x) => String(x).toLowerCase() === aHex)) throw fail("revoked");
-    if ((params.revoked?.handles ?? []).some((x) => String(x).toLowerCase() === e1Hex)) throw fail("revoked");
-    // The ciphertext must decrypt to the element it claims to encrypt.
-    const opened = decryptElement({ envelope: rev.envelope, secret: sk.ve, protocol: PGM_V2, group: p });
-    if (opened.toLowerCase() !== aHex) throw fail("ve_ciphertext");
-    disclosure = { tagElement: aHex, handle: e1Hex };
-  }
+  // (3) No revocation material is accepted on this path. A presentation that carries any is rejected rather than
+  // ignored: silently dropping it would let a modified client believe it had disclosed something without effect, and
+  // accepting one would reintroduce exactly the join key 0.12.0 removes.
+  if ((pr as { revocation?: unknown }).revocation !== undefined) throw fail("presentation");
 
   return {
     attributes: a,
     pseudonym: pr.N,
-    spentId: bytesToHex(sha512(canonicalBytes({ v: PGM_V2, kind: "spent", nonce: pr.nonce, proof: pr.proof, revocation: pr.revocation ?? null }))),
+    spentId: bytesToHex(sha512(canonicalBytes({ v: PGM_V2, kind: "spent", nonce: pr.nonce, proof: pr.proof }))),
     kid: key.kid,
-    ...(disclosure ? { revocation: disclosure } : {}),
   };
 }
 

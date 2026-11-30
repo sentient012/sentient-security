@@ -283,3 +283,57 @@ is active — the scoped handle. Network-level anonymity is out of scope.
 - The app gates issuance and presentation on the same server capability and hides the feature when
   it is off.
 - No production flag is set and no real-user credential is issued before specialist review.
+
+## 12. 0.12.0 correction: supersession of sections 5.1 and 6
+
+Sections 5.1 and 6 above describe the 0.11.0 behaviour and are kept for the record. **They are superseded.**
+
+0.11.0 attached, to every presentation, the tag element A in plaintext beside a verifiable-encryption ciphertext of
+the same element, plus a handle E1 = a1*H(aud, epoch). Because issuance stores a KEYED DIGEST of A per member, a
+verifier holding that table could compute the digest of any presented A and resolve the member: not only a removed
+member, every member. E1 additionally made one member's presentations inside one epoch mutually linkable. A ciphertext
+of a value whose plaintext you also transmit provides no privacy, and a disclosure that the server can match against a
+member table is a permanent join key.
+
+From 0.12.0 the presentation contains NO revocation material: no A, no E1, no ciphertext, and no field the verifier can
+compare against anything. The presentation type has no such field, presentMembership has no parameter that would add
+one, and verifyMembership has no registry parameter, so the API cannot express a tag comparison even by mistake. A
+presentation that carries the 0.11.0 disclosure shape anyway is REFUSED (error code presentation); it is not silently
+dropped, because a client that believes it disclosed something must not be told it succeeded.
+
+### 12.1 Why there is no presentation-time revocation check any more
+
+Asking an untrusted verifier "is my hidden tag revoked?" without handing it the tag, or a deterministic function of the
+tag, requires a zero-knowledge proof of SET NON-MEMBERSHIP: for each revoked element A_i, a proof that
+log_G_tag(A) != log_G_tag(A_i) (equality/inequality of discrete logarithms, Camenisch-Shoup and the verifiable-encryption
+literature). That is a real construction, it costs O(registry size) per presentation, and **it is not implemented here and
+has not been reviewed**, so claiming it would be inventing assurance.
+
+This build therefore enforces removal with three mechanisms, none of which needs the verifier to see a tag:
+
+1. **Issuance refusal.** A tag element ever registered as revoked for the group cannot obtain a credential again, at any
+   epoch. Checked inside the issuance transaction (service_pgroup_issue_atomic), so it cannot be raced and cannot be
+   skipped by a client.
+2. **Epoch and key rotation.** The membership epoch is a MAC-d attribute and the verifier requires the current one; the
+   F-18 database gate refuses posts under a removed member's key. This is the authoritative content-layer exclusion.
+3. **Record purge.** The member's sealed record is destroyed when removal commits - the state change, the revocation
+   rows and the purge are one transaction (service_pgroup_remove_atomic).
+
+Stated cost: a member removed and re-added inside ONE epoch by an administrator still holds a credential of that epoch.
+Re-adding goes through the ordinary issuance path, which refuses the old tag, so a re-added member must commit a fresh
+tag and the old element stays revoked forever. Per-request enforcement within a single epoch is the open obligation.
+
+### 12.2 The record is part of issuance, not a follow-up
+
+sealTagRecord needs only PUBLIC issuer parameters, so a client can - and now must - seal the record BEFORE it holds a
+credential, and send it with the issuance request. The server verifies it against the tag element in the holder
+commitment it is already MACing, then writes the digest and the record in one transaction. A usable credential
+therefore cannot exist without a validated record. If a removal finds a digest without a record, the removal ABORTS
+(code pgm_record_missing) instead of committing a state in which the tag cannot be named for permanent revocation.
+
+### 12.3 What is still unproven
+
+The extraction argument for the keyed Z relation (section 4.1) is a sketch, not a reduction. Unlinkability now holds
+unconditionally with respect to the transcript, but the composition - credential unforgeability plus the omitted
+t-binding plus the epoch attribute - still requires independent review, and the set-non-membership proof above remains
+unwritten. Anonymous membership stays DISABLED in production until both are closed.

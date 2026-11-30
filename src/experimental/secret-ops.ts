@@ -434,12 +434,12 @@ export function directSecretOps(): SecretOps {
       const index = Number.isSafeInteger(opts?.index) ? Number(opts?.index) : 0;
       const entry = h?.credentials?.[index];
       if (!entry) throw new SecretOpsError("pgm_no_credential", "This device holds no membership credential for that group.");
+      // 0.12.0: no revocation material goes out with a presentation. There is no option for it any more.
       return AM2.presentMembership({
         credential: entry.credential,
         issuer: entry.issuer,
         material: { h: fromB64(h.h), a1: fromB64(h.a1) },
         binding,
-        revoke: opts?.revoke === true,
       });
     },
     pgmV2SealRecord: async (holder, p) => {

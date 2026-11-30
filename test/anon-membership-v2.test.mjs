@@ -57,7 +57,7 @@ const verify = (presentation, over = {}) =>
   verifyMembership({ presentation, key, binding: BINDING, roles: ["member", "admin"], currentEpoch: 7, now: NOW, ...over });
 
 /** Pinned after the first successful run; a change here means the presentation wire format moved. */
-const PINNED_TRANSCRIPT = "ef79458909c1e0857fece6840bc2e12b9b146db6c325fdf8c2ce1f312c550c19";
+const PINNED_TRANSCRIPT = "9e141d1fcf998fea6a771fd118f4b7ea64ec633f6fade00d45dbf84fe9de9429";
 
 test("issuer parameters carry the verification element and the VE public key, and no secret", () => {
   assert.deepEqual(Object.keys(iparams).sort(), ["I", "W", "groupId", "kid", "seed", "v", "vePublicKey"]);
@@ -194,85 +194,83 @@ test("malformed group elements and scalars are rejected, not coerced", () => {
   rejects(() => verify(notHex), "point");
 });
 
-/* ------------------------------ revocation disclosure ------------------------------ */
+/* ------------------------------ presentation privacy (0.12.0) ------------------------------ */
 
-test("a revocation disclosure verifies and reveals the tag element and handle", () => {
-  const p = present({ revoke: true });
-  const out = verify(p, { requireRevocation: true });
-  assert.equal(out.revocation.tagElement, p.revocation.A);
-  assert.equal(out.revocation.handle, p.revocation.E1);
-  // The custodian path recovers exactly the element the holder disclosed, and never the scalar.
-  assert.equal(openDisclosure({ disclosure: p.revocation, key }), p.revocation.A);
+test("a presentation carries no revocation material of any kind", () => {
+  const p = present();
+  assert.equal(Object.keys(p).includes("revocation"), false);
+  // No tag element and no per-epoch handle anywhere in the wire object.
+  assert.equal(JSON.stringify(p).includes(holderCommitment(material, GROUP).tag), false);
 });
 
-test("policy can demand a disclosure and rejects a presentation that omits it", () => {
-  rejects(() => verify(present(), { requireRevocation: true }), "revocation_required");
+test("a presentation that carries revocation material is rejected, not ignored", () => {
+  // The 0.11.0 disclosure shape, rebuilt from public values, must be refused rather than dropped: silently ignoring it
+  // would let a modified client believe it had disclosed something that had no effect.
+  const p = clone(present());
+  p.revocation = {
+    A: holderCommitment(material, GROUP).tag,
+    E1: "00".repeat(32),
+    envelope: { c1: "00".repeat(32), c2: "00".repeat(32) },
+    T: {},
+    s: { a: "00".repeat(32), k: "00".repeat(32) },
+  };
+  rejects(() => verify(p), "presentation");
+  // Presence, not shape, is what is refused - so an empty placeholder is refused too.
+  const q = clone(present());
+  q.revocation = {};
+  rejects(() => verify(q), "presentation");
 });
 
-test("a revoked tag element is rejected even though the credential is otherwise valid", () => {
-  const p = present({ revoke: true });
-  rejects(() => verify(p, { requireRevocation: true, revoked: { tags: [p.revocation.A] } }), "revoked");
-});
-
-test("a revoked handle is rejected through the (audience, epoch) registry", () => {
-  const p = present({ revoke: true });
-  rejects(() => verify(p, { requireRevocation: true, revoked: { handles: [p.revocation.E1] } }), "revoked");
-  const otherAud = present({ revoke: true, binding: { ...BINDING, aud: "other-server" } });
-  assert.notEqual(otherAud.revocation.E1, p.revocation.E1);
-  const otherEpochCredential = issueMembership({ key, commitment: holderCommitment(material, GROUP), attributes: { ...attributes, groupEpoch: 8 } });
-  const otherEpoch = presentMembership({ credential: otherEpochCredential, issuer: iparams, material, binding: BINDING, revoke: true, at: AT, random: det(12) });
-  assert.equal(otherEpoch.revocation.A, p.revocation.A);
-  assert.notEqual(otherEpoch.revocation.E1, p.revocation.E1);
-});
-
-test("ciphertext substitution is rejected: another encryption of the same element does not verify", () => {
-  // The envelope is inside the Fiat-Shamir challenge, so a substituted ciphertext invalidates the presentation
-  // before the disclosure equations are even reached; `pgm-verifiable-encryption.test.mjs` exercises those directly.
-  const p = clone(present({ revoke: true }));
-  p.revocation.envelope = presentWith(21, { revoke: true }).revocation.envelope;
-  assert.notEqual(p.revocation.envelope.c2, present({ revoke: true }).revocation.envelope.c2);
-  rejects(() => verify(p, { requireRevocation: true }));
-});
-
-test("attribute substitution is rejected: another member's tag element cannot be disclosed", () => {
+test("the verifier receives no value it can join to its member-tag table", () => {
+  // Each presentation is for a DIFFERENT request (a scope is one-shot: the server spends the nonce). The values two
+  // presentations of ONE member share must be exactly the values an unrelated member's presentation also shares, so
+  // nothing in the transcript distinguishes "same member" from "different member".
+  const bind = (n) => ({ aud: "pgroup.post", scope: `req.${String(n).padStart(32, "0")}`, request: n.toString(16).padStart(2, "0").repeat(32) });
+  const a = presentMembership({ credential, issuer: iparams, material, binding: bind(1), at: AT, random: det(31) });
+  const b = presentMembership({ credential, issuer: iparams, material, binding: bind(2), at: AT, random: det(32) });
   const other = { h: fixed(48, 11, 9), a1: fixed(48, 23, 4) };
   const otherCredential = issueMembership({ key, commitment: holderCommitment(other, GROUP), attributes });
-  const stranger = presentMembership({ credential: otherCredential, issuer: iparams, material: other, binding: BINDING, revoke: true, at: AT, random: det(13) });
-  const p = clone(present({ revoke: true }));
-  p.revocation.A = stranger.revocation.A;
-  p.revocation.envelope = stranger.revocation.envelope;
-  p.revocation.E1 = stranger.revocation.E1;
-  rejects(() => verify(p, { requireRevocation: true }));
+  const c = presentMembership({ credential: otherCredential, issuer: iparams, material: other, binding: bind(3), at: AT, random: det(33) });
+  verify(a, { binding: bind(1) });
+  verify(b, { binding: bind(2) });
+  verify(c, { binding: bind(3) });
+  const shared = (x, y) => Object.keys(x).filter((k) => JSON.stringify(x[k]) === JSON.stringify(y[k])).sort();
+  const expected = ["attributes", "aud", "groupId", "kid", "seed", "ts", "v"];
+  assert.deepEqual(shared(a, b), expected, "two presentations of one member share only public protocol values");
+  assert.deepEqual(shared(a, c), expected, "an unrelated member's presentation shares exactly the same values");
+  for (const field of ["C", "N", "proof", "scope", "request", "nonce"]) assert.notEqual(JSON.stringify(a[field]), JSON.stringify(b[field]));
 });
 
-test("another member's handle cannot be substituted", () => {
-  const other = { h: fixed(48, 41, 2), a1: fixed(48, 43, 8) };
-  const otherCredential = issueMembership({ key, commitment: holderCommitment(other, GROUP), attributes });
-  const stranger = presentMembership({ credential: otherCredential, issuer: iparams, material: other, binding: BINDING, revoke: true, at: AT, random: det(22) });
-  const p = clone(present({ revoke: true }));
-  assert.notEqual(stranger.revocation.E1, p.revocation.E1);
-  p.revocation.E1 = stranger.revocation.E1;
-  rejects(() => verify(p, { requireRevocation: true }));
+test("a repeated identical binding yields the same pseudonym, which is why scopes are one-shot", () => {
+  // Documented behaviour, not an oversight: the scope-bound pseudonym N is stable for one binding so a scope must
+  // carry a fresh nonce. The spent id still differs, and the server spends the nonce exactly once.
+  const a = presentWith(61);
+  const b = presentWith(62);
+  assert.equal(a.N, b.N);
+  assert.notEqual(verify(a).spentId, verify(b).spentId);
 });
 
-test("malformed ciphertexts are rejected", () => {
-  const identity = clone(present({ revoke: true }));
-  identity.revocation.envelope.c1 = "00".repeat(32);
-  rejects(() => verify(identity, { requireRevocation: true }));
-  const badPoint = clone(present({ revoke: true }));
-  badPoint.revocation.envelope.c2 = "ff".repeat(32);
-  rejects(() => verify(badPoint, { requireRevocation: true }));
-  const zeroResp = clone(present({ revoke: true }));
-  zeroResp.revocation.s.k = "00".repeat(32);
-  rejects(() => verify(zeroResp, { requireRevocation: true }));
-  const zeroA = clone(present({ revoke: true }));
-  zeroA.revocation.A = "00".repeat(32);
-  rejects(() => verify(zeroA, { requireRevocation: true }));
+test("presentations of one member across membership epochs remain unlinkable", () => {
+  const e8 = issueMembership({ key, commitment: holderCommitment(material, GROUP), attributes: { ...attributes, groupEpoch: 8 } });
+  const p7 = presentWith(41);
+  const p8 = presentMembership({ credential: e8, issuer: iparams, material, binding: BINDING, at: AT, random: det(42) });
+  const out7 = verify(p7);
+  const out8 = verifyMembership({ presentation: p8, key, binding: BINDING, roles: ["member"], currentEpoch: 8, now: NOW });
+  assert.equal(out7.attributes.groupEpoch, 7);
+  assert.equal(out8.attributes.groupEpoch, 8);
+  assert.notEqual(out7.spentId, out8.spentId);
+  assert.equal(Object.keys(p8).includes("revocation"), false);
+  // No tag element or handle exists to compare across the two epochs.
+  assert.equal(JSON.stringify(p8).includes(holderCommitment(material, GROUP).tag), false);
 });
 
-test("the disclosure is bound to the presentation request, not portable", () => {
-  const p = present({ revoke: true });
-  rejects(() => verify(p, { requireRevocation: true, binding: { ...BINDING, request: "aa".repeat(32) } }), "binding");
+test("the spent id differs per presentation, so the server cannot deduplicate by it", () => {
+  assert.notEqual(verify(presentWith(51)).spentId, verify(presentWith(52)).spentId);
+});
+
+test("the verified result exposes no tag element and no handle", () => {
+  const out = verify(present());
+  assert.deepEqual(Object.keys(out).sort(), ["attributes", "kid", "pseudonym", "spentId"]);
 });
 
 /* ------------------------------ encrypted membership record ------------------------------ */

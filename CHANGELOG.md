@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.12.0
+
+- **BREAKING (experimental, never activated): the anonymous-membership presentation no longer carries any revocation
+  material.** 0.11.0 encrypted the per-member tag element AND transmitted it in plaintext beside the ciphertext, and
+  also sent a per-(audience, epoch) handle E1 = a1*H(aud, epoch). The server stores a keyed digest of the tag element
+  per member, so a plaintext element let it resolve ANY presenting member - not only a removed one - and E1 made one
+  member's presentations inside an epoch mutually linkable. Both are gone: MembershipPresentation has no revocation
+  field, presentMembership has no revoke option, and verifyMembership has no revoked / requireRevocation parameters,
+  so the API can no longer express a tag comparison. A presentation that carries revocation material anyway is
+  REFUSED (code presentation) rather than ignored. The Fiat-Shamir challenge changed with it, so 0.12.0 presentations
+  do not verify under 0.11.0 and vice versa.
+- **Removal is enforced at issuance, not per request.** A presentation-time revocation lookup and unlinkability are
+  mutually exclusive without a zero-knowledge set-NON-membership proof against the registry (one inequality of
+  discrete logarithms per revoked member). That construction is NOT implemented and NOT reviewed, so this release does
+  not claim it. What enforces removal: (i) a tag element ever registered as revoked for the group cannot obtain a
+  credential again at ANY epoch, checked inside the issuance transaction; (ii) the membership epoch is a MAC-d
+  attribute and the verifier requires the current one, with the F-18 post gate behind it; (iii) the sealed record is
+  purged when removal commits.
+- **The sealed membership record is now an argument of the issuance request.** sealTagRecord needs only the PUBLIC
+  issuer parameters, so a client seals before it holds a credential. A credential cannot exist without its validated
+  record, which is what lets an authorised removal name the tag element it must refuse permanently.
+- session/secret-ops: pgmV2Present no longer forwards a revoke flag.
+- tools/release-manifest.mjs: the signed manifest can now bind deployment evidence (--deployment <receipt.json>: live
+  Edge Function versions, remote migration ledger, activation-gate secret NAMES, franking role readiness, hashed). The
+  verify path is now exercised by tools/check-release-signing.mjs (sign, verify, tamper, wrong-root): it had never been
+  run end to end before, and a correct signature previously failed validation.
+- Tests: 267 pass / 0 fail. The presentation-privacy tests assert that two presentations of one member share exactly
+  the values an unrelated member's presentation shares, that multi-epoch presentations stay unlinkable, and that
+  revocation material in a presentation is refused.
+
 ## 0.11.0
 
 - Call media isolation: `session/secret-ops` gains `callMediaCreate/Step/Install/Rekey/End`, and `session/call/hosted`

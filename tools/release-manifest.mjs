@@ -10,6 +10,9 @@
 //       SHA-256, every file in the tarball with SHA-256, the commits of the consuming repositories, SHA-256 of every
 //       migration and of every Edge Function source file. Plain data, no signature (signing is CI's job:
 //       .github/workflows/release.yml uses npm provenance / Sigstore; nothing here claims a signature).
+//       Add --deployment <receipt.json> (from the website's scripts/release-readiness.mjs) to bind the live Edge
+//       Function versions, the remote migration ledger, the activation-gate secret names and franking role readiness
+//       into the same signed document.
 //   node tools/release-manifest.mjs check --tarball <tgz> [--app <dir>] [--website <dir>]
 //       Release consistency (exit 1 on any mismatch): the tarball's package.json version equals this library's
 //       version and its dist/ equals a fresh build of this source; every consumer's package.json, lockfile entry
@@ -114,6 +117,16 @@ function manifest(tarball, consumers) {
       library: { name: pkg.name, version: pkg.version, commit: git(LIB, "rev-parse", "HEAD"), tag: git(LIB, "describe", "--tags", "--exact-match", "HEAD"), contentClean: contentChanges(LIB).length === 0, contentChanges: contentChanges(LIB), eolOnlyChanges: eolOnlyChanges(LIB).length },
       tarball: { file: tarball.replace(/\\/g, "/").split("/").pop(), integrity: `sha512-${sha("sha512", bytes)}`, sha256: sha("sha256", bytes), files: walk(dir).map((f) => ({ file: f, sha256: sha("sha256", readFileSync(join(dir, f))) })) },
       consumers: Object.fromEntries(Object.entries(consumers).filter(([, d]) => d).map(([k, d]) => [k, repoManifest(d)])),
+      // ENG-08: the deployment half of the evidence. A read-only receipt (scripts/release-readiness.mjs in the website
+      // repository) records which Edge Functions are live at which version, the remote migration ledger, the
+      // activation-gate secret NAMES, and franking role readiness. The receipt is hashed so the signature covers it.
+      // What this cannot do: the platform does not expose a runtime bundle hash that can be reproduced from source, so
+      // this binds VERSION and the source-tree hashes above, never a claim of byte-identical deployed source.
+      ...(opt("deployment") ? (() => {
+        const receiptBytes = readFileSync(resolve(opt("deployment")));
+        const receipt = JSON.parse(receiptBytes.toString("utf8"));
+        return { deployment: { receiptSha256: sha("sha256", receiptBytes), ...receipt } };
+      })() : {}),
       signatures: [],
       createdAt: new Date().toISOString(),
     };
@@ -181,10 +194,15 @@ else if (cmd === "check") {
   writeFileSync(args[1], JSON.stringify({ ...body, signatures: [...(signatures || []).filter((s) => s.keyId !== k.rootId), { keyId: k.rootId, signature }] }, null, 2) + NL);
   console.log(`signed by ${k.rootId}`);
 } else if (cmd === "verify") {
-  // node tools/release-manifest.mjs verify <manifest.json> <public-key.json> [--require-clean]
+  //   node tools/release-manifest.mjs verify <manifest.json> <public-key.json> [--require-clean]
+//       <public-key.json> is the file printed by tools/witness-config.mjs root-public (both the classical and the
+//       post-quantum public key are required; a classical-only signature is never accepted).
   const { verifyHybrid } = await import("../dist/business/core.js");
   const m = json(args[1]);
+  // `witness-config.mjs root-public` prints exactly {rootId, ed25519_public_key, ml_dsa_public_key}, which is the
+  // shape verifyHybrid reads. Both halves are required: a classical-only signature is never accepted.
   const pub = json(args[2]);
+  if (!pub.ed25519_public_key || !pub.ml_dsa_public_key) { console.error("public key file must contain both ed25519_public_key and ml_dsa_public_key"); process.exit(2); }
   const { signatures, ...body } = m;
   const s = (signatures || []).find((x) => x.keyId === pub.rootId);
   const ok = !!s && verifyHybrid("sentient-release-manifest-v1", body, s.signature, pub).both;
