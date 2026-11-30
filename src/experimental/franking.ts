@@ -183,6 +183,8 @@ export type OpenerSecrets = { kid: string; x25519PrivateKey: string; mlKemSeed: 
 export type OpenerPublic = { kid: string; x25519PublicKey: string; mlKemPublicKey: string };
 const OPENER_INFO = `${FRANKING_PROTOCOL}/holder-o1`;
 const KID = /^[A-Za-z0-9_-]{1,32}$/;
+/** Key-identifier refusals keep their own code through the opening path (the opener audits them separately). */
+const KEY_REFUSAL_CODES = new Set(["token_kid_invalid", "token_kid_unknown", "token_kid_revoked"]);
 
 export function newIssuerSecrets(rand: (n: number) => Uint8Array = randomBytes): IssuerSecrets {
   return { ed25519Seed: toB64(rand(32)), mlDsaSeed: toB64(rand(32)) };
@@ -238,9 +240,13 @@ export function openSeparatedFrankingToken(ring: OpenerKeyring, token: FrankingT
     if (x.startsWith("o1.")) {
       const parts = x.split(".");
       kid = parts[1];
-      if (parts.length !== 6 || !KID.test(kid) || ring.revokedKids?.includes(kid)) throw fail("token_identity");
+      if (parts.length !== 6) throw fail("token_identity");
+      // Key-identifier failures are distinct codes so the opener role can audit them separately (ENG-09). The
+      // report path must still not turn them into an oracle for a caller: it collapses them to one reason.
+      if (!KID.test(kid)) throw fail("token_kid_invalid");
+      if (ring.revokedKids?.includes(kid)) throw fail("token_kid_revoked");
       const o = ring.openers.find((r) => r.kid === kid);
-      if (!o) throw fail("token_identity");
+      if (!o) throw fail("token_kid_unknown");
       const box: SealedBox = { v: OPENER_INFO, kid, epk: { ed25519: token.epk.ed25519, mlDsa: token.epk.mlDsa }, ephemeralX25519PublicKey: parts[2], mlKemCiphertext: parts[3], nonce: parts[4], sealed: parts[5] };
       const mlKemSecretKey = ml_kem768.keygen(fromB64(o.mlKemSeed)).secretKey;
       try {
@@ -253,7 +259,9 @@ export function openSeparatedFrankingToken(ring: OpenerKeyring, token: FrankingT
       const [n, c] = x.split(".");
       opened = JSON.parse(utf8Decode(xchacha20poly1305(fromB64(ring.legacyIdentityKey), fromB64(n), identityAad(token.epk)).decrypt(fromB64(c)), { fatal: true }));
     }
-  } catch {
+  } catch (error) {
+    // A key-identifier refusal is already precise: do not flatten it into the generic holder-opening failure.
+    if (error instanceof FrankingError && KEY_REFUSAL_CODES.has(error.code)) throw error;
     throw fail("token_identity");
   }
   if (typeof opened.u !== "string" || typeof opened.d !== "string" || opened.t !== token.issuedAt) throw fail("token_identity");

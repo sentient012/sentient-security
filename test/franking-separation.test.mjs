@@ -30,8 +30,14 @@ test("separated roles: the issuer cannot open; a wrong/revoked opener key cannot
   const fr = await franked();
   // The issuer holds no opening key at all: a ring with another opener of the same kid fails.
   assert.throws(() => F.openSeparatedFrankingToken({ openers: [{ ...opener2, kid: "k1" }], issuers: [issuerPub] }, fr.token), (e) => e.code === "token_identity");
-  assert.throws(() => F.openSeparatedFrankingToken({ openers: [opener2], issuers: [issuerPub] }, fr.token), (e) => e.code === "token_identity");
-  assert.throws(() => F.openSeparatedFrankingToken({ openers: [opener1], issuers: [issuerPub], revokedKids: ["k1"] }, fr.token), (e) => e.code === "token_identity");
+  // Key-identifier failures carry their own codes so the opener can audit them distinctly (ENG-09).
+  assert.throws(() => F.openSeparatedFrankingToken({ openers: [opener2], issuers: [issuerPub] }, fr.token), (e) => e.code === "token_kid_unknown");
+  assert.throws(() => F.openSeparatedFrankingToken({ openers: [opener1], issuers: [issuerPub], revokedKids: ["k1"] }, fr.token), (e) => e.code === "token_kid_revoked");
+  // A tampered holder cannot even reach the key lookup: the issuer signature over `x` fails first. A malformed kid in a
+  // token signed by the PINNED issuer is therefore unreachable from the issuance API; `token_kid_invalid` stays as a
+  // defence-in-depth branch for a holder that arrives with a bad identifier.
+  const malformed = { ...fr.token, x: fr.token.x.replace(/^o1\.k1\./, "o1.bad!kid.") };
+  assert.throws(() => F.openSeparatedFrankingToken({ openers: [opener1], issuers: [issuerPub] }, malformed), (e) => e.code === "token_signature");
 });
 
 test("separated roles: the opener cannot mint tokens — a token signed by any other key is refused", async () => {
