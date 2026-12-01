@@ -27,6 +27,8 @@ function syncNativeVault({ rejectFrameInstall = false } = {}) {
   const installed = [];
   const frameRegistry = new Map();
   const frameCapabilityOfProvider = new Map();
+  // Native allocates provider ids now (SNT-012-01), so the stand-in does too.
+  let nativeProviderSeq = 0;
   const size = (kind) => (kind === "mlkem768" ? 64 : 32);
   const pub = (kind, secret) =>
     kind === "x25519" ? x25519.getPublicKey(secret)
@@ -49,6 +51,7 @@ function syncNativeVault({ rejectFrameInstall = false } = {}) {
     frameRegistry,
     frameCapabilityOfProvider,
     handleOf: (label) => labels.get(label) ?? null,
+    nativeProviders: () => nativeProviderSeq,
     call(op, args) {
       switch (op) {
         case "info": return { name: "test-sync", storage: "os-protected", nativeAlgorithms: ["x25519", "ed25519", "mldsa65", "mlkem768"] };
@@ -60,20 +63,30 @@ function syncNativeVault({ rejectFrameInstall = false } = {}) {
         case "mlKemDecapsulate": return b64(ml_kem768.decapsulate(unb64(args[1]), ml_kem768.keygen(get(args[0]).secret).secretKey));
         case "destroy": keys.delete(args[0]); for (const [l, h] of labels) if (h === args[0]) labels.delete(l); return null;
         case "find": return labels.get(args[0]) ?? null;
-        // 0.12.0 provider registry (same lifecycle the Kotlin/Swift modules implement): a capability, minted here,
-        // is the only authorization to install, and the provider id is read back out of the registry.
-        case "frameRegisterProvider": {
-          // Registration itself does not install a key: `rejectFrameInstall` models a bridge that registers but
-          // cannot hand the key to libwebrtc, which is the case the "no realm fallback" test needs.
-          const [providerId, callId, role] = args;
-          if (typeof providerId !== "string" || !/^[A-Za-z0-9-]{8,64}$/.test(providerId)) return null;
+        // 0.12.0 SNT-012-01 provider registry (same lifecycle the Kotlin/Swift modules implement): native ALLOCATES
+        // the provider for the host's own callId/role and mints the capability that is the only authorization to
+        // install. There is no operation that binds an existing provider id, so nothing the realm names can be given
+        // a call's key.
+        case "frameCreateProvider": {
+          // Creation itself does not install a key: `rejectFrameInstall` models a bridge that creates and registers
+          // but cannot hand the key to libwebrtc, which is the case the "no realm fallback" test needs.
+          const [hostSession, callId, role] = args;
+          if (typeof hostSession !== "string" || !/^[0-9a-f]{16,64}$/.test(hostSession)) return null;
           if (typeof callId !== "string" || !callId || callId.length > 128) return null;
           if (role !== "caller" && role !== "callee") return null;
-          if (frameRegistry.size >= 16 || frameCapabilityOfProvider.has(providerId)) return null;
+          if (frameRegistry.size >= 16) return null;
+          // A new host instance owns the registry: an earlier instance's authorizations are gone for good.
+          for (const [capability, entry] of [...frameRegistry]) {
+            if (entry.hostSession === hostSession) continue;
+            frameRegistry.delete(capability);
+            if (frameCapabilityOfProvider.get(entry.providerId) === capability) frameCapabilityOfProvider.delete(entry.providerId);
+          }
+          nativeProviderSeq += 1;
+          const providerId = `native-${String(nativeProviderSeq).padStart(8, "0")}`;
           const capability = `fprov:${Buffer.from(randomBytes(16)).toString("hex")}`;
-          frameRegistry.set(capability, { providerId, callId, role });
+          frameRegistry.set(capability, { providerId, callId, role, hostSession });
           frameCapabilityOfProvider.set(providerId, capability);
-          return capability;
+          return { providerId, capability };
         }
         case "frameReleaseProvider": {
           const entry = frameRegistry.get(args[0]);
@@ -217,9 +230,12 @@ test("hosted callee: same protocol as a direct caller; the media key is installe
   assert.equal(typeof hosted.installMediaKey, "function");
   assert.equal(vault.installed.length, 0, "nothing installed before the engine asks");
 
-  const providerId = "0b8f2a52-4a8e-4c7b-9a51-2a4a1c9f3a10";
-  await hosted.installMediaKey(providerId);
+  // SNT-012-01: the realm supplies no provider id; the host/native creates the provider for this call and returns
+  // only the public handle the engine attaches its frame cryptors to.
+  const providerId = await hosted.installMediaKey();
+  assert.match(providerId, /^[A-Za-z0-9-]{8,64}$/);
   assert.deepEqual(vault.installed.map((x) => [x.providerId, x.keyIndex]), [[providerId, 0]]);
+  assert.equal(vault.frameRegistry.size, 1, "exactly one native provider was created for the call");
   assert.equal(vault.installed[0].key, hex(direct.mediaBaseKey), "both ends derived the same media key");
 
   const wire = responses.join("\n");
@@ -239,7 +255,8 @@ test("hosted caller against a direct callee: identical derivation in the other d
   await runHandshake({ caller, callee });
   const result = caller.getResult();
   assert.ok(result && result.mediaBaseKey === null);
-  await result.installMediaKey("2f5b1c3d-1111-4a2b-8c9d-0e1f2a3b4c5d");
+  const providerId = await result.installMediaKey();
+  assert.equal(vault.installed.at(-1).providerId, providerId);
   assert.equal(vault.installed.at(-1).key, hex(callee.getResult().mediaBaseKey));
   await caller.dispose();
 });
@@ -254,9 +271,9 @@ test("authenticated rekeying across the boundary: the hosted side installs K(n+1
   const callee = hostedHandshake({ ops, side: "callee", callId: "call-3", self: calleeId, peer: callerId, onSendIndex: (i) => void (sendIndex = i) });
   await runHandshake({ caller, callee });
 
-  const providerId = "6c1d9e7a-2222-4b3c-9d0e-1f2a3b4c5d6e";
-  await callee.getResult().installMediaKey(providerId);
+  const providerId = await callee.getResult().installMediaKey();
   const mediaKeyHex = vault.installed.at(-1).key;
+  assert.equal(vault.installed.at(-1).providerId, providerId);
 
   const installed = new Map();
   const callerRekeyer = new RK.CallRekeyer({
@@ -296,10 +313,10 @@ test("fail closed: no install before confirmation, no key after tampering, unkno
     dtlsFingerprints: [],
   });
   assert.equal(created.message, null, "a callee sends nothing before hello");
-  await assert.rejects(() => ops.callMediaInstall({ handshakeId: created.handshakeId, providerId: "3a1b2c3d-0000-4000-8000-000000000001" }), (e) => e.code === "call_media_not_established");
+  await assert.rejects(() => ops.callMediaInstall({ handshakeId: created.handshakeId }), (e) => e.code === "call_media_not_established");
   await assert.rejects(() => ops.callMediaRekey({ handshakeId: created.handshakeId }), (e) => e.code === "call_media_not_installed");
   await ops.callMediaEnd({ handshakeId: created.handshakeId });
-  await assert.rejects(() => ops.callMediaInstall({ handshakeId: created.handshakeId, providerId: "3a1b2c3d-0000-4000-8000-000000000001" }), (e) => e.code === "call_media_unknown");
+  await assert.rejects(() => ops.callMediaInstall({ handshakeId: created.handshakeId }), (e) => e.code === "call_media_unknown");
   // Signing material must be vault handles; raw bytes are refused.
   await assert.rejects(
     () => ops.callMediaCreate({ callId: "call-5", role: "caller", callerUserId: "a", calleeUserId: "b", signing: { credentialId: "c", deviceKeyId: "d", ed25519: "raw", mlDsa: "raw" }, dtlsFingerprints: [] }),
@@ -329,7 +346,7 @@ test("a native bridge that refuses leaves the call without a key (no realm fallb
   const caller = directHandshake({ side: "caller", callId: "call-7", self: callerId, peer: calleeId });
   const callee = hostedHandshake({ ops, side: "callee", callId: "call-7", self: calleeId, peer: callerId });
   await runHandshake({ caller, callee });
-  await assert.rejects(() => callee.getResult().installMediaKey("9a9a9a9a-3333-4333-8333-9a9a9a9a9a9a"), (e) => e.code === "call_media_install_failed");
+  await assert.rejects(() => callee.getResult().installMediaKey(), (e) => e.code === "call_media_install_failed");
   assert.equal(vault.installed.length, 0);
   await callee.dispose();
 });
@@ -346,14 +363,15 @@ test("concurrent calls keep independent media keys and providers", async () => {
   };
   const a = await setup("A");
   const b = await setup("B");
-  await a.callee.getResult().installMediaKey("aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa");
-  await b.callee.getResult().installMediaKey("bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb");
-  const forProvider = (p) => vault.installed.filter((x) => x.providerId.startsWith(p));
-  assert.equal(forProvider("aaaaaaaa").length, 1);
-  assert.equal(forProvider("bbbbbbbb").length, 1);
-  assert.equal(forProvider("aaaaaaaa")[0].key, hex(a.caller.getResult().mediaBaseKey));
-  assert.equal(forProvider("bbbbbbbb")[0].key, hex(b.caller.getResult().mediaBaseKey));
-  assert.notEqual(forProvider("aaaaaaaa")[0].key, forProvider("bbbbbbbb")[0].key);
+  const providerA = await a.callee.getResult().installMediaKey();
+  const providerB = await b.callee.getResult().installMediaKey();
+  assert.notEqual(providerA, providerB, "each call gets its own native provider");
+  const forProvider = (p) => vault.installed.filter((x) => x.providerId === p);
+  assert.equal(forProvider(providerA).length, 1);
+  assert.equal(forProvider(providerB).length, 1);
+  assert.equal(forProvider(providerA)[0].key, hex(a.caller.getResult().mediaBaseKey));
+  assert.equal(forProvider(providerB)[0].key, hex(b.caller.getResult().mediaBaseKey));
+  assert.notEqual(forProvider(providerA)[0].key, forProvider(providerB)[0].key);
   await a.callee.dispose();
   assert.ok(b.callee.getResult(), "the other call is unaffected");
   await b.callee.dispose();

@@ -55,13 +55,17 @@ function bridgeVault(mode: "sync" | "async"): KeyVault {
     mlKemDecapsulate: async (h, c) => fromB64(await call("mlKemDecapsulate", [h, toB64(c)])),
     destroy: (h) => call("destroy", [h]),
     find: (label) => call("find", [label]),
-    // Call-media key hand-off (0.11.0/0.12.0): native owns the provider registry. The host registers a provider id
-    // once, receives an opaque capability bound natively to that provider, this session's callId and this call's
-    // role, and installs keys by capability only. Only the host reaches these; there is no equivalent function on the
-    // React Native module surface, so the capability never crosses the React Native bridge.
-    frameRegisterProvider: async (providerId, callId, role) => {
-      const r = await call("frameRegisterProvider", [providerId, callId, role]).catch(() => null);
-      return typeof r === "string" && r ? r : null;
+    // Call-media key hand-off (0.11.0/0.12.0, SNT-012-01): native owns the provider registry AND provider creation.
+    // The host asks native to CREATE the provider for its own callId/role and a per-host-session id; native allocates
+    // it, records the ownership there and then, and returns an opaque capability that never leaves this realm. Install
+    // keys by capability only. Only the host reaches these; there is no equivalent function on the React Native
+    // module surface, so neither the capability nor a way to name a provider crosses the React Native bridge.
+    frameCreateProvider: async (hostSession, callId, role) => {
+      const r = await call("frameCreateProvider", [hostSession, callId, role]).catch(() => null);
+      if (!r || typeof r !== "object") return null;
+      const providerId = typeof (r as any).providerId === "string" ? (r as any).providerId : "";
+      const capability = typeof (r as any).capability === "string" ? (r as any).capability : "";
+      return providerId && capability ? { providerId, capability } : null;
     },
     frameInstallKey: async (capability, keyIndex, key) => !!(await call("frameInstallKey", [capability, keyIndex, toB64(key)]).catch(() => false)),
     frameReleaseProvider: async (capability) => !!(await call("frameReleaseProvider", [capability]).catch(() => false)),
@@ -149,9 +153,12 @@ g.__sentientHostCall = (requestJson: string): Promise<string> => {
   return host.handle(requestJson);
 };
 g.__sentientHostDestroy = () => {
-  host?.destroy();
+  // Clear the host synchronously (a later request is `host_not_initialized` immediately), then hand back the teardown
+  // promise so the native side can AWAIT the call-media abort and provider release (SNT-012-01) instead of leaving it
+  // fire-and-forget. The native registry's per-host-session id is the backstop when the caller cannot await.
+  const teardown = host?.destroy() ?? Promise.resolve();
   host = null;
   registerKeyVault(null);
   reseed(new Uint8Array(32).map(() => 0)); // generator state replaced
-  return "ok";
+  return teardown.then(() => "ok");
 };

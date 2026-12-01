@@ -193,8 +193,11 @@ export class HostedCallPqcHandshake {
     return {
       mediaBaseKey: null,
       peerAttestationVerified: this.attestation,
-      async installMediaKey(providerId: string, keyIndex = 0) {
-        await ops.callMediaInstall({ handshakeId: id, providerId, keyIndex });
+      // SNT-012-01: the host creates the provider and installs the key; the realm only learns the public handle it may
+      // attach frame cryptors to. It cannot name a provider, so it cannot redirect this call's key to another one.
+      async installMediaKey(keyIndex = 0) {
+        const r = await ops.callMediaInstall({ handshakeId: id, keyIndex });
+        return r.providerId;
       },
       createRekeyer() {
         return {

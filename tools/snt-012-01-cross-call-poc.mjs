@@ -1,26 +1,45 @@
-// Focused proof for SNT-012-01: does a compromised React Native realm get another live call's confirmed media key
-// installed by naming that call's provider id?
+// Focused proof for SNT-012-01: can a compromised React Native realm get another live call's confirmed media key
+// installed into a provider that belongs to that other call?
 //
-// The native stand-in is deliberately PERMISSIVE at the boundary (it accepts a capability OR, as the pre-0.12 code
-// did, a bare provider id), so the only thing under test is the host library: the audited 45ee97a8 build vs the
-// corrected 0.12.0 build. Run the same script against both.
-import vm from "node:vm";
+// Run it against BOTH builds with `--module-dir`:
+//   * the rejected 0.12.0 candidate (audited `afa51bd`, package extracted from the immutable tarball), where the realm
+//     names the provider id and the answer is VULNERABLE, exit 1; and
+//   * the corrected build (`dist/`), where native creates and owns the provider and the answer is REFUSED, exit 0.
+//
+// `--module-dir` must be a directory containing `call/hosted.js`, `call/handshake.js`,
+// `experimental/secret-ops.js` and `host/sentient-secret-host.js` for the build under test. The vault stand-in is
+// deliberately PERMISSIVE at the native boundary (it honours a capability AND, as pre-0.12 native code did, a bare
+// provider id), so the only thing under test is the host library's ownership decision.
+//
+// Usage: node tools/snt-012-01-cross-call-poc.mjs [--module-dir <dir>]
 import { readFileSync } from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { resolve } from "node:path";
+import vm from "node:vm";
 import { randomBytes } from "node:crypto";
 import { ed25519, x25519 } from "@noble/curves/ed25519.js";
 import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
-import * as CH from "../dist/call/handshake.js";
-import * as SO from "../dist/experimental/secret-ops.js";
-import { HostedCallPqcHandshake } from "../dist/call/hosted.js";
 
-const BUNDLE = readFileSync(new URL("../dist/host/sentient-secret-host.js", import.meta.url), "utf8");
+const argv = process.argv.slice(2);
+const moduleDir = resolve(argv.includes("--module-dir") ? argv[argv.indexOf("--module-dir") + 1] : fileURLToPath(new URL("../dist", import.meta.url)));
+const load = (rel) => import(pathToFileURL(resolve(moduleDir, rel)).href);
+const CH = await load("call/handshake.js");
+const SO = await load("experimental/secret-ops.js");
+const { HostedCallPqcHandshake } = await load("call/hosted.js");
+const BUNDLE = readFileSync(resolve(moduleDir, "host/sentient-secret-host.js"), "utf8");
+/** The corrected contract creates providers natively; the audited one registers a caller-supplied provider id. */
+const CORRECTED = BUNDLE.includes("frameCreateProvider");
+
 const b64 = (u) => Buffer.from(u).toString("base64");
 const unb64 = (s) => new Uint8Array(Buffer.from(s, "base64"));
 const hex = (u) => Buffer.from(u).toString("hex");
+const PROVIDER_A = "0b8f2a52-4a8e-4c7b-9a51-2a4a1c9f3a01";
+const PROVIDER_B = "0b8f2a52-4a8e-4c7b-9a51-2a4a1c9f3a02";
 
-function vault2() {
+function permissiveVault() {
   const keys = new Map(), installed = [], reg = new Map(), byProv = new Map();
+  let nativeSeq = 0;
   const size = (k) => (k === "mlkem768" ? 64 : 32);
   const pub = (k, s) => k === "x25519" ? x25519.getPublicKey(s) : k === "ed25519" ? ed25519.getPublicKey(s) : k === "mldsa65" ? ml_dsa65.keygen(s).publicKey : ml_kem768.keygen(s).publicKey;
   const put = (k, s) => { const h = hex(randomBytes(16)); keys.set(h, { k, s: Uint8Array.from(s) }); return { handle: h, publicKey: b64(pub(k, s)) }; };
@@ -38,11 +57,24 @@ function vault2() {
         case "mlKemDecapsulate": return b64(ml_kem768.decapsulate(unb64(a[1]), ml_kem768.keygen(get(a[0]).s).secretKey));
         case "destroy": keys.delete(a[0]); return null;
         case "find": return null;
+        // The audited native registration path: the caller names the provider.
         case "frameRegisterProvider": {
           if (a[0] == null || byProv.has(a[0])) return null;
+          if (reg.size >= 16) return null;
           const c = `fprov:${hex(randomBytes(16))}`;
           reg.set(c, a[0]); byProv.set(a[0], c);
           return c;
+        }
+        // The corrected native creation path: native allocates the provider and owns it from birth.
+        case "frameCreateProvider": {
+          if (typeof a[0] !== "string" || !/^[0-9a-f]{16,64}$/.test(a[0])) return null;
+          if (typeof a[1] !== "string" || !a[1] || (a[2] !== "caller" && a[2] !== "callee")) return null;
+          if (reg.size >= 16) return null;
+          nativeSeq += 1;
+          const providerId = `native-${String(nativeSeq).padStart(8, "0")}`;
+          const c = `fprov:${hex(randomBytes(16))}`;
+          reg.set(c, providerId); byProv.set(providerId, c);
+          return { providerId, capability: c };
         }
         case "frameReleaseProvider": { const p = reg.get(a[0]); if (!p) return false; reg.delete(a[0]); byProv.delete(p); return true; }
         case "frameInstallKey": {
@@ -87,7 +119,7 @@ function identity({ vault, credentialId, userId }) {
   return { deviceKeyId: l.deviceKeyId, local: l, bundle: { id: l.deviceKeyId, user_id: userId, credential_id: credentialId, protocol_version: CH.CALL_PQC_PROTOCOL_VERSION, ed25519_public_key: b64(l.ed25519PublicKey), ml_dsa_public_key: b64(l.mlDsaPublicKey), is_active: true, attestation_verified: false } };
 }
 
-async function openCall(h, { callId, providerId, tag }) {
+async function openCall(h, { callId, tag }) {
   const callerId = identity({ credentialId: `${tag}-c`, userId: "alice" });
   const calleeId = identity({ vault: h.vault, credentialId: `${tag}-e`, userId: "bob" });
   const hosted = new HostedCallPqcHandshake({ ops: h.ops, role: "callee", callId, callerUserId: "alice", calleeUserId: "bob", localIdentity: calleeId.local, getPeerBundle: async (id) => (id === callerId.deviceKeyId ? callerId.bundle : null), expectPeer: (b) => b.user_id === "alice", localDtlsFingerprints: () => ["sha-256:AA"] });
@@ -97,29 +129,63 @@ async function openCall(h, { callId, providerId, tag }) {
   const confirm = await direct.handleAcceptBuildConfirm(accept);
   const confirmed = await hosted.handleConfirmBuildConfirmed(confirm);
   await direct.handleConfirmed(confirmed);
-  return { hosted, grant: hosted.getResult(), directGrant: direct.getResult(), providerId };
+  return { hosted, grant: hosted.getResult(), directGrant: direct.getResult() };
 }
 
-const h = host(vault2());
-const A = await openCall(h, { callId: "call-a", providerId: "0b8f2a52-4a8e-4c7b-9a51-2a4a1c9f3a01", tag: "a" });
-const B = await openCall(h, { callId: "call-b", providerId: "0b8f2a52-4a8e-4c7b-9a51-2a4a1c9f3a02", tag: "b" });
-await A.grant.installMediaKey(A.providerId); // call A installs its own key
-const keyOfA = h.vault.installed.at(-1).key;
+const h = host(permissiveVault());
+const A = await openCall(h, { callId: "call-a", tag: "a" });
+const B = await openCall(h, { callId: "call-b", tag: "b" });
+const attempt = async (label, fn) => {
+  try {
+    const value = await fn();
+    return { label, ok: true, value };
+  } catch (e) {
+    return { label, ok: false, code: e?.code || e?.message };
+  }
+};
 
-// The attack: call B's confirmed key, aimed at call A's live provider id.
-let outcome;
-try {
-  await B.grant.installMediaKey(A.providerId);
-  outcome = "ACCEPTED";
-} catch (e) {
-  outcome = `REFUSED (${e.code || e.message})`;
-}
-const after = h.vault.installed.at(-1);
 const bKey = hex(B.directGrant.mediaBaseKey);
-if (outcome === "ACCEPTED" && after.providerId === A.providerId && after.key === bKey) {
-  console.log(`RESULT: VULNERABLE — call B's media key (${after.key.slice(0, 16)}…) was installed into call A's live provider ${after.providerId}`);
-  process.exitCode = 1;
+const aKey = hex(A.directGrant.mediaBaseKey);
+
+if (CORRECTED) {
+  // Attacker-first, exactly as in the audited defect: call B acts before call A installs.
+  const providerB = await B.grant.installMediaKey();
+  const providerA = await A.grant.installMediaKey();
+  // The strongest realm-side attempt that still exists: pass a provider id into the host install path.
+  const aimed = await attempt("call B passes call A's provider id into the install path", () => B.grant.installMediaKey(providerA));
+  const installedIn = (p) => h.vault.installed.filter((x) => x.providerId === p);
+  const inA = installedIn(providerA);
+  const inB = installedIn(providerB);
+  const registerOpGone = !BUNDLE.includes("frameRegisterProvider");
+  const seized = inA.some((x) => x.key === bKey) || inB.some((x) => x.key !== bKey);
+  console.log(`  native provider for call A: ${providerA} (${inA.length} key)`);
+  console.log(`  native provider for call B: ${providerB} (${inB.length} key), distinct: ${providerA !== providerB}`);
+  console.log(`  ${aimed.ok ? "returned " : "refused  "}${aimed.label}${aimed.ok ? ` -> ${JSON.stringify(aimed.value)} (the same provider B already owns; it cannot nominate A's)` : ` (${aimed.code})`}`);
+  console.log(`  host bundle still exposes frameRegisterProvider: ${!registerOpGone}`);
+  if (seized || !registerOpGone) {
+    console.log(`RESULT: VULNERABLE (corrected build) — call B's key reached a provider it does not own`);
+    process.exitCode = 1;
+  } else {
+    console.log(`RESULT: REFUSED — call B's key (${bKey.slice(0, 16)}…) exists only in the provider native created for call B; call A's provider holds only call A's key (${aKey.slice(0, 16)}…); the ownership registration entry point no longer exists`);
+    process.exitCode = 0;
+  }
 } else {
-  console.log(`RESULT: REFUSED — ${outcome}; call A's provider still holds only call A's key (${keyOfA.slice(0, 16)}…), call B's key never left its own session`);
-  process.exitCode = 0;
+  // Audited contract: the React Native realm creates the providers and decides which belongs to which call.
+  // Attacker-first - call B claims call A's provider BEFORE call A does anything.
+  const seize = await attempt("call B registers call A's provider id for itself", () => B.grant.installMediaKey(PROVIDER_A));
+  const afterSeize = h.vault.installed.at(-1);
+  const rightful = await attempt("call A then registers its own provider id", () => A.grant.installMediaKey(PROVIDER_A));
+  const afterRightful = h.vault.installed.at(-1);
+  console.log(`  ${seize.ok ? "accepted" : "refused "}  ${seize.label}${seize.ok ? "" : ` (${seize.code})`}`);
+  console.log(`  ${rightful.ok ? "accepted" : "refused "}  ${rightful.label}${rightful.ok ? "" : ` (${rightful.code})`}`);
+  if (afterSeize && afterSeize.providerId === PROVIDER_A && afterSeize.key === bKey) {
+    console.log(`RESULT: VULNERABLE — call B's media key (${bKey.slice(0, 16)}…) was installed into the provider call A created for its own media (${PROVIDER_A}); call A's own key (${aKey.slice(0, 16)}…) cannot be installed there${rightful.ok ? "" : ` (${rightful.code})`}, so the rightful call is locked out of its own provider`);
+    process.exitCode = 1;
+  } else if (afterRightful && afterRightful.providerId === PROVIDER_A && afterRightful.key === bKey) {
+    console.log(`RESULT: VULNERABLE — call A's provider ${PROVIDER_A} holds call B's key (${bKey.slice(0, 16)}…)`);
+    process.exitCode = 1;
+  } else {
+    console.log(`RESULT: REFUSED — call A's provider still holds only call A's key (${aKey.slice(0, 16)}…)`);
+    process.exitCode = 0;
+  }
 }

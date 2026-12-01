@@ -476,8 +476,12 @@ export type CallPqcHandshakeResult = {
    */
   mediaBaseKey: Uint8Array | null;
   peerAttestationVerified: boolean;
-  /** Hosted handshakes only: install the host-held media key into the native frame key provider. */
-  installMediaKey?(providerId: string, keyIndex?: number): Promise<void>;
+  /**
+   * Hosted handshakes only: have the host create this call's native frame key provider (ownership is recorded by the
+   * native registry at creation, SNT-012-01) and install the host-held media key into it. Returns the PUBLIC provider
+   * id the realm may attach frame cryptors to. The realm never selects a provider and never receives key material.
+   */
+  installMediaKey?(keyIndex?: number): Promise<string>;
   /** Hosted handshakes only: authenticated rekeying whose keys never leave the host. */
   createRekeyer?(): CallRekeyDriver;
 };

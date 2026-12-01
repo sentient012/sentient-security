@@ -1,14 +1,18 @@
-// 0.12.0 SNT-012-01: the native frame provider is bound to the call session that owns the media key.
+// 0.12.0 SNT-012-01: the native frame provider is created by native code FOR the call, and ownership is recorded at
+// that moment.
 //
 // These tests exercise the corrected authorization logic itself, not a permissive mock: the real host bundle runs in
 // its own realm, the real `directSecretOps` call-media state machine decides, and the native stand-in implements the
-// same provider registry the Kotlin (`SentientKeyVaultModule.opFrameRegisterProvider`) and Swift
-// (`SentientKeyVaultModule.opFrameRegisterProvider`) modules implement - a capability minted natively, bound to a
-// provider id plus the host's callId and role, one live provider per call, released on teardown.
+// same provider registry the Kotlin (`SentientKeyVaultModule.opFrameCreateProvider`) and Swift
+// (`SentientKeyVaultModule.opFrameCreateProvider`) modules implement - native ALLOCATES the provider, mints a
+// capability bound to it plus the host's own callId and role in the same critical section, and installs by capability
+// only. There is no operation that binds an existing (React Native-created) provider id.
 //
-// The original vulnerability (react-native realm supplies a syntactically valid providerId and the host installs the
-// confirmed media key into whatever provider that id names) fails every test in the "cross-call" and "stale
-// capability" groups: with the pre-0.12 code those provider ids would simply be accepted.
+// The suite keeps the original twenty scenarios and adds the two the previous round missed:
+//   * attacker-first ordering - the second call claims the first call's provider BEFORE the rightful call registers or
+//     installs it (Codex's confused-deputy case, which rightful-first could not reach), and
+//   * an exact isolated reproduction of the audited vulnerable baseline (`afa51bd`), which shows the attack succeeding
+//     against the old contract and the corrected contract refusing it before any key is installed.
 import test from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
@@ -26,15 +30,26 @@ const BUNDLE = readFileSync(new URL("../dist/host/sentient-secret-host.js", impo
 const b64 = (u) => Buffer.from(u).toString("base64");
 const unb64 = (s) => new Uint8Array(Buffer.from(s, "base64"));
 const hex = (u) => Buffer.from(u).toString("hex");
+/** A provider id the React Native realm could create for itself (native key-provider ids look like this). */
 const PROVIDER = (n) => `0b8f2a52-4a8e-4c7b-9a51-2a4a1c9f3a${String(n).padStart(2, "0")}`;
 
-/** Native stand-in: the real provider registry semantics (capability minted here, provider id resolved here). */
+/**
+ * Native stand-in for the CORRECTED contract (0.12.0 SNT-012-01): `frameCreateProvider(hostSession, callId, role)`
+ * allocates the provider itself and records ownership at creation; `frameInstallKey(capability, index, key)` resolves
+ * the provider id OUT OF THE REGISTRY. Mirrors `opFrameCreateProvider` / `opFrameInstallKey` /
+ * `opFrameReleaseProvider` on both platforms, including the host-session purge and the bounded registry.
+ */
 function syncNativeVault({ rejectFrameInstall = false, noRegistry = false, registryCap = 16 } = {}) {
   const keys = new Map();
   const labels = new Map();
   const installed = [];
   const frameRegistry = new Map();
   const frameCapabilityOfProvider = new Map();
+  // Providers the React Native realm created for itself through the WebRTC bridge. Native never gives these a key.
+  const realmProviders = new Set();
+  // Mutable so a test can model a bridge that starts refusing and then recovers (the safe-retry case).
+  const state = { rejectFrameInstall };
+  let nativeProviderSeq = 0;
   const size = (kind) => (kind === "mlkem768" ? 64 : 32);
   const pub = (kind, secret) =>
     kind === "x25519" ? x25519.getPublicKey(secret)
@@ -56,6 +71,15 @@ function syncNativeVault({ rejectFrameInstall = false, noRegistry = false, regis
     installed,
     frameRegistry,
     frameCapabilityOfProvider,
+    realmProviders,
+    /** What the React Native realm can do on its own: create a provider that belongs to no call. */
+    createRealmProvider(providerId) {
+      realmProviders.add(providerId);
+      return providerId;
+    },
+    setRejectInstall(value) {
+      state.rejectFrameInstall = !!value;
+    },
     call(op, args) {
       switch (op) {
         case "info": return { name: "test-sync", storage: "os-protected", nativeAlgorithms: ["x25519", "ed25519", "mldsa65", "mlkem768"] };
@@ -67,17 +91,25 @@ function syncNativeVault({ rejectFrameInstall = false, noRegistry = false, regis
         case "mlKemDecapsulate": return b64(ml_kem768.decapsulate(unb64(args[1]), ml_kem768.keygen(get(args[0]).secret).secretKey));
         case "destroy": keys.delete(args[0]); for (const [l, h] of labels) if (h === args[0]) labels.delete(l); return null;
         case "find": return labels.get(args[0]) ?? null;
-        case "frameRegisterProvider": {
+        case "frameCreateProvider": {
           if (noRegistry) throw Object.assign(new Error("op"), { code: "vault_op" });
-          const [providerId, callId, role] = args;
-          if (typeof providerId !== "string" || !/^[A-Za-z0-9-]{8,64}$/.test(providerId)) return null;
+          const [hostSession, callId, role] = args;
+          if (typeof hostSession !== "string" || !/^[0-9a-f]{16,64}$/.test(hostSession)) return null;
           if (typeof callId !== "string" || !callId || callId.length > 128) return null;
           if (role !== "caller" && role !== "callee") return null;
-          if (frameRegistry.size >= registryCap || frameCapabilityOfProvider.has(providerId)) return null;
+          if (frameRegistry.size >= registryCap) return null;
+          // A new host instance owns the registry: anything minted by an earlier one is no longer an authorization.
+          for (const [capability, entry] of [...frameRegistry.entries()]) {
+            if (entry.hostSession === hostSession) continue;
+            frameRegistry.delete(capability);
+            if (frameCapabilityOfProvider.get(entry.providerId) === capability) frameCapabilityOfProvider.delete(entry.providerId);
+          }
+          nativeProviderSeq += 1;
+          const providerId = `native-${String(nativeProviderSeq).padStart(8, "0")}`;
           const capability = `fprov:${Buffer.from(randomBytes(16)).toString("hex")}`;
-          frameRegistry.set(capability, { providerId, callId, role });
+          frameRegistry.set(capability, { providerId, callId, role, hostSession });
           frameCapabilityOfProvider.set(providerId, capability);
-          return capability;
+          return { providerId, capability };
         }
         case "frameReleaseProvider": {
           const entry = frameRegistry.get(args[0]);
@@ -87,7 +119,7 @@ function syncNativeVault({ rejectFrameInstall = false, noRegistry = false, regis
           return true;
         }
         case "frameInstallKey": {
-          if (rejectFrameInstall) throw Object.assign(new Error("bridge"), { code: "bridge_unavailable" });
+          if (state.rejectFrameInstall) throw Object.assign(new Error("bridge"), { code: "bridge_unavailable" });
           const entry = frameRegistry.get(args[0]);
           const key = unb64(args[2]);
           if (!entry || !Number.isInteger(args[1]) || args[1] < 0 || args[1] > 15 || key.length !== 32) return false;
@@ -199,8 +231,8 @@ async function runHandshake({ caller, callee }) {
   return { hello, accept, confirm, confirmed };
 }
 
-/** A complete, confirmed hosted call against a direct peer. */
-async function openCall(host, { callId, providerId, vaultSide = "callee", credential = callId }) {
+/** A complete, confirmed hosted call against a direct peer. Neither side names a provider. */
+async function openCall(host, { callId, vaultSide = "callee", credential = callId }) {
   const callerId = vaultSide === "caller" ? identity({ vault: host.vault, credentialId: `${credential}-c`, userId: "alice" }) : identity({ credentialId: `${credential}-c`, userId: "alice" });
   const calleeId = vaultSide === "callee" ? identity({ vault: host.vault, credentialId: `${credential}-e`, userId: "bob" }) : identity({ credentialId: `${credential}-e`, userId: "bob" });
   const hostedSide = vaultSide;
@@ -210,7 +242,7 @@ async function openCall(host, { callId, providerId, vaultSide = "callee", creden
   await runHandshake({ caller: hostedSide === "caller" ? hosted : directSide.caller, callee: hostedSide === "caller" ? directSide.callee : hosted });
   const grant = hosted.getResult();
   const directGrant = direct.getResult();
-  return { hosted, grant, directGrant, providerId };
+  return { hosted, grant, directGrant };
 }
 
 const rejects = async (p, code) => {
@@ -225,53 +257,61 @@ const rejects = async (p, code) => {
   return error;
 };
 
-/* 1 — two simultaneous calls hold two distinct, independent capabilities */
-test("two live calls register two distinct native capabilities bound to their own call ids", async () => {
+/** Keys installed into one provider id. */
+const keysIn = (vault, providerId) => vault.installed.filter((x) => x.providerId === providerId);
+
+/* 1 - two simultaneous calls hold two distinct, independent capabilities and two native providers */
+test("two live calls get two distinct native capabilities bound to their own call ids", async () => {
   const host = nativeHost();
-  const a = await openCall(host, { callId: "call-a", providerId: PROVIDER(1), vaultSide: "callee", credential: "a" });
-  const b = await openCall(host, { callId: "call-b", providerId: PROVIDER(2), vaultSide: "callee", credential: "b" });
-  await a.grant.installMediaKey(PROVIDER(1));
-  await b.grant.installMediaKey(PROVIDER(2));
+  const a = await openCall(host, { callId: "call-a", vaultSide: "callee", credential: "a" });
+  const b = await openCall(host, { callId: "call-b", vaultSide: "callee", credential: "b" });
+  const providerA = await a.grant.installMediaKey();
+  const providerB = await b.grant.installMediaKey();
+  assert.notEqual(providerA, providerB, "each call has its own native provider");
   const live = [...host.vault.frameRegistry.values()];
   assert.equal(live.length, 2, "both providers are registered");
-  assert.deepEqual(live.map((x) => x.providerId).sort(), [PROVIDER(1), PROVIDER(2)].sort());
+  assert.deepEqual(live.map((x) => x.providerId).sort(), [providerA, providerB].sort());
   assert.deepEqual(live.map((x) => x.callId).sort(), ["call-a", "call-b"]);
   assert.equal(new Set([...host.vault.frameRegistry.keys()]).size, 2, "capabilities are distinct");
-  assert.deepEqual(host.vault.installed.map((x) => x.providerId).sort(), [PROVIDER(1), PROVIDER(2)].sort());
+  assert.equal(keysIn(host.vault, providerA).length, 1);
+  assert.equal(keysIn(host.vault, providerB).length, 1);
   await a.hosted.dispose();
   await b.hosted.dispose();
 });
 
-/* 2 — cross-call provider substitution (the original SNT-012-01 attack) */
-test("a confirmed call's key cannot be installed into another call's live provider", async () => {
+/* 2 - cross-call provider substitution (the original SNT-012-01 attack, rightful-first ordering) */
+test("a confirmed call's key cannot be installed into another call's provider", async () => {
   const host = nativeHost();
-  const a = await openCall(host, { callId: "x-call-a", providerId: PROVIDER(11), vaultSide: "callee", credential: "xa" });
-  const b = await openCall(host, { callId: "x-call-b", providerId: PROVIDER(12), vaultSide: "callee", credential: "xb" });
-  await a.grant.installMediaKey(PROVIDER(11));
-  // Call B is handed call A's provider id (what a compromised React Native realm would do).
-  const error = await rejects(b.grant.installMediaKey(PROVIDER(11)), "call_media_provider_bound");
-  assert.match(error.message, /another open call/i);
-  assert.deepEqual(host.vault.installed.map((x) => x.providerId), [PROVIDER(11)], "no key reached call B's provider");
+  const a = await openCall(host, { callId: "x-call-a", vaultSide: "callee", credential: "xa" });
+  const b = await openCall(host, { callId: "x-call-b", vaultSide: "callee", credential: "xb" });
+  const providerA = await a.grant.installMediaKey();
+  // The realm has no parameter to redirect call B: install takes no provider id, so this is the strongest thing a
+  // compromised realm can do - ask B for its key.
+  const providerB = await b.grant.installMediaKey();
+  assert.notEqual(providerB, providerA, "call B never received call A's provider");
+  assert.deepEqual(host.vault.installed.map((x) => x.providerId), [providerA, providerB]);
+  assert.notEqual(keysIn(host.vault, providerA)[0].key, keysIn(host.vault, providerB)[0].key, "each provider holds only its own call's key");
   await a.hosted.dispose();
   await b.hosted.dispose();
 });
 
-/* 3 — role substitution: the registry records the host's own role and install takes no role argument */
+/* 3 - role substitution: the capability records the host's own role and install takes no role argument */
 test("the capability is bound to the call role; a role is not a caller-supplied install parameter", async () => {
   const host = nativeHost();
-  const asCaller = await openCall(host, { callId: "role-call", providerId: PROVIDER(3), vaultSide: "caller", credential: "rc" });
-  await asCaller.grant.installMediaKey(PROVIDER(3));
+  const asCaller = await openCall(host, { callId: "role-call", vaultSide: "caller", credential: "rc" });
+  const providerId = await asCaller.grant.installMediaKey();
   const entry = [...host.vault.frameRegistry.values()][0];
   assert.equal(entry.role, "caller", "the binding records the hosted session's real role");
   assert.equal(entry.callId, "role-call");
+  assert.equal(entry.providerId, providerId);
   // frameInstallKey accepts a capability only: a provider id (or any other string) authorizes nothing.
-  assert.equal(host.vault.call("frameInstallKey", [PROVIDER(3), 0, b64(randomBytes(32))]), false);
+  assert.equal(host.vault.call("frameInstallKey", [providerId, 0, b64(randomBytes(32))]), false);
   assert.equal(host.vault.call("frameInstallKey", ["caller", 0, b64(randomBytes(32))]), false);
-  assert.equal(host.vault.call("frameRegisterProvider", [PROVIDER(4), "role-call", "chair"]), null, "unknown roles are refused at registration");
+  assert.equal(host.vault.call("frameCreateProvider", ["0".repeat(32), "role-call", "chair"]), null, "unknown roles are refused at creation");
   await asCaller.hosted.dispose();
 });
 
-/* 4 — unknown capability */
+/* 4 - unknown capability */
 test("an unknown capability installs nothing", async () => {
   const host = nativeHost();
   const unknown = `fprov:${Buffer.from(randomBytes(16)).toString("hex")}`;
@@ -280,30 +320,31 @@ test("an unknown capability installs nothing", async () => {
   assert.equal(host.vault.installed.length, 0);
 });
 
-/* 5 — stale capability (released, provider id reused by a later call) */
-test("a capability released with its call cannot install for the call that reused the provider id", async () => {
+/* 5 - stale capability (released with its call) */
+test("a capability released with its call can never install again, and the next call gets its own provider", async () => {
   const host = nativeHost();
-  const first = await openCall(host, { callId: "stale-1", providerId: PROVIDER(5), vaultSide: "callee", credential: "s1" });
-  await first.grant.installMediaKey(PROVIDER(5));
-  const staleCapability = host.vault.frameCapabilityOfProvider.get(PROVIDER(5));
+  const first = await openCall(host, { callId: "stale-1", vaultSide: "callee", credential: "s1" });
+  const providerA = await first.grant.installMediaKey();
+  const staleCapability = host.vault.frameCapabilityOfProvider.get(providerA);
   await first.hosted.dispose();
   assert.equal(host.vault.frameRegistry.has(staleCapability), false, "teardown removed the capability");
   assert.equal(host.vault.call("frameInstallKey", [staleCapability, 1, b64(randomBytes(32))]), false, "the stale capability is refused");
 
-  const second = await openCall(host, { callId: "stale-2", providerId: PROVIDER(5), vaultSide: "callee", credential: "s2" });
-  await second.grant.installMediaKey(PROVIDER(5));
-  const fresh = host.vault.frameCapabilityOfProvider.get(PROVIDER(5));
-  assert.notEqual(fresh, staleCapability, "the reused provider id gets a new capability");
+  const second = await openCall(host, { callId: "stale-2", vaultSide: "callee", credential: "s2" });
+  const providerB = await second.grant.installMediaKey();
+  assert.notEqual(providerB, providerA, "a later call gets a new native provider, never the released one");
+  const fresh = host.vault.frameCapabilityOfProvider.get(providerB);
+  assert.notEqual(fresh, staleCapability, "the new provider has its own capability");
   assert.equal(host.vault.call("frameInstallKey", [staleCapability, 1, b64(randomBytes(32))]), false, "the old capability still refuses");
   await second.hosted.dispose();
 });
 
-/* 6 — destroyed provider capability (invalidated directly, as native destruction does) */
+/* 6 - destroyed provider capability (invalidated directly, as native destruction does) */
 test("a destroyed capability cannot install, even while the call is still open", async () => {
   const host = nativeHost();
-  const call = await openCall(host, { callId: "destroy-call", providerId: PROVIDER(6), vaultSide: "callee", credential: "d6" });
-  await call.grant.installMediaKey(PROVIDER(6));
-  const capability = host.vault.frameCapabilityOfProvider.get(PROVIDER(6));
+  const call = await openCall(host, { callId: "destroy-call", vaultSide: "callee", credential: "d6" });
+  const providerId = await call.grant.installMediaKey();
+  const capability = host.vault.frameCapabilityOfProvider.get(providerId);
   assert.equal(host.vault.call("frameReleaseProvider", [capability]), true);
   assert.equal(host.vault.call("frameInstallKey", [capability, 1, b64(randomBytes(32))]), false);
   const installedBefore = host.vault.installed.length;
@@ -321,66 +362,77 @@ test("a destroyed capability cannot install, even while the call is still open",
   await call.hosted.dispose();
 });
 
-/* 7 — capability reuse following call termination */
+/* 7 - capability reuse following call termination */
 test("capability reuse after call termination is refused and the registry entry is gone", async () => {
   const host = nativeHost();
-  const call = await openCall(host, { callId: "term-call", providerId: PROVIDER(7), vaultSide: "callee", credential: "t7" });
-  await call.grant.installMediaKey(PROVIDER(7));
-  const capability = host.vault.frameCapabilityOfProvider.get(PROVIDER(7));
+  const call = await openCall(host, { callId: "term-call", vaultSide: "callee", credential: "t7" });
+  const providerId = await call.grant.installMediaKey();
+  const capability = host.vault.frameCapabilityOfProvider.get(providerId);
   await call.hosted.dispose();
   assert.equal(host.vault.frameRegistry.size, 0);
   assert.equal(host.vault.call("frameInstallKey", [capability, 0, b64(randomBytes(32))]), false);
 });
 
-/* 8 — capability reuse after a host restart */
-test("a restarted host has no session for an old handshake id, so old authorization cannot be replayed", async () => {
+/* 8 - capability reuse after a host restart */
+test("a restarted host has no session for an old handshake id, and its providers are not reused", async () => {
   const vault = syncNativeVault();
   const before = nativeHost({ vault });
-  const call = await openCall(before, { callId: "restart-call", providerId: PROVIDER(8), vaultSide: "callee", credential: "r8" });
-  await call.grant.installMediaKey(PROVIDER(8));
-  before.ctx.__sentientHostDestroy();
+  const call = await openCall(before, { callId: "restart-call", vaultSide: "callee", credential: "r8" });
+  const providerId = await call.grant.installMediaKey();
+  const oldCapability = vault.frameCapabilityOfProvider.get(providerId);
+  await before.ctx.__sentientHostDestroy();
 
   const after = nativeHost({ vault });
   // Same native registry survives (the module outlives an isolate restart), but the host knows no such session.
-  const replay = JSON.parse(await after.ctx.__sentientHostCall(JSON.stringify({ op: "callMediaInstall", args: [{ handshakeId: "0".repeat(32), providerId: PROVIDER(8) }] })));
+  const replay = JSON.parse(await after.ctx.__sentientHostCall(JSON.stringify({ op: "callMediaInstall", args: [{ handshakeId: "0".repeat(32) }] })));
   assert.equal(replay.ok, false);
   assert.equal(replay.code, "call_media_unknown", "an unknown session cannot install");
   const replayEnd = JSON.parse(await after.ctx.__sentientHostCall(JSON.stringify({ op: "callMediaEnd", args: [{ handshakeId: "0".repeat(32) }] })));
   assert.equal(replayEnd.code, "call_media_unknown");
+
+  // A NEW host instance's first create purges the earlier instance's authorizations, so even an interrupted teardown
+  // cannot leave a reusable capability behind.
+  const fresh = await openCall(after, { callId: "restart-call-2", vaultSide: "callee", credential: "r8b" });
+  const freshProvider = await fresh.grant.installMediaKey();
+  assert.equal(vault.frameRegistry.has(oldCapability), false, "the pre-restart capability was purged natively");
+  assert.equal(vault.call("frameInstallKey", [oldCapability, 0, b64(randomBytes(32))]), false, "and it installs nothing");
+  assert.equal(keysIn(vault, providerId).length, 1, "the old provider never received another key");
+  assert.ok(keysIn(vault, freshProvider).length >= 1);
+  await fresh.hosted.dispose();
 });
 
-/* 9 — unauthorized provider rebinding */
-test("a live provider id cannot be rebound to a second call", async () => {
+/* 9 - unauthorized provider rebinding (there is no such operation any more) */
+test("a live provider cannot be rebound to a second call: the registration entry point no longer exists", async () => {
   const host = nativeHost();
-  const a = await openCall(host, { callId: "bind-a", providerId: PROVIDER(9), vaultSide: "callee", credential: "b9a" });
-  await a.grant.installMediaKey(PROVIDER(9));
-  // Native refuses the rebind outright...
-  assert.equal(host.vault.call("frameRegisterProvider", [PROVIDER(9), "bind-b", "callee"]), null);
-  // ...and the host refuses to install it into another call.
-  const b = await openCall(host, { callId: "bind-b", providerId: PROVIDER(9), vaultSide: "callee", credential: "b9b" });
-  await rejects(b.grant.installMediaKey(PROVIDER(9)), "call_media_provider_bound");
-  // A second provider id on an already-installed call is refused too.
-  await rejects(a.grant.installMediaKey(PROVIDER(10)), "call_media_provider_bound");
+  const a = await openCall(host, { callId: "bind-a", vaultSide: "callee", credential: "b9a" });
+  const providerA = await a.grant.installMediaKey();
+  // The audited contract's vulnerable op is gone: nothing accepts a provider id as ownership.
+  assert.throws(() => host.vault.call("frameRegisterProvider", [providerA, "bind-b", "callee"]), /vault_op|op/);
+  const b = await openCall(host, { callId: "bind-b", vaultSide: "callee", credential: "b9b" });
+  const providerB = await b.grant.installMediaKey();
+  assert.notEqual(providerA, providerB, "call B got its own provider");
+  assert.equal(keysIn(host.vault, providerA).length, 1, "call A's provider was not reused");
   await a.hosted.dispose();
   await b.hosted.dispose();
 });
 
-/* 10 — wrong handshake installation */
-test("a provider registered by one call cannot be installed through another call's handshake", async () => {
+/* 10 - wrong handshake installation */
+test("a provider created for one call cannot be installed through another call's handshake", async () => {
   const host = nativeHost();
-  const a = await openCall(host, { callId: "hs-a", providerId: PROVIDER(13), vaultSide: "callee", credential: "ha" });
-  const b = await openCall(host, { callId: "hs-b", providerId: PROVIDER(14), vaultSide: "caller", credential: "hb" });
-  await a.grant.installMediaKey(PROVIDER(13));
-  await rejects(b.grant.installMediaKey(PROVIDER(13)), "call_media_provider_bound");
+  const a = await openCall(host, { callId: "hs-a", vaultSide: "callee", credential: "ha" });
+  const b = await openCall(host, { callId: "hs-b", vaultSide: "caller", credential: "hb" });
+  const providerA = await a.grant.installMediaKey();
+  await b.grant.installMediaKey();
   // The raw wire op for an unknown handshake fails closed as well.
-  const raw = JSON.parse(await host.ctx.__sentientHostCall(JSON.stringify({ op: "callMediaInstall", args: [{ handshakeId: "f".repeat(32), providerId: PROVIDER(13) }] })));
+  const raw = JSON.parse(await host.ctx.__sentientHostCall(JSON.stringify({ op: "callMediaInstall", args: [{ handshakeId: "f".repeat(32) }] })));
   assert.equal(raw.ok, false);
   assert.equal(raw.code, "call_media_unknown");
+  assert.equal(keysIn(host.vault, providerA).length, 1, "call A's provider holds exactly one key");
   await a.hosted.dispose();
   await b.hosted.dispose();
 });
 
-/* 11 — installation before handshake confirmation */
+/* 11 - installation before handshake confirmation */
 test("install before the handshake produced a confirmed media key is refused", async () => {
   const host = nativeHost();
   const callerId = identity({ credentialId: "pre-c", userId: "alice" });
@@ -390,48 +442,52 @@ test("install before the handshake produced a confirmed media key is refused", a
   const hello = await direct.buildHello();
   await hosted.handleHelloBuildAccept(hello); // callee has no media key yet
   assert.equal(hosted.getResult(), null, "no grant before confirmation");
-  const raw = JSON.parse(await host.ctx.__sentientHostCall(JSON.stringify({ op: "callMediaInstall", args: [{ handshakeId: "a".repeat(32), providerId: PROVIDER(15) }] })));
+  const raw = JSON.parse(await host.ctx.__sentientHostCall(JSON.stringify({ op: "callMediaInstall", args: [{ handshakeId: "a".repeat(32) }] })));
   assert.equal(raw.ok, false);
   assert.equal(raw.code, "call_media_unknown");
   assert.equal(host.vault.installed.length, 0);
   await hosted.dispose();
 });
 
-/* 12 — concurrent installation requests */
-test("concurrent install requests on one call install exactly one provider", async () => {
+/* 12 - concurrent installation requests: one provider, one binding, no cross-call leakage */
+test("concurrent install requests on one call resolve to exactly one native provider", async () => {
   const host = nativeHost();
-  const call = await openCall(host, { callId: "race-call", providerId: PROVIDER(16), vaultSide: "callee", credential: "race" });
+  const call = await openCall(host, { callId: "race-call", vaultSide: "callee", credential: "race" });
   const results = await Promise.allSettled([
-    call.grant.installMediaKey(PROVIDER(1)),
-    call.grant.installMediaKey(PROVIDER(2)),
-    call.grant.installMediaKey(PROVIDER(3)),
+    call.grant.installMediaKey(),
+    call.grant.installMediaKey(),
+    call.grant.installMediaKey(),
   ]);
   const ok = results.filter((r) => r.status === "fulfilled");
-  const failed = results.filter((r) => r.status === "rejected");
-  assert.equal(ok.length, 1, "exactly one install wins");
-  assert.equal(failed.length, 2, "the others are refused, never silently applied");
-  for (const f of failed) assert.match(String(f.reason?.code || ""), /call_media_provider_bound|call_media_install_busy/);
+  assert.ok(ok.length >= 1, "at least one request completes");
+  for (const r of ok) assert.equal(r.value, ok[0].value, "every completion names the same provider");
+  for (const r of results.filter((x) => x.status === "rejected")) {
+    assert.match(String(r.reason?.code || ""), /call_media_install_busy/, "a request that loses the race is refused, never silently applied");
+  }
   assert.equal(new Set(host.vault.installed.map((x) => x.providerId)).size, 1, "only one provider received a key");
+  assert.equal(host.vault.frameRegistry.size, 1, "only one provider was created");
   await call.hosted.dispose();
 });
 
-/* 13 — provider replacement and lifecycle invalidation */
-test("a call's provider cannot be replaced in place; only a new call may use a new provider", async () => {
+/* 13 - provider replacement */
+test("a call's provider cannot be replaced in place; only a new call gets a new provider", async () => {
   const host = nativeHost();
-  const call = await openCall(host, { callId: "replace-call", providerId: PROVIDER(17), vaultSide: "callee", credential: "rep" });
-  await call.grant.installMediaKey(PROVIDER(17));
-  await rejects(call.grant.installMediaKey(PROVIDER(18)), "call_media_provider_bound");
-  assert.equal(host.vault.frameCapabilityOfProvider.has(PROVIDER(18)), false, "the replacement was never registered");
+  const call = await openCall(host, { callId: "replace-call", vaultSide: "callee", credential: "rep" });
+  const providerId = await call.grant.installMediaKey();
+  // A repeat is a retry of the SAME provider, never a replacement.
+  assert.equal(await call.grant.installMediaKey(1), providerId, "a retry returns the same native provider");
+  assert.equal(host.vault.frameRegistry.size, 1, "no second provider was created");
+  assert.deepEqual(host.vault.installed.map((x) => x.providerId), [providerId, providerId], "both keys went to the same provider");
   await call.hosted.dispose();
-  assert.equal(host.vault.frameByProvider === undefined || host.vault.frameRegistry.size === 0, true);
+  assert.equal(host.vault.frameRegistry.size, 0);
 });
 
-/* 14 — rekeying with the correct provider preserves the binding */
+/* 14 - rekeying with the correct provider preserves the binding */
 test("rekeying installs the next epoch key through the same capability and provider", async () => {
   const host = nativeHost();
-  const call = await openCall(host, { callId: "rekey-call", providerId: PROVIDER(19), vaultSide: "callee", credential: "rk" });
-  await call.grant.installMediaKey(PROVIDER(19));
-  const capability = host.vault.frameCapabilityOfProvider.get(PROVIDER(19));
+  const call = await openCall(host, { callId: "rekey-call", vaultSide: "callee", credential: "rk" });
+  const providerId = await call.grant.installMediaKey();
+  const capability = host.vault.frameCapabilityOfProvider.get(providerId);
   const before = host.vault.installed.length;
   let t = Date.now();
   const callerRekeyer = new RK.CallRekeyer({ callId: "rekey-call", role: "caller", baseKey: call.directGrant.mediaBaseKey, target: { installKey: async () => {}, useSendIndex: async () => {}, dropKey: async () => {} }, now: () => t });
@@ -442,19 +498,19 @@ test("rekeying installs the next epoch key through the same capability and provi
   assert.ok(await rekeyer.handle(offer), "the hosted side accepts it");
   assert.ok(host.vault.installed.length > before, "the rekey key was installed natively");
   const added = host.vault.installed.slice(before);
-  assert.ok(added.every((x) => x.providerId === PROVIDER(19)), "every rekey key stayed on the bound provider");
+  assert.ok(added.every((x) => x.providerId === providerId), "every rekey key stayed on the bound provider");
   assert.ok(added.some((x) => x.keyIndex > 0), "the rekey used the next key index");
-  assert.equal(host.vault.frameCapabilityOfProvider.get(PROVIDER(19)), capability, "the capability is unchanged by rekeying");
+  assert.equal(host.vault.frameCapabilityOfProvider.get(providerId), capability, "the capability is unchanged by rekeying");
   await call.hosted.dispose();
 });
 
-/* 15 — rekeying with an unauthorized provider / after authorization ends */
+/* 15 - rekeying after authorization ends */
 test("rekeying after the provider authorization ended is refused", async () => {
   const host = nativeHost();
-  const call = await openCall(host, { callId: "rekey-bad", providerId: PROVIDER(20), vaultSide: "callee", credential: "rb" });
-  await call.grant.installMediaKey(PROVIDER(20));
+  const call = await openCall(host, { callId: "rekey-bad", vaultSide: "callee", credential: "rb" });
+  const providerId = await call.grant.installMediaKey();
   const rekeyer = call.grant.createRekeyer();
-  const capability = host.vault.frameCapabilityOfProvider.get(PROVIDER(20));
+  const capability = host.vault.frameCapabilityOfProvider.get(providerId);
   host.vault.call("frameReleaseProvider", [capability]); // the native provider was destroyed
   let t = Date.now();
   const callerRekeyer = new RK.CallRekeyer({ callId: "rekey-bad", role: "caller", baseKey: call.directGrant.mediaBaseKey, target: { installKey: async () => {}, useSendIndex: async () => {}, dropKey: async () => {} }, now: () => t });
@@ -463,15 +519,15 @@ test("rekeying after the provider authorization ended is refused", async () => {
   assert.ok(offer);
   assert.equal(await rekeyer.handle(offer), null, "the unauthorized rekey is refused");
   assert.equal(rekeyer.currentEpoch(), 0, "no epoch advanced on an unauthorized provider");
-  assert.equal(host.vault.installed.filter((x) => x.providerId === PROVIDER(20) && x.keyIndex > 0).length, 0);
+  assert.equal(host.vault.installed.filter((x) => x.providerId === providerId && x.keyIndex > 0).length, 0);
   await call.hosted.dispose();
 });
 
-/* 16 — normal termination and cleanup */
+/* 16 - normal termination and cleanup */
 test("call termination wipes the media key, the registry entries and the host session", async () => {
   const host = nativeHost();
-  const call = await openCall(host, { callId: "clean-call", providerId: PROVIDER(21), vaultSide: "callee", credential: "cl" });
-  await call.grant.installMediaKey(PROVIDER(21));
+  const call = await openCall(host, { callId: "clean-call", vaultSide: "callee", credential: "cl" });
+  await call.grant.installMediaKey();
   assert.equal(host.vault.frameRegistry.size, 1);
   await call.hosted.dispose();
   assert.equal(host.vault.frameRegistry.size, 0, "capability released");
@@ -481,7 +537,7 @@ test("call termination wipes the media key, the registry entries and the host se
   assert.ok(!call.grant.mediaBaseKey, "no key was ever handed out");
 });
 
-/* 17 — missing native capability */
+/* 17 - missing native capability */
 test("a host with no native registry refuses to install and exposes no key", async () => {
   const host = nativeHost({ vault: syncNativeVault({ noRegistry: true }) });
   const callerId = identity({ credentialId: "nov-c", userId: "alice" });
@@ -492,59 +548,248 @@ test("a host with no native registry refuses to install and exposes no key", asy
   const grant = hosted.getResult();
   assert.ok(grant, "the handshake itself still completes");
   assert.equal(grant.mediaBaseKey, null, "no raw-key fallback exists");
-  await rejects(grant.installMediaKey(PROVIDER(22)), "call_media_provider");
+  await rejects(grant.installMediaKey(), "call_media_provider");
   assert.equal(host.vault.installed.length, 0);
   await hosted.dispose();
 });
 
-/* 18 — native installation failure */
-test("a native install failure withholds the key and can be retried safely", async () => {
+/* 18 - native installation failure (failed initial install + safe retry) */
+test("a native install failure withholds the key, releases the authorization, and can be retried safely", async () => {
   const failing = syncNativeVault({ rejectFrameInstall: true });
   const host = nativeHost({ vault: failing });
-  const call = await openCall(host, { callId: "fail-call", providerId: PROVIDER(23), vaultSide: "callee", credential: "fc" });
-  await rejects(call.grant.installMediaKey(PROVIDER(23)), "call_media_install_failed");
+  const call = await openCall(host, { callId: "fail-call", vaultSide: "callee", credential: "fc" });
+  await rejects(call.grant.installMediaKey(), "call_media_install_failed");
   assert.equal(failing.installed.length, 0);
   assert.equal(failing.frameRegistry.size, 0, "a failed install leaves no live capability");
-  await call.hosted.dispose();
 
-  const healthy = nativeHost();
-  const ok = await openCall(healthy, { callId: "fail-call-2", providerId: PROVIDER(24), vaultSide: "callee", credential: "fc2" });
-  await ok.grant.installMediaKey(PROVIDER(24));
-  assert.equal(healthy.vault.installed.length, 1);
-  await ok.hosted.dispose();
+  // The same call may retry once the bridge works again: it creates a fresh provider and installs successfully.
+  failing.setRejectInstall(false);
+  const providerId = await call.grant.installMediaKey();
+  assert.equal(keysIn(failing, providerId).length, 1, "the retry installed into the provider it created");
+  assert.equal(failing.frameRegistry.size, 1, "and exactly one authorization is live");
+  await call.hosted.dispose();
 });
 
-/* 19 — the raw-key fallback stays prohibited */
+/* 19 - the raw-key fallback stays prohibited */
 test("no call-media operation returns key material to the caller's realm", async () => {
   const host = nativeHost();
-  const call = await openCall(host, { callId: "raw-call", providerId: PROVIDER(25), vaultSide: "callee", credential: "raw" });
-  await call.grant.installMediaKey(PROVIDER(25));
+  const call = await openCall(host, { callId: "raw-call", vaultSide: "callee", credential: "raw" });
+  const providerId = await call.grant.installMediaKey();
   assert.equal(call.grant.mediaBaseKey, null);
   assert.equal(typeof call.grant.installMediaKey, "function");
+  assert.match(providerId, /^[A-Za-z0-9-]{8,64}$/, "the realm receives the public provider handle it must attach cryptors to");
   const wire = host.responses.join("\n");
   const keyHex = host.vault.installed.at(-1).key;
+  const capability = host.vault.frameCapabilityOfProvider.get(providerId);
   assert.ok(!wire.includes(keyHex), "the media key never appears in a host reply");
   assert.ok(!wire.includes(b64(Buffer.from(keyHex, "hex"))), "nor as base64");
-  assert.ok(!wire.includes(PROVIDER(25)), "nor is the provider id echoed into the caller's realm");
+  assert.ok(!wire.includes(capability), "nor does the install capability leave the host");
   await call.hosted.dispose();
 });
 
-/* 20 — consumer and business call paths both keep working */
+/* 20 - consumer and business call paths both keep working */
 test("hosted caller and hosted callee both install the identical confirmed key (consumer + business shapes)", async () => {
   const host = nativeHost();
-  const asCallee = await openCall(host, { callId: "both-callee", providerId: PROVIDER(26), vaultSide: "callee", credential: "bc" });
-  await asCallee.grant.installMediaKey(PROVIDER(26));
-  const calleeKey = host.vault.installed.at(-1).key;
+  const asCallee = await openCall(host, { callId: "both-callee", vaultSide: "callee", credential: "bc" });
+  const calleeProvider = await asCallee.grant.installMediaKey();
+  const calleeKey = keysIn(host.vault, calleeProvider)[0].key;
   assert.equal(calleeKey, hex(asCallee.directGrant.mediaBaseKey), "hosted callee derived the direct caller's key");
 
-  const asCaller = await openCall(host, { callId: "both-caller", providerId: PROVIDER(27), vaultSide: "caller", credential: "bk" });
-  await asCaller.grant.installMediaKey(PROVIDER(27));
-  const callerKey = host.vault.installed.at(-1).key;
+  const asCaller = await openCall(host, { callId: "both-caller", vaultSide: "caller", credential: "bk" });
+  const callerProvider = await asCaller.grant.installMediaKey();
+  const callerKey = keysIn(host.vault, callerProvider)[0].key;
   assert.equal(callerKey, hex(asCaller.directGrant.mediaBaseKey), "hosted caller derived the direct callee's key");
+  assert.notEqual(callerProvider, calleeProvider, "the two calls never share a provider");
 
   // A direct (Business Terminal) realm still derives its own key and needs no native capability at all.
   assert.ok(asCaller.directGrant.mediaBaseKey instanceof Uint8Array);
   await asCallee.hosted.dispose();
   await asCaller.hosted.dispose();
   assert.equal(host.vault.frameRegistry.size, 0, "both calls cleaned up");
+});
+
+/* ---------------------------------------------------------------------------------------------------------------
+ * SNT-012-01, the case the previous round missed: ATTACKER-FIRST ordering, and the removed ownership entry point.
+ * ------------------------------------------------------------------------------------------------------------- */
+
+/* 21 - attacker-first: call B claims a provider BEFORE the rightful call A installs */
+test("attacker-first: call B cannot take call A's provider before A installs, and A still gets its own", async () => {
+  const host = nativeHost();
+  const a = await openCall(host, { callId: "af-call-a", vaultSide: "callee", credential: "afa" });
+  const b = await openCall(host, { callId: "af-call-b", vaultSide: "callee", credential: "afb" });
+  // The attacker (compromised realm) acts FIRST, before the rightful call installs anything.
+  const providerB = await b.grant.installMediaKey();
+  assert.equal(keysIn(host.vault, providerB).length, 1, "call B got its own provider and its own key");
+  assert.equal(host.vault.frameRegistry.size, 1, "no provider exists for call A yet");
+  // It has nothing to aim at: no provider exists for A, and install names none.
+  assert.throws(() => host.vault.call("frameRegisterProvider", [PROVIDER(70), "af-call-b", "callee"]), /vault_op|op/);
+
+  const providerA = await a.grant.installMediaKey();
+  assert.notEqual(providerA, providerB);
+  assert.equal(keysIn(host.vault, providerA).length, 1);
+  assert.equal(keysIn(host.vault, providerA)[0].key, hex(a.directGrant.mediaBaseKey), "call A's provider holds A's key");
+  assert.equal(keysIn(host.vault, providerB)[0].key, hex(b.directGrant.mediaBaseKey), "call B's provider holds B's key");
+  await a.hosted.dispose();
+  await b.hosted.dispose();
+});
+
+/* 22 - both orderings produce the same containment */
+test("rightful-first and attacker-first orderings produce identical containment", async () => {
+  const run = async (order) => {
+    const host = nativeHost();
+    const a = await openCall(host, { callId: `ord-a-${order}`, vaultSide: "callee", credential: `oa-${order}` });
+    const b = await openCall(host, { callId: `ord-b-${order}`, vaultSide: "callee", credential: `ob-${order}` });
+    const first = order === "rightful-first" ? a : b;
+    const second = order === "rightful-first" ? b : a;
+    const p1 = await first.grant.installMediaKey();
+    const p2 = await second.grant.installMediaKey();
+    const snapshot = {
+      providers: [p1, p2].length,
+      distinct: p1 !== p2,
+      perProvider: host.vault.installed.map((x) => x.providerId).sort(),
+      registry: host.vault.frameRegistry.size,
+      keys: host.vault.installed.map((x) => x.key).sort(),
+      aKey: keysIn(host.vault, order === "rightful-first" ? p1 : p2)[0].key,
+      bKey: keysIn(host.vault, order === "rightful-first" ? p2 : p1)[0].key,
+    };
+    await a.hosted.dispose();
+    await b.hosted.dispose();
+    return snapshot;
+  };
+  const rightfulFirst = await run("rightful-first");
+  const attackerFirst = await run("attacker-first");
+  assert.equal(rightfulFirst.distinct, true);
+  assert.equal(attackerFirst.distinct, true);
+  assert.equal(rightfulFirst.registry, attackerFirst.registry, "the same number of providers is created either way");
+  assert.deepEqual(rightfulFirst.perProvider, attackerFirst.perProvider, "the same containment either way");
+  // Each call's key is in its own provider, in both orderings.
+  assert.notEqual(rightfulFirst.aKey, rightfulFirst.bKey);
+  assert.notEqual(attackerFirst.aKey, attackerFirst.bKey);
+});
+
+/* 23 - a provider the React Native realm created for itself can never be given a call's key */
+test("a realm-created provider (no native ownership) receives no key from any operation", async () => {
+  const host = nativeHost();
+  const realmProvider = host.vault.createRealmProvider(PROVIDER(71));
+  const call = await openCall(host, { callId: "realm-provider-call", vaultSide: "callee", credential: "rp" });
+  const providerId = await call.grant.installMediaKey();
+  assert.notEqual(providerId, realmProvider, "the call's key went to the provider native created for it");
+  assert.equal(keysIn(host.vault, realmProvider).length, 0, "the realm's own provider never received a key");
+  // There is no operation that names it, and the capability for the call's provider does not resolve to it.
+  assert.throws(() => host.vault.call("frameRegisterProvider", [realmProvider, "realm-provider-call", "callee"]), /vault_op|op/);
+  assert.equal(host.vault.call("frameInstallKey", [realmProvider, 0, b64(randomBytes(32))]), false);
+  await call.hosted.dispose();
+});
+
+/* 24 - exact isolated reproduction of the audited vulnerable baseline (0.12.0 pre-correction) */
+/**
+ * The rejected candidate Codex audited (security `afa51bd23046340db950771ee78a92a71147ce77`) authorized provider
+ * ownership from the React Native realm:
+ *
+ *   host  `callMediaInstall({ handshakeId, providerId })`
+ *           -> `frameRegisterProvider(providerId, callId, role)`      (providerId supplied by the caller)
+ *   native `opFrameRegisterProvider(providerId, callId, role)`          (Kotlin and Swift, identically)
+ *           validate id syntax, non-empty callId, role in {caller,callee}, registry capacity, provider not already
+ *           live -> mint a capability and store { providerId, callId, role }
+ *
+ * This fixture reproduces that contract line for line. It exists only to prove the defect was real and that the
+ * corrected implementation refuses the same attempt; it is not used by any other test.
+ */
+function vulnerableBaseline() {
+  const registry = new Map();
+  const capabilityOfProvider = new Map();
+  const installed = [];
+  const realmCreated = new Set();
+  return {
+    installed,
+    registry,
+    /** What React Native can do on its own: create a provider through the WebRTC bridge. */
+    createProviderInRealm(providerId) {
+      realmCreated.add(providerId);
+      return providerId;
+    },
+    /** The old `opFrameRegisterProvider`: the caller names the provider. */
+    registerProvider(providerId, callId, role) {
+      if (typeof providerId !== "string" || !/^[A-Za-z0-9-]{8,64}$/.test(providerId)) return null;
+      if (typeof callId !== "string" || !callId || callId.length > 128) return null;
+      if (role !== "caller" && role !== "callee") return null;
+      if (registry.size >= 16 || capabilityOfProvider.has(providerId)) return null;
+      if (!realmCreated.has(providerId)) return null; // the app-side mock also required existence
+      const capability = `fprov:${Buffer.from(randomBytes(16)).toString("hex")}`;
+      registry.set(capability, { providerId, callId, role });
+      capabilityOfProvider.set(providerId, capability);
+      return capability;
+    },
+    /** The old host install path: capability -> provider id, key installed there. */
+    install(capability, keyIndex, key) {
+      const entry = registry.get(capability);
+      if (!entry || !Number.isInteger(keyIndex) || keyIndex < 0 || keyIndex > 15 || key.length !== 32) return false;
+      installed.push({ providerId: entry.providerId, callId: entry.callId, keyIndex, key: Buffer.from(key).toString("hex") });
+      return true;
+    },
+  };
+}
+
+test("baseline reproduction: the audited contract let call B seize call A's provider before A registered it", () => {
+  const baseline = vulnerableBaseline();
+  const providerA = baseline.createProviderInRealm(PROVIDER(80));
+  const providerB = baseline.createProviderInRealm(PROVIDER(81));
+  // Neither call has registered yet. Compromised React Native asks the confirmed call B for provider A's ownership.
+  const capabilityForA = baseline.registerProvider(providerA, "baseline-call-b", "callee");
+  assert.ok(capabilityForA, "the vulnerable native registry accepted call B's claim on call A's provider");
+  assert.ok(baseline.install(capabilityForA, 0, randomBytes(32)), "and it installed B's media key into it");
+  assert.deepEqual(baseline.installed.map((x) => [x.providerId, x.callId]), [[providerA, "baseline-call-b"]], "call B's key landed in call A's provider");
+  // The rightful call is now locked out of its own provider: this is a takeover, not a nuisance.
+  assert.equal(baseline.registerProvider(providerA, "baseline-call-a", "callee"), null, "the provider is already live for call B");
+  const capabilityForB = baseline.registerProvider(providerB, "baseline-call-a", "callee");
+  assert.ok(capabilityForB, "call A can still register a provider it creates later");
+  assert.ok(baseline.install(capabilityForB, 0, randomBytes(32)));
+  assert.deepEqual(baseline.installed.map((x) => x.providerId), [providerA, providerB], "but call B's key is already in the provider call A created for itself");
+});
+
+test("the corrected implementation refuses the baseline attempt before any key is installed", async () => {
+  const host = nativeHost();
+  const a = await openCall(host, { callId: "baseline-call-a", vaultSide: "callee", credential: "bla" });
+  const b = await openCall(host, { callId: "baseline-call-b", vaultSide: "callee", credential: "blb" });
+  // The realm tries every operation the baseline relied on. All of them are gone or authorize nothing.
+  assert.throws(() => host.vault.call("frameRegisterProvider", [PROVIDER(80), "baseline-call-b", "callee"]), /vault_op|op/);
+  assert.equal(host.vault.call("frameInstallKey", [PROVIDER(80), 0, b64(randomBytes(32))]), false);
+  assert.equal(host.vault.installed.length, 0, "no key exists yet at all");
+  // The only way to get a key is for native to create the provider for the call, and then it is that call's provider.
+  const providerA = await a.grant.installMediaKey();
+  const providerB = await b.grant.installMediaKey();
+  assert.notEqual(providerA, providerB);
+  assert.deepEqual(host.vault.installed.map((x) => [x.providerId, x.keyIndex]), [[providerA, 0], [providerB, 0]], "each call's key went to the provider native created for that call");
+  assert.equal(keysIn(host.vault, providerA)[0].key, hex(a.directGrant.mediaBaseKey));
+  assert.equal(keysIn(host.vault, providerB)[0].key, hex(b.directGrant.mediaBaseKey));
+  await a.hosted.dispose();
+  await b.hosted.dispose();
+});
+
+/* 25 - host destruction with an outstanding provider authorization */
+test("host destruction releases outstanding provider authorizations and the host still cannot be reused", async () => {
+  const vault = syncNativeVault();
+  const host = nativeHost({ vault });
+  const call = await openCall(host, { callId: "abort-call", vaultSide: "callee", credential: "ab" });
+  const providerId = await call.grant.installMediaKey();
+  const capability = vault.frameCapabilityOfProvider.get(providerId);
+  assert.ok(capability, "an authorization is live");
+  // destroy() now awaits callMediaAbortAll(), so the release has completed when the promise settles.
+  await host.ctx.__sentientHostDestroy();
+  assert.equal(vault.frameRegistry.size, 0, "destruction released the outstanding authorization");
+  assert.equal(vault.call("frameInstallKey", [capability, 1, b64(randomBytes(32))]), false, "and it installs nothing after the host is gone");
+});
+
+/* 26 - handshake confirmation ordering: nothing is created before the confirmed media key exists */
+test("no native provider is created for a call whose handshake has not confirmed", async () => {
+  const host = nativeHost();
+  const callerId = identity({ credentialId: "nc-c", userId: "alice" });
+  const calleeId = identity({ vault: host.vault, credentialId: "nc-e", userId: "bob" });
+  const hosted = hostedHandshake({ ops: host.ops, side: "callee", callId: "nc-call", self: calleeId, peer: callerId });
+  const direct = directHandshake({ side: "caller", callId: "nc-call", self: callerId, peer: calleeId });
+  const accept = await hosted.handleHelloBuildAccept(await direct.buildHello());
+  assert.ok(accept);
+  assert.equal(host.vault.frameRegistry.size, 0, "no provider was created before confirmation");
+  assert.equal(host.vault.installed.length, 0);
+  await hosted.dispose();
 });
