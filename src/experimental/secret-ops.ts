@@ -50,7 +50,7 @@ import * as CH from "../call/handshake.js";
 import { CallRekeyer, keyIndexForEpoch } from "../call/rekey.js";
 import * as RK from "../recovery/keys.js";
 import * as BE from "../recovery/backup-epochs.js";
-import { isVaultRef, keyVault, type KeyVault, type VaultInfo, type VaultKind, VaultError } from "./key-vault.js";
+import { FRAME_CAPABILITY_RE, FRAME_PROVIDER_ID_RE, isVaultRef, keyVault, type KeyVault, type VaultInfo, type VaultKind, VaultError } from "./key-vault.js";
 
 export const SEALED_ENVELOPE = "sentient-sealed-v1" as const;
 export const SECRET_OPS_HOST_PROTOCOL = "sentient-secret-ops-host-v1" as const;
@@ -249,9 +249,25 @@ export function directSecretOps(): SecretOps {
     peerAccepted: boolean;
     media: Uint8Array | null;
     providerId: string | null;
+    /** Native capability authorizing installs for this call's provider (SNT-012-01). Never leaves the host. */
+    capability: string | null;
+    /** One install at a time per call, so two racing requests cannot both win the provider binding. */
+    installing: boolean;
     rekeyer: CallRekeyer | null;
   };
   const calls = new Map<string, CallMediaSession>();
+  // Which open handshake owns each live native provider id. Held by the host, not supplied by the caller, so a
+  // React Native realm cannot move an installed provider between calls.
+  const providerOwner = new Map<string, string>();
+  const releaseFrameProvider = async (capability: string | null) => {
+    if (!capability) return;
+    try {
+      const v = keyVault();
+      if (typeof v.frameReleaseProvider === "function") await v.frameReleaseProvider(capability);
+    } catch {
+      /* the capability is already unusable once the host session is gone */
+    }
+  };
   const callOf = (id: unknown): CallMediaSession => {
     const e = typeof id === "string" ? calls.get(id) : undefined;
     if (!e) throw new SecretOpsError("call_media_unknown", "That call is not open in the isolated host.");
@@ -280,6 +296,8 @@ export function directSecretOps(): SecretOps {
       peerAccepted: p.peerAccepted !== false,
       media: null,
       providerId: null,
+      capability: null,
+      installing: false,
       rekeyer: null,
     } as unknown as CallMediaSession;
     entry.handshake = new CH.CallPqcHandshake({
@@ -322,28 +340,73 @@ export function directSecretOps(): SecretOps {
     if (result && !e.media) e.media = (result.mediaBaseKey as Uint8Array).slice();
     return { message, state: e.handshake.state, secure: !!result };
   };
+  /**
+   * Installs the confirmed media key into the native provider that belongs to THIS call (SNT-012-01).
+   *
+   * The caller (the React Native realm, through the app's frame cryptor) supplies only the public native provider id
+   * it just created. That string is never treated as authorization: the host asks the native registry for an opaque,
+   * unpredictable capability bound natively to the provider id, to this session's own `callId` and to its call
+   * `role`, keeps it here, and thereafter installs by capability only. A provider that is already live for another
+   * open handshake is refused rather than rebound, so two concurrent calls cannot exchange providers.
+   */
   const callMediaInstall = async (p: { handshakeId: string; providerId: string; keyIndex?: number }) => {
     const e = callOf(p?.handshakeId);
     const providerId = String(p?.providerId ?? "");
     const keyIndex = Number.isSafeInteger(p?.keyIndex) ? Number(p.keyIndex) : 0;
-    if (!/^[A-Za-z0-9-]{8,64}$/.test(providerId)) throw new SecretOpsError("call_media_provider");
+    if (!FRAME_PROVIDER_ID_RE.test(providerId)) throw new SecretOpsError("call_media_provider");
     if (keyIndex < 0 || keyIndex >= 16) throw new SecretOpsError("call_media_key_index");
     const media = e.media;
     if (!media) throw new SecretOpsError("call_media_not_established", "The handshake has not produced a confirmed media key.");
     const v = keyVault();
+    const register = v.frameRegisterProvider;
     const install = v.frameInstallKey;
-    if (typeof install !== "function") throw new SecretOpsError("call_media_unsupported", "This build has no native frame-key hand-off.");
-    if (!(await install.call(v, providerId, keyIndex, media))) throw new SecretOpsError("call_media_install_failed");
-    e.providerId = providerId;
+    if (typeof register !== "function" || typeof install !== "function") {
+      throw new SecretOpsError("call_media_unsupported", "This build has no native frame-key hand-off.");
+    }
+    // A repeat for the SAME provider is a retry: it must re-prove that the native capability is still live (the
+    // provider may have been destroyed since). A DIFFERENT provider id on an installed call is a substitution attempt.
+    if (e.capability) {
+      if (e.providerId !== providerId) {
+        throw new SecretOpsError("call_media_provider_bound", "This call already installed a native frame provider.");
+      }
+      if (!(await install.call(v, e.capability, keyIndex, media))) throw new SecretOpsError("call_media_install_failed");
+      return { installed: true as const, keyIndex, epoch: e.rekeyer!.currentEpoch() };
+    }
+    if (e.installing) throw new SecretOpsError("call_media_install_busy", "Another install is in progress for this call.");
+    const owner = providerOwner.get(providerId);
+    if (owner && owner !== String(p.handshakeId)) {
+      throw new SecretOpsError("call_media_provider_bound", "That native frame provider belongs to another open call.");
+    }
+    e.installing = true;
+    let capability: string | null = null;
+    try {
+      capability = await register.call(v, providerId, e.callId, e.role);
+      if (typeof capability !== "string" || !FRAME_CAPABILITY_RE.test(capability)) {
+        throw new SecretOpsError("call_media_provider", "The native provider registry refused that frame provider.");
+      }
+      if (!(await install.call(v, capability, keyIndex, media))) throw new SecretOpsError("call_media_install_failed");
+      e.capability = capability;
+      e.providerId = providerId;
+      providerOwner.set(providerId, String(p.handshakeId));
+    } catch (error) {
+      // A capability that never authorized a successful install is released so a retry can register again.
+      if (!e.capability) await releaseFrameProvider(capability);
+      throw error;
+    } finally {
+      e.installing = false;
+    }
+    const bound = capability as string;
     if (!e.rekeyer) {
       e.rekeyer = new CallRekeyer({
         callId: e.callId,
         role: e.role,
         baseKey: media,
         // Keys are installed natively; moving the senders to an index is done by the call engine (no key material).
+        // Rekeying reuses the SAME capability, so the binding survives the key's lifecycle but cannot outlive it.
         target: {
           installKey: async (key, index) => {
-            if (!(await install.call(v, providerId, index, key))) throw new SecretOpsError("call_media_install_failed");
+            if (e.capability !== bound) throw new SecretOpsError("call_media_provider_bound", "This call's frame provider authorization ended.");
+            if (!(await install.call(v, bound, index, key))) throw new SecretOpsError("call_media_install_failed");
           },
           useSendIndex: async () => {},
           dropKey: async () => {},
@@ -359,10 +422,35 @@ export function directSecretOps(): SecretOps {
     const epoch = e.rekeyer.currentEpoch();
     return { message: reply, epoch, keyIndex: keyIndexForEpoch(epoch) };
   };
+  /**
+   * Host shutdown/restart: every open session is forgotten and every capability it held is released. Not part of the
+   * wire surface (it is absent from SPEC), so the app realm cannot invoke it. A restarted host also cannot be made to
+   * install anything with an old handshake id: the ids are host-random and die with the session map.
+   */
+  const callMediaAbortAll = async (): Promise<void> => {
+    const open = [...calls.entries()];
+    calls.clear();
+    providerOwner.clear();
+    for (const [, e] of open) {
+      const capability = e.capability;
+      e.capability = null;
+      e.providerId = null;
+      wipeCall(e);
+      await releaseFrameProvider(capability);
+    }
+  };
   const callMediaEnd = async (p: { handshakeId: string }) => {
+    const id = String(p?.handshakeId);
     const e = callOf(p?.handshakeId);
+    const capability = e.capability;
+    const providerId = e.providerId;
+    e.capability = null;
+    e.providerId = null;
     wipeCall(e);
-    calls.delete(String(p.handshakeId));
+    calls.delete(id);
+    if (providerId && providerOwner.get(providerId) === id) providerOwner.delete(providerId);
+    // Teardown invalidates the native authorization: a stale capability cannot install after the call is over.
+    await releaseFrameProvider(capability);
     return { ok: true as const };
   };
 
@@ -646,7 +734,8 @@ export function directSecretOps(): SecretOps {
     callMediaInstall,
     callMediaRekey,
     callMediaEnd,
-  };
+    callMediaAbortAll,
+  } as SecretOps;
 }
 
 /* ------------------------------ host side ----------------------------------------------------- */
@@ -873,6 +962,8 @@ export function createIsolatedHost(env: HostEnv) {
     },
     /** Account wipe inside the host (the native side also deletes the stored key). */
     destroy() {
+      // Drop every call session and its provider capability first, so a restarted host holds no stale authorization.
+      void (ops as unknown as { callMediaAbortAll?: () => Promise<void> }).callMediaAbortAll?.().catch(() => undefined);
       key.fill(0);
     },
   };
@@ -988,8 +1079,14 @@ export function compositeKeyVault(nativeVault: KeyVault, nativeKinds: VaultKind[
       }
       return null;
     },
-    // Call-media key hand-off is a native capability; host-software keys cannot install one (fail closed).
-    frameInstallKey: (providerId, keyIndex, key) => (nativeVault.frameInstallKey ? nativeVault.frameInstallKey(providerId, keyIndex, key) : Promise.resolve(false)),
+    // Call-media key hand-off is a native capability; host-software keys cannot install one (fail closed). The
+    // registry and every install go to the native module only.
+    frameRegisterProvider: (providerId, callId, role) =>
+      nativeVault.frameRegisterProvider ? nativeVault.frameRegisterProvider(providerId, callId, role) : Promise.resolve(null),
+    frameInstallKey: (capability, keyIndex, key) =>
+      nativeVault.frameInstallKey ? nativeVault.frameInstallKey(capability, keyIndex, key) : Promise.resolve(false),
+    frameReleaseProvider: (capability) =>
+      nativeVault.frameReleaseProvider ? nativeVault.frameReleaseProvider(capability) : Promise.resolve(false),
   };
 }
 

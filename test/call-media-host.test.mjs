@@ -25,6 +25,8 @@ function syncNativeVault({ rejectFrameInstall = false } = {}) {
   const keys = new Map();
   const labels = new Map();
   const installed = [];
+  const frameRegistry = new Map();
+  const frameCapabilityOfProvider = new Map();
   const size = (kind) => (kind === "mlkem768" ? 64 : 32);
   const pub = (kind, secret) =>
     kind === "x25519" ? x25519.getPublicKey(secret)
@@ -44,6 +46,8 @@ function syncNativeVault({ rejectFrameInstall = false } = {}) {
   };
   return {
     installed,
+    frameRegistry,
+    frameCapabilityOfProvider,
     handleOf: (label) => labels.get(label) ?? null,
     call(op, args) {
       switch (op) {
@@ -56,11 +60,34 @@ function syncNativeVault({ rejectFrameInstall = false } = {}) {
         case "mlKemDecapsulate": return b64(ml_kem768.decapsulate(unb64(args[1]), ml_kem768.keygen(get(args[0]).secret).secretKey));
         case "destroy": keys.delete(args[0]); for (const [l, h] of labels) if (h === args[0]) labels.delete(l); return null;
         case "find": return labels.get(args[0]) ?? null;
+        // 0.12.0 provider registry (same lifecycle the Kotlin/Swift modules implement): a capability, minted here,
+        // is the only authorization to install, and the provider id is read back out of the registry.
+        case "frameRegisterProvider": {
+          // Registration itself does not install a key: `rejectFrameInstall` models a bridge that registers but
+          // cannot hand the key to libwebrtc, which is the case the "no realm fallback" test needs.
+          const [providerId, callId, role] = args;
+          if (typeof providerId !== "string" || !/^[A-Za-z0-9-]{8,64}$/.test(providerId)) return null;
+          if (typeof callId !== "string" || !callId || callId.length > 128) return null;
+          if (role !== "caller" && role !== "callee") return null;
+          if (frameRegistry.size >= 16 || frameCapabilityOfProvider.has(providerId)) return null;
+          const capability = `fprov:${Buffer.from(randomBytes(16)).toString("hex")}`;
+          frameRegistry.set(capability, { providerId, callId, role });
+          frameCapabilityOfProvider.set(providerId, capability);
+          return capability;
+        }
+        case "frameReleaseProvider": {
+          const entry = frameRegistry.get(args[0]);
+          if (!entry) return false;
+          frameRegistry.delete(args[0]);
+          if (frameCapabilityOfProvider.get(entry.providerId) === args[0]) frameCapabilityOfProvider.delete(entry.providerId);
+          return true;
+        }
         case "frameInstallKey": {
           if (rejectFrameInstall) throw Object.assign(new Error("bridge"), { code: "bridge_unavailable" });
+          const entry = frameRegistry.get(args[0]);
           const key = unb64(args[2]);
-          if (typeof args[0] !== "string" || !Number.isInteger(args[1]) || args[1] < 0 || args[1] > 15 || key.length !== 32) return false;
-          installed.push({ providerId: args[0], keyIndex: args[1], key: hex(key) });
+          if (!entry || !Number.isInteger(args[1]) || args[1] < 0 || args[1] > 15 || key.length !== 32) return false;
+          installed.push({ providerId: entry.providerId, keyIndex: args[1], key: hex(key) });
           return true;
         }
         default: throw Object.assign(new Error("op"), { code: "vault_op" });

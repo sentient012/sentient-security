@@ -55,9 +55,16 @@ function bridgeVault(mode: "sync" | "async"): KeyVault {
     mlKemDecapsulate: async (h, c) => fromB64(await call("mlKemDecapsulate", [h, toB64(c)])),
     destroy: (h) => call("destroy", [h]),
     find: (label) => call("find", [label]),
-    // Call-media key hand-off (0.11.0): native installs the key into the WebRTC frame key provider. Only the host
-    // reaches this; there is no equivalent function on the React Native module surface.
-    frameInstallKey: async (providerId, keyIndex, key) => !!(await call("frameInstallKey", [providerId, keyIndex, toB64(key)]).catch(() => false)),
+    // Call-media key hand-off (0.11.0/0.12.0): native owns the provider registry. The host registers a provider id
+    // once, receives an opaque capability bound natively to that provider, this session's callId and this call's
+    // role, and installs keys by capability only. Only the host reaches these; there is no equivalent function on the
+    // React Native module surface, so the capability never crosses the React Native bridge.
+    frameRegisterProvider: async (providerId, callId, role) => {
+      const r = await call("frameRegisterProvider", [providerId, callId, role]).catch(() => null);
+      return typeof r === "string" && r ? r : null;
+    },
+    frameInstallKey: async (capability, keyIndex, key) => !!(await call("frameInstallKey", [capability, keyIndex, toB64(key)]).catch(() => false)),
+    frameReleaseProvider: async (capability) => !!(await call("frameReleaseProvider", [capability]).catch(() => false)),
   };
 }
 

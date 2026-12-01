@@ -48,14 +48,36 @@ export interface KeyVault {
   /** Handle of a persisted key by label (survives restarts), or null. */
   find(label: string): Promise<string | null>;
   /**
-   * 0.11.0 (call-media isolation): install `key` as the WebRTC frame-cryptor shared key for the native key provider
-   * `providerId` at `keyIndex`, WITHOUT the key crossing into the JavaScript realm that called this. The native
-   * implementation reaches the WebRTC key-provider registry directly (see docs/call-media-isolation.md); it returns
-   * false when that bridge is absent or the provider is unknown, and the caller must then withhold media.
-   * Only the isolated host calls this; it is never exposed to the React Native realm as a module function.
+   * 0.12.0 (call-media isolation, SNT-012-01): register the native WebRTC frame key provider `providerId` with the
+   * native provider registry. The registry is authoritative: it mints an UNPREDICTABLE capability (`fprov:<32 hex>`)
+   * and binds it natively to `providerId` plus the host's own `callId` and call `role`. A `providerId` that is already
+   * live is refused rather than rebound, so one native provider instance cannot serve two calls, and the capability is
+   * returned only to the isolated host (it never crosses into the React Native realm). Returns null when the bridge is
+   * absent, the provider is already bound, or the arguments are rejected.
    */
-  frameInstallKey?(providerId: string, keyIndex: number, key: Uint8Array): Promise<boolean>;
+  frameRegisterProvider?(providerId: string, callId: string, role: "caller" | "callee"): Promise<string | null>;
+  /**
+   * 0.11.0 (call-media isolation): install `key` as the WebRTC frame-cryptor shared key at `keyIndex`, WITHOUT the key
+   * crossing into the JavaScript realm that called this. 0.12.0: the target is named by a `capability` from
+   * `frameRegisterProvider`, never by a caller-supplied provider id, so native state (not a React Native string)
+   * decides which provider receives the key. Returns false when the capability is unknown, released, or expired; the
+   * caller must then withhold media. Only the isolated host calls this; it is never a React Native module function.
+   */
+  frameInstallKey?(capability: string, keyIndex: number, key: Uint8Array): Promise<boolean>;
+  /**
+   * 0.12.0 (SNT-012-01): invalidate a capability. Called when the owning call ends, so a stale handle cannot install
+   * a key into a provider whose call is over. Returns false when the capability was already gone (idempotent).
+   */
+  frameReleaseProvider?(capability: string): Promise<boolean>;
 }
+
+/** Non-exportable, unlinkable handle for one live native frame-key provider (see frameRegisterProvider). */
+export const FRAME_CAPABILITY_PREFIX = "fprov:" as const;
+export const FRAME_CAPABILITY_RE = /^fprov:[0-9a-f]{32}$/;
+/** Provider ids are the native key-provider ids libwebrtc hands out (public, but namespace-limited). */
+export const FRAME_PROVIDER_ID_RE = /^[A-Za-z0-9-]{8,64}$/;
+/** Bounded registry: a full registry refuses new registrations instead of evicting a live one. */
+export const FRAME_PROVIDER_LIMIT = 16;
 
 export class VaultError extends Error {
   code: string;
@@ -97,6 +119,10 @@ export function memoryKeyVault(name = "memory"): KeyVault {
   const labels = new Map<string, string>();
   const chain = new Map<string, Promise<unknown>>();
   const installed: { providerId: string; keyIndex: number; sha256: string }[] = [];
+  // Mirrors the native provider registry (Android SentientKeyVaultModule / iOS SentientKeyVaultModule): capability
+  // -> binding, and providerId -> capability so a live provider cannot be rebound to another call.
+  const frameRegistry = new Map<string, { providerId: string; callId: string; role: "caller" | "callee" }>();
+  const frameByProvider = new Map<string, string>();
   const serial = <T>(h: string, fn: () => Promise<T> | T): Promise<T> => {
     const prev = chain.get(h) ?? Promise.resolve();
     const next = prev.then(fn, fn);
@@ -173,17 +199,42 @@ export function memoryKeyVault(name = "memory"): KeyVault {
       if (k.label && labels.get(k.label) === h) labels.delete(k.label);
     }),
     find: async (label) => labels.get(label) ?? null,
+    // Reference provider registry: the same lifecycle the native modules implement. The capability is the only
+    // authorization to install; the provider id it resolves to is kept here, never taken from the caller.
+    frameRegisterProvider: async (providerId, callId, role) => {
+      if (typeof providerId !== "string" || !FRAME_PROVIDER_ID_RE.test(providerId)) return null;
+      if (typeof callId !== "string" || !callId || callId.length > 128) return null;
+      if (role !== "caller" && role !== "callee") return null;
+      if (frameRegistry.size >= FRAME_PROVIDER_LIMIT || frameByProvider.has(providerId)) return null;
+      const capability = `${FRAME_CAPABILITY_PREFIX}${bytesToHex(randomBytes(16))}`;
+      frameRegistry.set(capability, { providerId, callId, role });
+      frameByProvider.set(providerId, capability);
+      return capability;
+    },
     // Reference frame-key sink: records what a real native bridge would install. Never returns the key, so code that
     // observes only the return value cannot recover it; tests read `installedFrameKeys()` deliberately.
-    frameInstallKey: async (providerId, keyIndex, key) => {
-      if (typeof providerId !== "string" || !/^[A-Za-z0-9-]{8,64}$/.test(providerId)) return false;
+    frameInstallKey: async (capability, keyIndex, key) => {
+      const key0 = typeof capability === "string" ? capability : "";
+      const entry = frameRegistry.get(key0);
+      if (!entry || frameByProvider.get(entry.providerId) !== key0) return false;
       if (!Number.isInteger(keyIndex) || keyIndex < 0 || keyIndex > 15) return false;
       if (!(key instanceof Uint8Array) || key.length !== 32) return false;
-      installed.push({ providerId, keyIndex, sha256: bytesToHex(sha256(key)).slice(0, 16) });
+      installed.push({ providerId: entry.providerId, keyIndex, sha256: bytesToHex(sha256(key)).slice(0, 16) });
+      return true;
+    },
+    frameReleaseProvider: async (capability) => {
+      const key0 = typeof capability === "string" ? capability : "";
+      const entry = frameRegistry.get(key0);
+      if (!entry) return false;
+      frameRegistry.delete(key0);
+      if (frameByProvider.get(entry.providerId) === key0) frameByProvider.delete(entry.providerId);
       return true;
     },
   };
   (vault as unknown as { installedFrameKeys: () => typeof installed }).installedFrameKeys = () => installed.map((x) => ({ ...x }));
+  // Diagnostics only: which providers are live, without exposing the capabilities themselves.
+  (vault as unknown as { frameProviders: () => { providerId: string; callId: string; role: string }[] }).frameProviders = () =>
+    [...frameRegistry.values()].map((x) => ({ ...x }));
   return vault;
 }
 
