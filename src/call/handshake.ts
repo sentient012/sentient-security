@@ -482,6 +482,13 @@ export type CallPqcHandshakeResult = {
    * id the realm may attach frame cryptors to. The realm never selects a provider and never receives key material.
    */
   installMediaKey?(keyIndex?: number): Promise<string>;
+  /**
+   * Hosted handshakes only (SNT-012-01B): attach this call's frame cryptor to one of its media pipelines. The realm
+   * names only the target (peer connection id and sender/receiver id); the provider comes from the host's native
+   * capability, and native code validates the call/peer/provider binding, so a provider cannot be attached to another
+   * call's media. Returns the native cryptor id; a refusal throws so media stays withheld.
+   */
+  attachFrameCryptor?(type: "sender" | "receiver", peerConnectionId: number, rtpId: string): Promise<string>;
   /** Hosted handshakes only: authenticated rekeying whose keys never leave the host. */
   createRekeyer?(): CallRekeyDriver;
 };

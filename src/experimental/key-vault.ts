@@ -76,10 +76,27 @@ export interface KeyVault {
    */
   frameInstallKey?(capability: string, keyIndex: number, key: Uint8Array): Promise<boolean>;
   /**
-   * 0.12.0 (SNT-012-01): invalidate a capability. Called when the owning call ends, so a stale handle cannot install
-   * a key into a provider whose call is over. Returns false when the capability was already gone (idempotent).
+   * 0.12.0 (SNT-012-01): invalidate a capability AND destroy the underlying provider (SNT-012-01D). Called when the
+   * owning call ends, on stale-session purge, on a failed install and on module teardown, so a handle the realm may
+   * still hold cannot install a key into, attach, or export from a provider whose call is over. Returns true when the
+   * underlying provider was actually destroyed; false when the capability was already gone or the native destroy
+   * failed (idempotent - a second release is false).
    */
   frameReleaseProvider?(capability: string): Promise<boolean>;
+  /**
+   * 0.12.0 (SNT-012-01B): attach a frame cryptor to a media pipeline for the provider the CAPABILITY names.
+   *
+   * Native authorization, not a comparison of two caller-supplied ids: the call id recorded when the provider was
+   * created, the peer connection's existing Sentient call binding, and the provider's existing media binding are all
+   * checked natively, and the sender/receiver is resolved from that peer connection by native code. Legitimate
+   * renegotiation and track replacement attach further senders/receivers of the SAME provider to the SAME peer
+   * connection. Only the isolated host reaches this - the public WebRTC attachment API refuses a Sentient-owned
+   * provider outright. Returns the native cryptor id, or null, in which case the call must withhold media.
+   */
+  frameAttachCryptor?(
+    capability: string,
+    params: { peerConnectionId: number; rtpId: string; type: "sender" | "receiver"; participantId?: string }
+  ): Promise<string | null>;
 }
 
 /** Non-exportable, unlinkable handle for one live native frame-key provider (see frameCreateProvider). */
@@ -134,6 +151,15 @@ export function memoryKeyVault(name = "memory"): KeyVault {
   // -> binding, and providerId -> capability so a live provider cannot be rebound to another call.
   const frameRegistry = new Map<string, { providerId: string; callId: string; role: "caller" | "callee"; hostSession: string }>();
   const frameByProvider = new Map<string, string>();
+  /*
+   * SNT-012-01D: the provider RESOURCE is tracked separately from the authorization metadata, exactly as native code
+   * keeps its provider object apart from the vault's capability maps. A test can therefore prove that release and
+   * stale-session purge destroyed the resource, not merely the registry entry.
+   */
+  const frameProviderResources = new Map<string, { callId: string; attachedPeer: number | null }>();
+  /** SNT-012-01B: which Sentient call a peer connection carries, and the cryptors attached to each provider. */
+  const frameCallOfPeer = new Map<number, string>();
+  const frameCryptors = new Map<string, { providerId: string; peer: number; type: "sender" | "receiver"; rtpId: string }>();
   const serial = <T>(h: string, fn: () => Promise<T> | T): Promise<T> => {
     const prev = chain.get(h) ?? Promise.resolve();
     const next = prev.then(fn, fn);
@@ -225,6 +251,16 @@ export function memoryKeyVault(name = "memory"): KeyVault {
         if (entry.hostSession === hostSession) continue;
         frameRegistry.delete(capability);
         if (frameByProvider.get(entry.providerId) === capability) frameByProvider.delete(entry.providerId);
+        // SNT-012-01D: purging an earlier host session's authorization also destroys the underlying provider, so an
+        // id the realm still holds cannot frame media or export a key after a restart.
+        for (const [cryptorId, cryptor] of [...frameCryptors.entries()]) {
+          if (cryptor.providerId === entry.providerId) frameCryptors.delete(cryptorId);
+        }
+        const stale = frameProviderResources.get(entry.providerId);
+        if (stale?.attachedPeer !== null && stale?.attachedPeer !== undefined) {
+          if (frameCallOfPeer.get(stale.attachedPeer) === entry.callId) frameCallOfPeer.delete(stale.attachedPeer);
+        }
+        frameProviderResources.delete(entry.providerId);
       }
       if (frameRegistry.size >= FRAME_PROVIDER_LIMIT) return null;
       // The provider is allocated here, exactly as native code allocates it; the caller never names one.
@@ -233,6 +269,8 @@ export function memoryKeyVault(name = "memory"): KeyVault {
       const capability = `${FRAME_CAPABILITY_PREFIX}${bytesToHex(randomBytes(16))}`;
       frameRegistry.set(capability, { providerId, callId, role, hostSession });
       frameByProvider.set(providerId, capability);
+      // The underlying provider resource, tracked separately from the authorisation metadata (SNT-012-01D).
+      frameProviderResources.set(providerId, { callId, attachedPeer: null });
       return { providerId, capability };
     },
     // Reference frame-key sink: records what a real native bridge would install. Never returns the key, so code that
@@ -246,15 +284,50 @@ export function memoryKeyVault(name = "memory"): KeyVault {
       installed.push({ providerId: entry.providerId, keyIndex, sha256: bytesToHex(sha256(key)).slice(0, 16) });
       return true;
     },
+    // 0.12.0 SNT-012-01B: attachment authorization, modelled on the patched native bridge. The provider must be live,
+    // the call id must be the one recorded at creation, a peer connection may carry only ONE Sentient call and a
+    // provider may attach to only ONE peer connection. Ordinary (non-Sentient) providers are not represented here at
+    // all, exactly as the native code leaves them alone.
+    frameAttachCryptor: async (capability, params) => {
+      const key0 = typeof capability === "string" ? capability : "";
+      const entry = frameRegistry.get(key0);
+      if (!entry || frameByProvider.get(entry.providerId) !== key0) return null;
+      const provider = frameProviderResources.get(entry.providerId);
+      if (!provider || provider.callId !== entry.callId) return null;
+      const peer = params?.peerConnectionId;
+      if (!Number.isInteger(peer) || peer < 0) return null;
+      if (typeof params?.rtpId !== "string" || !params.rtpId || params.rtpId.length > 128) return null;
+      if (params.type !== "sender" && params.type !== "receiver") return null;
+      const peerCall = frameCallOfPeer.get(peer);
+      if (peerCall !== undefined && peerCall !== entry.callId) return null;
+      if (provider.attachedPeer !== null && provider.attachedPeer !== peer) return null;
+      frameCallOfPeer.set(peer, entry.callId);
+      provider.attachedPeer = peer;
+      const cryptorId = `fcrypt:${bytesToHex(randomBytes(12))}`;
+      frameCryptors.set(cryptorId, { providerId: entry.providerId, peer, type: params.type, rtpId: params.rtpId });
+      return cryptorId;
+    },
     frameReleaseProvider: async (capability) => {
       const key0 = typeof capability === "string" ? capability : "";
       const entry = frameRegistry.get(key0);
       if (!entry) return false;
       frameRegistry.delete(key0);
       if (frameByProvider.get(entry.providerId) === key0) frameByProvider.delete(entry.providerId);
-      return true;
+      // SNT-012-01D: the registry entry was only the authorization. The underlying provider resource (its installed
+      // keys, its call binding and every cryptor attached to it) is destroyed too, so the id cannot be used again.
+      for (const [cryptorId, cryptor] of [...frameCryptors.entries()]) {
+        if (cryptor.providerId === entry.providerId) frameCryptors.delete(cryptorId);
+      }
+      const provider = frameProviderResources.get(entry.providerId);
+      if (provider?.attachedPeer !== null && provider?.attachedPeer !== undefined) {
+        if (frameCallOfPeer.get(provider.attachedPeer) === entry.callId) frameCallOfPeer.delete(provider.attachedPeer);
+      }
+      return frameProviderResources.delete(entry.providerId);
     },
   };
+  (vault as unknown as { liveFrameProviders: () => string[] }).liveFrameProviders = () => [...frameProviderResources.keys()];
+  (vault as unknown as { frameCryptorsOf: (providerId: string) => number }).frameCryptorsOf = (providerId) =>
+    [...frameCryptors.values()].filter((c) => c.providerId === providerId).length;
   (vault as unknown as { installedFrameKeys: () => typeof installed }).installedFrameKeys = () => installed.map((x) => ({ ...x }));
   // Diagnostics only: which providers are live, without exposing the capabilities themselves.
   (vault as unknown as { frameProviders: () => { providerId: string; callId: string; role: string }[] }).frameProviders = () =>

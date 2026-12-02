@@ -68,7 +68,15 @@ function bridgeVault(mode: "sync" | "async"): KeyVault {
       return providerId && capability ? { providerId, capability } : null;
     },
     frameInstallKey: async (capability, keyIndex, key) => !!(await call("frameInstallKey", [capability, keyIndex, toB64(key)]).catch(() => false)),
+    // SNT-012-01D: release destroys the underlying provider as well as the capability; false means it was already gone
+    // (or the native destroy failed), never "still usable".
     frameReleaseProvider: async (capability) => !!(await call("frameReleaseProvider", [capability]).catch(() => false)),
+    // SNT-012-01B: attachment is authorized by the capability and validated natively against the provider's call; the
+    // realm supplies only the media target.
+    frameAttachCryptor: async (capability, params) => {
+      const r = await call("frameAttachCryptor", [capability, params.peerConnectionId, params.rtpId, params.type]).catch(() => null);
+      return typeof r === "string" && r ? r : null;
+    },
   };
 }
 

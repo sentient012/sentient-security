@@ -187,6 +187,12 @@ export interface SecretOps {
   callMediaCreate(params: CallMediaCreateParams): Promise<CallMediaCreateResult>;
   callMediaStep(params: CallMediaStepParams): Promise<CallMediaStepResult>;
   callMediaInstall(params: { handshakeId: string; keyIndex?: number }): Promise<{ installed: true; keyIndex: number; epoch: number; providerId: string }>;
+  /**
+   * 0.12.0 (SNT-012-01B): attach this call's frame cryptor to one of its media pipelines. The host holds the only
+   * authorization (the native capability), so the realm cannot attach one call's provider to another call's sender or
+   * receiver; native code additionally validates the call/peer/provider binding. Returns the native cryptor id.
+   */
+  callMediaAttach(params: { handshakeId: string; peerConnectionId: number; rtpId: string; type: "sender" | "receiver"; participantId?: string }): Promise<{ cryptorId: string }>;
   callMediaRekey(params: { handshakeId: string; message?: unknown; force?: boolean }): Promise<{ message: unknown | null; epoch: number; keyIndex: number }>;
   callMediaEnd(params: { handshakeId: string }): Promise<{ ok: true }>;
 }
@@ -423,6 +429,37 @@ export function directSecretOps(): SecretOps {
       });
     }
     return { installed: true as const, keyIndex, epoch: e.rekeyer.currentEpoch(), providerId: e.providerId! };
+  };
+  /**
+   * 0.12.0 (SNT-012-01B): attach this call's frame cryptor to a media pipeline.
+   *
+   * The realm supplies only the media TARGET (peer connection id, sender/receiver id). It never supplies, and cannot
+   * supply, the provider: that is resolved from the call's own native capability, which stays in the host. Native code
+   * then validates that the peer connection is not already bound to a different Sentient call, that the provider is not
+   * attached to a different peer connection, and that the sender/receiver really exists on that peer connection. A
+   * refusal throws, so the call engine keeps media withheld instead of falling back to an unprotected path.
+   */
+  const callMediaAttach = async (p: { handshakeId: string; peerConnectionId: number; rtpId: string; type: "sender" | "receiver"; participantId?: string }) => {
+    const e = callOf(p?.handshakeId);
+    const capability = e.capability;
+    if (!capability) throw new SecretOpsError("call_media_not_installed", "Install this call's media key before attaching frame cryptors.");
+    if (!Number.isSafeInteger(p?.peerConnectionId) || Number(p.peerConnectionId) < 0) throw new SecretOpsError("call_media_params");
+    if (typeof p?.rtpId !== "string" || p.rtpId.length === 0 || p.rtpId.length > 128) throw new SecretOpsError("call_media_params");
+    if (p?.type !== "sender" && p?.type !== "receiver") throw new SecretOpsError("call_media_params");
+    if (p?.participantId !== undefined && (typeof p.participantId !== "string" || p.participantId.length > 128)) throw new SecretOpsError("call_media_params");
+    const v = keyVault();
+    const attach = v.frameAttachCryptor;
+    if (typeof attach !== "function") throw new SecretOpsError("call_media_unsupported", "This build has no native frame-cryptor attachment.");
+    const cryptorId = await attach.call(v, capability, {
+      peerConnectionId: Number(p.peerConnectionId),
+      rtpId: p.rtpId,
+      type: p.type,
+      ...(p.participantId ? { participantId: p.participantId } : {}),
+    });
+    if (typeof cryptorId !== "string" || !cryptorId) {
+      throw new SecretOpsError("call_media_attach_refused", "Native code refused to attach this call's frame cryptor to that media pipeline.");
+    }
+    return { cryptorId };
   };
   const callMediaRekey = async (p: { handshakeId: string; message?: unknown; force?: boolean }) => {
     const e = callOf(p?.handshakeId);
@@ -738,6 +775,7 @@ export function directSecretOps(): SecretOps {
     callMediaCreate,
     callMediaStep,
     callMediaInstall,
+    callMediaAttach,
     callMediaRekey,
     callMediaEnd,
     callMediaAbortAll,
@@ -808,6 +846,7 @@ const SPEC: Record<string, { in: Record<number, SealedKind | `${SealedKind}?` | 
   callMediaCreate: { in: {}, out: null },
   callMediaStep: { in: {}, out: null },
   callMediaInstall: { in: {}, out: null },
+  callMediaAttach: { in: {}, out: null },
   callMediaRekey: { in: {}, out: null },
   callMediaEnd: { in: {}, out: null },
 };
@@ -1096,6 +1135,8 @@ export function compositeKeyVault(nativeVault: KeyVault, nativeKinds: VaultKind[
       nativeVault.frameInstallKey ? nativeVault.frameInstallKey(capability, keyIndex, key) : Promise.resolve(false),
     frameReleaseProvider: (capability) =>
       nativeVault.frameReleaseProvider ? nativeVault.frameReleaseProvider(capability) : Promise.resolve(false),
+    frameAttachCryptor: (capability, params) =>
+      nativeVault.frameAttachCryptor ? nativeVault.frameAttachCryptor(capability, params) : Promise.resolve(null),
   };
 }
 

@@ -32,7 +32,10 @@ import { initialCallPqcSecurityState } from "./handshake.js";
 import type { SecretOps } from "../experimental/secret-ops.js";
 
 /** The subset of SecretOps a hosted call needs (satisfied by hostSecretOps' client). */
-export type CallMediaOps = Pick<SecretOps, "callMediaCreate" | "callMediaStep" | "callMediaInstall" | "callMediaRekey" | "callMediaEnd">;
+export type CallMediaOps = Pick<
+  SecretOps,
+  "callMediaCreate" | "callMediaStep" | "callMediaInstall" | "callMediaAttach" | "callMediaRekey" | "callMediaEnd"
+>;
 
 export type HostedHandshakeParams = {
   ops: CallMediaOps;
@@ -198,6 +201,13 @@ export class HostedCallPqcHandshake {
       async installMediaKey(keyIndex = 0) {
         const r = await ops.callMediaInstall({ handshakeId: id, keyIndex });
         return r.providerId;
+      },
+      // SNT-012-01B: the realm names only the media target. The provider comes from this call's native capability (held
+      // here) and native code validates the call/peer/provider binding, so one call's key cannot be attached to another
+      // call's sender or receiver.
+      async attachFrameCryptor(type: "sender" | "receiver", peerConnectionId: number, rtpId: string) {
+        const r = await ops.callMediaAttach({ handshakeId: id, peerConnectionId, rtpId, type });
+        return r.cryptorId;
       },
       createRekeyer() {
         return {
