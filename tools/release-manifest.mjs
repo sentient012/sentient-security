@@ -52,7 +52,7 @@ function walk(dir, filter = () => true, base = dir) {
 
 function extract(tarball) {
   const dir = mkdtempSync(join(tmpdir(), "sentient-tgz-"));
-  execFileSync("tar", ["--force-local", "-xzf", tarball, "-C", dir]);
+  execFileSync("tar", ["-xzf", tarball, "-C", dir]);
   return { dir: join(dir, "package"), cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
