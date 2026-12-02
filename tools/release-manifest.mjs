@@ -6,6 +6,8 @@
 //       (supabase/functions/*: deno.json import maps, remote imports, vendored library files with SHA-256) and the
 //       native modules declared in app.json/app.config plugins.
 //   node tools/release-manifest.mjs manifest <out.json> --tarball <tgz> [--app <dir>] [--website <dir>]
+//       [--audited-commit <sha>] [--publication-workflow-commit <sha>] [--publication-run <url>]
+//       [--registry-url <url>] [--published-at <timestamp>] [--verification-evidence <dir>]
 //       Versioned release manifest: library version, git commit and tag, tarball SHA-512 (npm integrity) and
 //       SHA-256, every file in the tarball with SHA-256, the commits of the consuming repositories, SHA-256 of every
 //       migration and of every Edge Function source file. Plain data, no signature (signing is CI's job:
@@ -99,6 +101,15 @@ function manifest(tarball, consumers) {
   const { dir, cleanup } = extract(tarball);
   try {
     const pkg = json(join(dir, "package.json"));
+    const hostedEngine = (d, rel) => {
+      const file = join(d, rel);
+      const pin = `${file}.sha256`;
+      return existsSync(file) && existsSync(pin) ? {
+        file: rel.replace(/\\/g, "/"),
+        sha256: sha("sha256", readFileSync(file)),
+        pin: readFileSync(pin, "utf8").trim().split(/\s+/)[0],
+      } : null;
+    };
     const repoManifest = (d) => d && ({
       commit: git(d, "rev-parse", "HEAD"), branch: git(d, "rev-parse", "--abbrev-ref", "HEAD"), contentClean: contentChanges(d).length === 0, contentChanges: contentChanges(d), eolOnlyChanges: eolOnlyChanges(d).length,
       upstream: git(d, "rev-parse", "@{u}"),
@@ -107,6 +118,11 @@ function manifest(tarball, consumers) {
       websiteBuild: treeHash(join(d, "dist")),
       pagesFunctions: treeHash(join(d, "functions")),
       nativeModules: treeHash(join(d, "modules"), (x) => /.(kt|swift|gradle|podspec|json|ts)$/.test(x) && !/[\/]build[\/]/.test(x)),
+      nativeHostedEngine: {
+        android: hostedEngine(d, "modules/sentient-key-vault/android/src/main/assets/sentient-secret-host.js"),
+        ios: hostedEngine(d, "modules/sentient-key-vault/ios/host/sentient-secret-host.js"),
+      },
+      securityVendor: treeHash(join(d, "supabase", "functions", "_vendor", `security-${pkg.version}`)),
       mobileVersion: existsSync(join(d, "app.json")) ? ((a) => ({ version: a.expo?.version ?? null, iosBuildNumber: a.expo?.ios?.buildNumber ?? null, androidVersionCode: a.expo?.android?.versionCode ?? null }))(json(join(d, "app.json"))) : null,
       dependency: json(join(d, "package.json")).dependencies?.["@sentient012/security"] ?? null,
       migrations: walk(join(d, "supabase", "migrations"), (f) => f.endsWith(".sql")).map((f) => ({ file: f, sha256: sha("sha256", readFileSync(join(d, "supabase", "migrations", f))) })),
@@ -114,9 +130,30 @@ function manifest(tarball, consumers) {
     });
     return {
       v: "sentient-release-manifest-v1",
-      library: { name: pkg.name, version: pkg.version, commit: git(LIB, "rev-parse", "HEAD"), tag: git(LIB, "describe", "--tags", "--exact-match", "HEAD"), contentClean: contentChanges(LIB).length === 0, contentChanges: contentChanges(LIB), eolOnlyChanges: eolOnlyChanges(LIB).length },
+      library: {
+        name: pkg.name,
+        version: pkg.version,
+        commit: opt("audited-commit") || git(LIB, "rev-parse", "HEAD"),
+        auditedImplementationCommit: opt("audited-commit") || git(LIB, "rev-parse", "HEAD"),
+        repositoryCommit: git(LIB, "rev-parse", "HEAD"),
+        tag: git(LIB, "describe", "--tags", "--exact-match", "HEAD"),
+        contentClean: contentChanges(LIB).length === 0,
+        contentChanges: contentChanges(LIB),
+        eolOnlyChanges: eolOnlyChanges(LIB).length,
+      },
       tarball: { file: tarball.replace(/\\/g, "/").split("/").pop(), integrity: `sha512-${sha("sha512", bytes)}`, sha256: sha("sha256", bytes), files: walk(dir).map((f) => ({ file: f, sha256: sha("sha256", readFileSync(join(dir, f))) })) },
+      publication: {
+        workflowCommit: opt("publication-workflow-commit") || null,
+        githubActionsRun: opt("publication-run") || null,
+        registryTarballUrl: opt("registry-url") || null,
+        publishedAt: opt("published-at") || null,
+        registryIntegrity: `sha512-${sha("sha512", bytes)}`,
+        registrySha256: sha("sha256", bytes),
+      },
       consumers: Object.fromEntries(Object.entries(consumers).filter(([, d]) => d).map(([k, d]) => [k, repoManifest(d)])),
+      ...(opt("verification-evidence") ? {
+        verificationEvidence: treeHash(resolve(opt("verification-evidence"))),
+      } : {}),
       // ENG-08: the deployment half of the evidence. A read-only receipt (scripts/release-readiness.mjs in the website
       // repository) records which Edge Functions are live at which version, the remote migration ledger, the
       // activation-gate secret NAMES, and franking role readiness. The receipt is hashed so the signature covers it.
