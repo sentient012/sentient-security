@@ -1,64 +1,115 @@
-# Signed release of @sentient012/security (PMA-15).
-#
-# MANUAL ONLY (changed in 0.8.0; before, any pushed v*.*.* tag started this job): the founder publishes, so pushing
-# a release tag never starts a publication by itself. The protected "npm-publish" environment still requires a
-# maintainer's approval.
-#
-# Owner setup (once): npmjs.com -> @sentient012/security -> Settings -> Trusted publishing: add the GitHub Actions
-# publisher sentient012/sentient-security, workflow release.yml, environment npm-publish. No npm token is stored.
-# Run: Actions -> release -> Run workflow with the tag (e.g. v0.8.0) and the SHA-512 integrity of the reviewed
-# tarball in D:\Sentient\npm-release. The job publishes only a tarball it rebuilt from that tag whose integrity
-# equals the reviewed one, with npm provenance (Sigstore) and a GitHub build-provenance attestation.
+# Signed release of @sentient012/security.
+# Manual publication only.
+# Publishes the exact independently audited 0.12.0 archive retrieved from the
+# founder-controlled draft release. npm provenance records this controlled
+# publication workflow; it does not claim that this workflow built the archive.
+# No package rebuilding, build attestation, or premature release tagging.
+
 name: release
+
 on:
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release tag (e.g. v0.8.0)"
-        required: true
-      integrity:
-        description: "npm integrity of the reviewed tarball (sha512-...)"
-        required: true
+
 permissions:
   contents: read
+
+concurrency:
+  group: release-v0.12.0
+  cancel-in-progress: false
+
 jobs:
   publish:
     runs-on: ubuntu-24.04
-    environment: npm-publish   # protected environment: require maintainer approval
+    timeout-minutes: 45
+    environment: npm-publish
+
     permissions:
       contents: read
-      id-token: write          # npm trusted publishing (OIDC) + provenance
-      attestations: write      # build-provenance attestation of the tarball
+      id-token: write
+
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with: { ref: "${{ inputs.tag }}", persist-credentials: false }
+        with:
+          ref: "cdabe9281f21bf1d48bccc565dd0521e3fffc610"
+          persist-credentials: false
+
       - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
-        with: { node-version: "24.11.1", registry-url: "https://registry.npmjs.org" }
+        with:
+          node-version: "24.11.1"
+          registry-url: "https://registry.npmjs.org"
+
       - run: npm install -g npm@11.6.2
+
       - run: npm ci --ignore-scripts
+
       - run: npm test
+
       - run: npm run verify:pack
-      - name: Tag matches package version
-        env: { TAG: "${{ inputs.tag }}" }
+
+      - name: Verify source version and commit
         run: |
-          version="$(node -p "require('./package.json').version")"
-          test "v${version}" = "${TAG}"
-      - name: Rebuilt tarball equals the reviewed one
-        env: { EXPECTED: "${{ inputs.integrity }}" }
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "cdabe9281f21bf1d48bccc565dd0521e3fffc610"
+          test "$(node -p "require('./package.json').version")" = "0.12.0"
+
+      - name: Download original audited tarball
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          npm pack
-          file="$(ls sentient012-security-*.tgz)"
-          got="sha512-$(openssl dgst -sha512 -binary "$file" | base64 -w0)"
-          echo "built ${file} ${got}"
-          test "${got}" = "${EXPECTED}" || { echo "The rebuilt tarball differs from the reviewed one; not publishing."; exit 1; }
+          set -euo pipefail
+          mkdir -p approved-release
+          gh api \
+            repos/sentient012/sentient-security/releases/assets/822592588 \
+            -H "Accept: application/octet-stream" \
+            > approved-release/sentient012-security-0.12.0-final-native-boundary.tgz
+
+      - name: Verify exact audited artifact
+        run: |
+          set -euo pipefail
+
+          file="approved-release/sentient012-security-0.12.0-final-native-boundary.tgz"
+
+          test "$(stat -c%s "$file")" = "604818"
+
+          echo "4100cb3f85a6758acdf220ecb1411a3cc5eaa749ffdc91ac14cb05c737f6be0b  $file" | sha256sum -c -
+
+          expected="sha512-+MnzKdSvtJTVaVxpjertBISZ6p6WxQ6U6nq932WmXprMXQpbFZhjDyXQgqysGrVmrBAApel+XS8mdhmmVuNobA=="
+          actual="sha512-$(openssl dgst -sha512 -binary "$file" | base64 -w0)"
+
+          test "$actual" = "$expected"
+          test "$(tar -tzf "$file" | wc -l)" = "227"
+
+          tar -xOf "$file" package/package.json | node -e '
+            const fs = require("fs");
+            const p = JSON.parse(fs.readFileSync(0, "utf8"));
+            if (p.name !== "@sentient012/security" || p.version !== "0.12.0") {
+              process.exit(1);
+            }
+          '
+
+          echo "Exact independently audited artifact verified."
+
       - name: SBOM (CycloneDX)
         run: node tools/release-manifest.mjs sbom . sbom.cdx.json
-      - uses: actions/attest-build-provenance@v2
-        with: { subject-path: "sentient012-security-*.tgz" }
-      - uses: actions/upload-artifact@v4
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-${{ inputs.tag }}
+          name: release-v0.12.0
           path: |
-            sentient012-security-*.tgz
+            approved-release/sentient012-security-0.12.0-final-native-boundary.tgz
             sbom.cdx.json
-      - run: npm publish sentient012-security-*.tgz --provenance --access public
+          if-no-files-found: error
+
+      - name: Publish exact approved package
+        run: |
+          set -euo pipefail
+
+          file="./approved-release/sentient012-security-0.12.0-final-native-boundary.tgz"
+          test "$(stat -c%s "$file")" = "604818"
+          echo "4100cb3f85a6758acdf220ecb1411a3cc5eaa749ffdc91ac14cb05c737f6be0b  $file" | sha256sum -c -
+
+          expected="sha512-+MnzKdSvtJTVaVxpjertBISZ6p6WxQ6U6nq932WmXprMXQpbFZhjDyXQgqysGrVmrBAApel+XS8mdhmmVuNobA=="
+          actual="sha512-$(openssl dgst -sha512 -binary "$file" | base64 -w0)"
+          test "$actual" = "$expected"
+
+          npm publish "$file" --provenance --access public --ignore-scripts
