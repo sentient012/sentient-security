@@ -216,13 +216,17 @@ export function memoryKeyVault(name = "memory"): KeyVault {
       if (typeof hostSession !== "string" || !/^[0-9a-f]{16,64}$/.test(hostSession)) return null;
       if (typeof callId !== "string" || !callId || callId.length > 128) return null;
       if (role !== "caller" && role !== "callee") return null;
-      if (frameRegistry.size >= FRAME_PROVIDER_LIMIT) return null;
       // A new host instance owns the registry: anything minted by an earlier one is no longer an authorization.
+      // This runs BEFORE the limit check. Purging another session's entries never evicts a live one, and doing it
+      // first is what makes a restart invalidate its predecessor even when teardown was interrupted: a registry left
+      // full by an earlier session would otherwise fail this check and never reach the purge, locking out every later
+      // host session for the life of the module.
       for (const [capability, entry] of [...frameRegistry.entries()]) {
         if (entry.hostSession === hostSession) continue;
         frameRegistry.delete(capability);
         if (frameByProvider.get(entry.providerId) === capability) frameByProvider.delete(entry.providerId);
       }
+      if (frameRegistry.size >= FRAME_PROVIDER_LIMIT) return null;
       // The provider is allocated here, exactly as native code allocates it; the caller never names one.
       const providerId = bytesToHex(randomBytes(16));
       if (!FRAME_PROVIDER_ID_RE.test(providerId) || frameByProvider.has(providerId)) return null;

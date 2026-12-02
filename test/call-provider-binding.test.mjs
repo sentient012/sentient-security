@@ -97,13 +97,14 @@ function syncNativeVault({ rejectFrameInstall = false, noRegistry = false, regis
           if (typeof hostSession !== "string" || !/^[0-9a-f]{16,64}$/.test(hostSession)) return null;
           if (typeof callId !== "string" || !callId || callId.length > 128) return null;
           if (role !== "caller" && role !== "callee") return null;
-          if (frameRegistry.size >= registryCap) return null;
           // A new host instance owns the registry: anything minted by an earlier one is no longer an authorization.
+          // Before the limit check, so a registry left full by an interrupted teardown cannot lock out a new session.
           for (const [capability, entry] of [...frameRegistry.entries()]) {
             if (entry.hostSession === hostSession) continue;
             frameRegistry.delete(capability);
             if (frameCapabilityOfProvider.get(entry.providerId) === capability) frameCapabilityOfProvider.delete(entry.providerId);
           }
+          if (frameRegistry.size >= registryCap) return null;
           nativeProviderSeq += 1;
           const providerId = `native-${String(nativeProviderSeq).padStart(8, "0")}`;
           const capability = `fprov:${Buffer.from(randomBytes(16)).toString("hex")}`;
@@ -398,6 +399,35 @@ test("a restarted host has no session for an old handshake id, and its providers
   assert.equal(vault.call("frameInstallKey", [oldCapability, 0, b64(randomBytes(32))]), false, "and it installs nothing");
   assert.equal(keysIn(vault, providerId).length, 1, "the old provider never received another key");
   assert.ok(keysIn(vault, freshProvider).length >= 1);
+  await fresh.hosted.dispose();
+});
+
+/* 8b - a registry left full by an interrupted teardown cannot lock out the next host session */
+test("a full registry from an earlier host session is purged, so a restarted host can still create a provider", async () => {
+  const vault = syncNativeVault();
+  const before = nativeHost({ vault });
+  // Model the interrupted teardown: sixteen authorizations from the old session stay in the native registry.
+  const oldSession = "a".repeat(32);
+  const oldCapabilities = [];
+  for (let i = 0; i < 16; i += 1) {
+    const created = vault.call("frameCreateProvider", [oldSession, `leak-${i}`, "callee"]);
+    assert.ok(created, `precondition: the old session filled registry slot ${i}`);
+    oldCapabilities.push(created.capability);
+  }
+  assert.equal(vault.frameRegistry.size, 16, "the registry is full before the restart");
+  await before.ctx.__sentientHostDestroy();
+
+  // The next host session must still be able to create a provider. The purge runs before the limit check, so the
+  // sixteen dead entries are dropped instead of making every later call unable to install a media key.
+  const after = nativeHost({ vault });
+  const fresh = await openCall(after, { callId: "full-restart-call", vaultSide: "callee", credential: "r8c" });
+  const freshProvider = await fresh.grant.installMediaKey();
+  assert.ok(freshProvider, "the restarted host created and installed its own provider");
+  for (const capability of oldCapabilities) {
+    assert.equal(vault.frameRegistry.has(capability), false, "every pre-restart capability was purged");
+    assert.equal(vault.call("frameInstallKey", [capability, 0, b64(randomBytes(32))]), false, "and none of them installs");
+  }
+  assert.equal(vault.frameRegistry.size, 1, "only the new session's provider remains");
   await fresh.hosted.dispose();
 });
 
