@@ -24,7 +24,10 @@ jobs:
     environment: npm-publish
 
     permissions:
-      contents: read
+      # GitHub requires push-level contents access for a workflow installation
+      # token to retrieve an unpublished draft-release asset. The token is used
+      # only by the fixed asset-ID GET below; checkout credentials stay disabled.
+      contents: write
       id-token: write
 
     steps:
