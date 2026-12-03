@@ -1,0 +1,66 @@
+# Category C / A1 recurrence gate.
+#
+# One machine-readable manifest (compatibility-0.13.0.json) binds the security package identity, both consumer commits,
+# their declared dependencies, the vendor tree, and the native host bundles. This workflow checks all three repositories
+# against it, so a release cannot be declared coordinated while a consumer compiles against a different package.
+name: Cross-repository compatibility
+
+on:
+  push:
+    paths:
+      - "compatibility-*.json"
+      - "scripts/cross-repo-gate.mjs"
+      - "package.json"
+      - ".github/workflows/compatibility-gate.yml"
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the security repository
+        uses: actions/checkout@v4
+        with:
+          path: sentient-security
+      - name: Check out the application
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          repository: sentient012/sentient-app
+          path: sentient-app
+      - name: Check out the website
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          repository: sentient012/sentient-website
+          path: sentient-website
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # The manifest records the consumer commits and the declared dependency versions. A mismatch here means the
+      # release is not coordinated: either the manifest is stale or a consumer moved without adopting the package.
+      - name: Compatibility gate (published mode)
+        env:
+          SENTIENT_SECURITY_REPO: ${{ github.workspace }}/sentient-security
+          SENTIENT_APP_REPO: ${{ github.workspace }}/sentient-app
+          SENTIENT_WEBSITE_REPO: ${{ github.workspace }}/sentient-website
+        run: |
+          set -euo pipefail
+          if [ ! -d "$SENTIENT_APP_REPO/.git" ] || [ ! -d "$SENTIENT_WEBSITE_REPO/.git" ]; then
+            echo "::warning::a consumer repository was not available in this run; the gate is INCOMPLETE"
+            exit 1
+          fi
+          node sentient-security/scripts/cross-repo-gate.mjs --mode=published
+
+      - name: Evidence finalization refuses an unfinished snapshot
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          printf 'started, no receipt\n' > "$tmp/run.log"
+          if node sentient-security/scripts/finalize-evidence.mjs "$tmp" --quiet-ms=200; then
+            echo "::error::finalize-evidence accepted a log with no exit receipt"
+            exit 1
+          fi
+          echo "correctly refused"
