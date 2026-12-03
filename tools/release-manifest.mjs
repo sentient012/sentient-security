@@ -246,4 +246,14 @@ else if (cmd === "check") {
   const dirty = [m.library, ...Object.values(m.consumers || {})].some((r) => r && r.contentClean === false);
   if (!ok || (args.includes("--require-clean") && dirty)) { console.error(ok ? "manifest records content changes (not clean)" : "signature INVALID or missing"); process.exit(1); }
   console.log(`manifest signature valid (${pub.rootId})${dirty ? "; WARNING: content changes recorded" : "; all trees content-clean"}`);
+  // SMAX-013: a valid signature by one public key is necessary and not sufficient. With --trust, the decision also
+  // covers which roots are pinned, revocation and validity windows, whether a claimed root transition is authorised,
+  // and whether this manifest is older than one already seen. See docs/release-trust-transition.md.
+  const trustConfig = opt("trust");
+  if (trustConfig) {
+    const { evaluateReleaseTrust } = await import("./release-trust-policy.mjs");
+    const trust = await evaluateReleaseTrust(m, json(trustConfig));
+    if (!trust.ok) { console.error(`trust policy REFUSED: ${trust.reason} (${trust.detail})`); process.exit(1); }
+    console.log(`trust policy: ${trust.reason} - ${trust.detail}`);
+  }
 } else { console.error("usage: release-manifest.mjs sbom|manifest|check|sign|verify ..."); process.exit(2); }

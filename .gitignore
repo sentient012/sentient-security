@@ -3,3 +3,4 @@ dist/
 *.tgz
 .pack-test/
 build-experimental/
+.packed-consumer-receipt.json

@@ -2,11 +2,37 @@
 
 ```sh
 npm ci
-npm test                 # builds, then runs every test in test/
+npm run test:all         # the whole deterministic sequence: unit gate, then packed-consumer gate
+npm test                 # builds, then runs every test in test/  (the unit gate alone)
 npx tsc -p tsconfig.experimental.json && node --test test/experimental-identity.test.mjs
 npm run verify:pack      # builds the npm tarball and checks its file list
-npm run test:packed      # installs the tarball into a temp project and runs the suite against it
+npm run test:packed      # builds+packages in a temp copy, installs the tarball into a temp project, runs the suite against it
 ```
+
+## Test execution model (SMAX-007)
+
+`npm run build` deletes and regenerates `dist/`, and the unit suite imports `dist/`
+through the package export map. Two consequences are enforced by
+`test/test-discovery-safety.test.mjs`, which fails if either is broken:
+
+- **No build tool may be reachable by default test discovery.** Node's default
+  discovery matches `**/*.test.mjs`, `**/test-*.mjs`, `**/*-test.mjs` and
+  everything under `test/`. The packed-package verifier used to be
+  `tools/test-packed.mjs`, which matched `**/test-*.mjs`: a bare `node --test`
+  ran it, it rebuilt `dist/`, and tests importing `dist/` failed with transient
+  `ERR_MODULE_NOT_FOUND`. It is now `tools/packed-consumer.mjs`, which matches no
+  discovery pattern, and it runs only from `npm run test:packed`.
+- **The packed gate never mutates this checkout.** It copies the sources to a
+  temporary directory, reuses this checkout's `node_modules` through a symlink,
+  builds and packs *there*, and installs the resulting tarball into a separate
+  temporary consumer project. Even an explicit `npm run test:packed` cannot
+  delete the `dist/` anything else is importing.
+
+`npm run test:all` is the documented order: unit gate first, packed gate second.
+CI uses it, so CI and the documented local command agree. The packed gate writes
+`.packed-consumer-receipt.json` only after its suite passes, and deletes any
+previous receipt before it starts, so an interrupted or failed run cannot leave a
+file that reads as success.
 
 ## Legacy parity vectors
 

@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.13.0
+
+Maximum-scope security campaign (SMAX) package changes. **No wire format, protocol id, serialized envelope or KDF
+changed**, so this is a minor release, not a patch and not a new protocol. It is minor rather than patch because two
+public behaviours changed for a caller: `detectSplitView` can now answer `"unverifiable"`, and
+`verifySeparatedFrankingReport` now fails closed when the connector is configured with stamper keys.
+
+- **session/franking (SMAX-010): the stamper role is now verifiable, and its separation is enforced.** The module
+  documented an issuer-key AND stamp-key check but had no stamp verification function, so the stamp half of the
+  separation was never checked. Added `StamperSecrets`, `newStamperSecrets`, `frankingDeliveryStamp`,
+  `verifyFrankingDeliveryStamp` (constant-time), `issuerFingerprint`, `revokedIssuers` and
+  `assertFrankingRolesSeparated` (refuses shared key material across roles). `verifySeparatedFrankingReport` gains an
+  optional `stamp: DeliveryStampEvidence` and now **requires** it when `ring.stampers` is configured
+  (`stamp_required` / `stamp_recipient` / `stamp_invalid`), returning `stampVerified`. Fail-closed where the role
+  exists; unchanged for a deployment that has not split stamping. `OpenerKeyring` gains `stampers` and `revokedIssuers`.
+  docs/franking-operations.md.
+- **session/witness (SMAX-002): a head that does not verify is no longer read as consent.** `detectSplitView` could
+  collapse "this head does not verify" (forged, foreign log, malformed) into `consistent_or_unknown`, which a caller
+  would take as agreement. It now returns a distinct `"unverifiable"`. `verifyEquivocationEvidence` no longer accepts
+  evidence whose two heads have different sizes, where the pair proves nothing; the head pair is pinned to the kind of
+  evidence it is. `verifyCosignedHeadWithConfig` now reports unknown and revoked cosigners separately instead of
+  folding them into "quorum short". Added `evaluateDirectoryTrust` and `TrustDecision` / `TrustFailureReason`: one
+  documented fail-closed client decision with twelve explicit reasons that distinguishes `first_contact` from
+  `verified_continuation` and refuses a changed identity key pending explicit re-verification. Quorum, split-view,
+  rotation, revocation and expiry were already implemented and are unchanged. docs/witness-operator-onboarding.md.
+- **hybrid-v1 + session/hybrid-v1 (SMAX-011): retained-ciphertext inventory.** Added `inventoryLegacyCiphertext`,
+  `countClassifiedLegacyRows` and their types. Decrypt/classify only: counts stored ciphertext by protocol format, row
+  age, key availability and envelope-count bucket, and returns no content, no identifiers and no key material. The
+  protocol remains strictly decrypt-only; no export can produce a hybrid-v1 ciphertext for a recipient.
+  docs/legacy-hybrid-v1-retirement.md.
+- **Tooling (SMAX-007): the packed-package gate can no longer race the unit suite.** `tools/test-packed.mjs` matched
+  Node's default discovery pattern `**/test-*.mjs`, so a bare `node --test` ran it, it rebuilt `dist/`, and tests
+  importing `dist/` failed with transient `ERR_MODULE_NOT_FOUND`. It is now `tools/packed-consumer.mjs`, which matches
+  no discovery pattern, builds and packs in a temporary copy so the checkout's `dist/` is never touched, and writes its
+  success receipt only after the packed suite passes. `npm run test:all` is the documented serial order and CI uses it.
+  test/test-discovery-safety.test.mjs enforces the property.
+- Documentation: THREAT_MODEL.md reconciled with the current source (including the ratchet statement process and
+  hybrid-v1 status) with dated supersession notes; docs/key-vault.md updated for the versioned authenticated native
+  record; new docs/operations/** (least privilege, credential inventory, monitoring, incident response),
+  docs/release-trust-transition.md, docs/release-custody-policy.md, docs/witness-operator-onboarding.md,
+  docs/backup-anchor-operators.md, docs/ratchet-specialist-review-brief.md and the extended docs/triple-ratchet-v1.md
+  specification (properties, cross-implementation strategy, resource bounds).
+- Tests: 382 pass / 0 fail / 0 skip on `node --test test/*.test.mjs`, plus the isolated packed-consumer gate.
+- **Not in this package:** the native key-vault record change (SMAX-005) is application code under
+  `sentient-app/modules/sentient-key-vault`; the package has no native vault. Nothing here activates anonymous
+  private-group membership, a new ratchet, or independent witness operation.
+
 ## 0.12.0
 
 - **BREAKING (experimental, never activated): the anonymous-membership presentation no longer carries any revocation

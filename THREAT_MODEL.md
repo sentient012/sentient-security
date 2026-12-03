@@ -60,9 +60,33 @@ specification and claimed properties. In brief:
   post-quantum forward secrecy and post-compromise security at epoch granularity
   from the sparse ML-KEM ratchet. It is inspired by Signal's SPQR / Triple Ratchet
   and is **not** compatible with or equivalent to it.
-- Not provided: metadata protection, header encryption, protection against a
-  device while it is compromised, guaranteed erasure of secrets from JavaScript
-  memory.
+  - *Note added 2026-12-03.* The published position is now more specific, and the
+    earlier statement should not be read as vague rather than accurate. Signal's
+    Double Ratchet specification, **revision 4 (2025-11-04)**, contains the SPQR
+    (section 5) and Triple Ratchet (section 6) construction in full, and the
+    ML-KEM Braid SCKA has its own Signal specification whose section 4 places it
+    **in the public domain**. `sentient-tr-v1` follows that construction in
+    structure and in `KDF_HYBRID` / `KDF_SCKA_RK` / `KDF_SCKA_INIT`, but it does
+    **not** implement the ML-KEM Braid and is not wire-compatible, so its
+    post-compromise recovery takes more messages than Signal's. Full comparison:
+    `docs/ratchet-specialist-review-brief.md`. Security properties and their
+    status (tested / argued / unasserted — none proven): `docs/triple-ratchet-v1.md`
+    sections 7-9. Nothing here is a parity claim.
+- Sender metadata: the modern 1:1 path is delivered through a sealed mailbox, so the transport
+  server does not need a sender identity to route a message. That is a real reduction, not
+  anonymity: see the dated note below for what remains observable.
+- Not provided: header encryption, protection against a device while it is compromised,
+  guaranteed erasure of secrets from JavaScript memory.
+
+> **2026-12-03 — correction to the metadata statement above.** This section previously said
+> "Not provided: metadata protection". That was stale: modern 1:1 messaging has used an anonymous
+> sealed mailbox and content-free push signals for some time, and the current delivery path stores
+> no sender column. What the sealed path does *not* provide, and what this document must not imply
+> it provides: protection from traffic analysis, from recipient-mailbox access patterns, from IP
+> address, push-token, TURN or timing correlation, or from an operator who controls several of the
+> corroborating services. The relay that fronts directory lookups still runs inside Sentient's own
+> project, and no independent witness, relay or rollback-anchor operator is enrolled. Historical
+> statements in this file are left as written and superseded by this note rather than rewritten.
 
 ## sentient-hybrid-v1 (consumer direct messages, compatibility)
 
@@ -99,6 +123,28 @@ Not guaranteed:
 - **Plaintext rows.** Clients render a stored message that has no encrypted
   payload as "Not end-to-end encrypted:". Such rows can only be legacy
   messages, or rows written by a modified client or by the server itself.
+
+### 2026-12-02 — retirement status (SMAX-011)
+
+The statements above are the record of the protocol and are unchanged. Added now, as status rather than as
+revision: `sentient-hybrid-v1` is **retired for sending and strictly decrypt-only**.
+
+- The public `@sentient012/security/hybrid-v1` surface contains no message producer; the only producer is the
+  test-only fixture module, and a build-output scan enforces that.
+- `selectProtocol` never returns the legacy id for a pair pinned as upgraded (it returns the ratchet, or `blocked`,
+  which is a refusal and not a fallback); `classifyIncoming` reports a legacy message from such a pair as a
+  `downgrade` and never as authenticated. The legacy id can still be *returned* as a compatibility verdict for a pair
+  that has not upgraded and does not offer the session suite; nothing in this package can act on that verdict by
+  encrypting, and a test asserts that rather than assuming it.
+- Retained ciphertext stays readable: the suite decrypts ciphertext captured from the deployed client.
+- An aggregate inventory (`inventoryLegacyCiphertext`, `countClassifiedLegacyRows`) reports counts by format, row age
+  and key availability and never content.
+
+Not changed, and not fixable by retirement: this protocol never had cryptographic sender authentication, forward
+secrecy, post-compromise security or cryptographic replay protection. Re-encrypting old ciphertext under a newer
+protocol does **not** give it retroactive forward secrecy, and does not help a party who already holds the old
+ciphertext. Retention, end-of-support conditions and historical-key risk are stated in
+`docs/legacy-hybrid-v1-retirement.md`.
 
 ## Business protocol (sentient-business-*-v1)
 

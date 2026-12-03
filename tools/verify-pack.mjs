@@ -14,12 +14,21 @@ const allowed = [
   /^src\/(?!testing\/.*vector)[a-z0-9_-]+(\/[a-z0-9_-]+)*\.(js|ts)$/,
   // Vendored BSD-3-Clause code: its license, provenance note and upstream checksums ship with it.
   /^src\/third_party\/bbs-signatures\/(LICENSE|README\.md|UPSTREAM-SHA256SUMS)$/,
-  /^(LICENSE|NOTICE|README\.md|SECURITY\.md|THREAT_MODEL\.md|PROTOCOLS\.md|CHANGELOG\.md|THIRD_PARTY_NOTICES\.md|RESEARCHERS\.md|ROADMAP\.md|docs\/session-protocols\.md|docs\/witness-operators\.md|docs\/triple-ratchet-v1\.md|docs\/key-vault\.md|docs\/directory-privacy\.md|tools\/kt-witness-node\.mjs|tools\/directory-operator\.mjs|tools\/oblivious-relay-worker\.mjs|docs\/directory-operators\.md|docs\/secret-host\.md|package\.json)$/,
+  /^(LICENSE|NOTICE|README\.md|SECURITY\.md|THREAT_MODEL\.md|PROTOCOLS\.md|CHANGELOG\.md|THIRD_PARTY_NOTICES\.md|RESEARCHERS\.md|ROADMAP\.md|docs\/session-protocols\.md|docs\/witness-operators\.md|docs\/witness-operator-onboarding\.md|docs\/backup-anchor-operators\.md|docs\/ratchet-specialist-review-brief\.md|docs\/triple-ratchet-v1\.md|docs\/key-vault\.md|docs\/directory-privacy\.md|docs\/legacy-hybrid-v1-retirement\.md|docs\/franking-operations\.md|tools\/kt-witness-node\.mjs|tools\/directory-operator\.mjs|tools\/oblivious-relay-worker\.mjs|docs\/directory-operators\.md|docs\/secret-host\.md|docs\/operations\/least-privilege-roles\.md|docs\/operations\/credential-inventory\.md|docs\/operations\/monitoring\.md|docs\/operations\/incident-response\.md|docs\/release-trust-transition\.md|docs\/release-custody-policy\.md|docs\/release-trust-config\.json|package\.json)$/,
 ];
 const bad = files.filter((f) => !allowed.some((re) => re.test(f)));
 const forbidden = files.filter((f) => /testing\/.*vector|\.env|\.pem|\.key$|\.tgz$/.test(f));
-const secretRe = /(BEGIN [A-Z ]*PRIVATE KEY|sk_live_|eyJhbGciOi[A-Za-z0-9_-]{20,}\.|AKIA[0-9A-Z]{16}|webhook-secret|[a-z]{20}\.supabase\.co|service_role)/;
-const leaky = files.filter((f) => secretRe.test(readFileSync(f, "utf8")));
+// High-entropy secret shapes are rejected in EVERY shipped file.
+const secretRe = /(BEGIN [A-Z ]*PRIVATE KEY|sk_live_|eyJhbGciOi[A-Za-z0-9_-]{20,}\.|AKIA[0-9A-Z]{16}|webhook-secret|[a-z]{20}\.supabase\.co)/;
+// The bare role NAME is a different thing from the role's key. Documentation has to be able to name the Postgres role
+// it is describing, and a real service-role credential is a JWT, which `secretRe` above already catches in every file
+// including docs. So this token is rejected in code and artifacts only, never in Markdown.
+const roleNameRe = /service_role/;
+const leaky = files.filter((f) => {
+  const content = readFileSync(f, "utf8");
+  if (secretRe.test(content)) return true;
+  return !f.endsWith(".md") && roleNameRe.test(content);
+});
 console.log(`${info.name}@${info.version}: ${files.length} files, ${info.size} bytes packed, ${info.unpackedSize} unpacked`);
 console.log(`integrity ${info.integrity}\nshasum ${info.shasum}`);
 for (const f of files) console.log("  " + f);

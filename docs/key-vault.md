@@ -61,3 +61,62 @@ Requires founder-controlled mobile builds and devices (not done):
 5. Account wipe → vault empty (`find` of every label null), Keystore alias / Keychain items gone.
 6. Calls (consumer and Business Terminal) with vault call-signing keys: handshake signatures verify on the peer.
 7. Extraction check: app data backup / `run-as` copy of prefs or Keychain dump does not yield usable keys off-device.
+
+## Native record format (v2) — added 2026-12-03 (SMAX-005)
+
+A stored key record used to be `{kind, sealed, pub}` on iOS and `kind:blob:pub` on Android, with the
+secret sealed under the associated data `handle|kind`. The secret was authenticated; the public key
+stored beside it was not. An attacker able to rewrite the record without unwrapping anything could make
+the vault publish a public key its private key does not derive, or re-label a record as another kind.
+
+Both platforms now write and accept one versioned format:
+
+    {"v":2,"kind":"<kind>","alg":"<canonical alg>","pub":"<base64>","label":"<base64 or empty>","sealed":"<base64>"}
+
+- **Canonical and unambiguous.** One fixed-order JSON object with no whitespace. Every field a caller can
+  influence is base64 (`label` included, so no escaping exists and no escaping bug can exist), so both
+  platforms produce identical metadata for the same key.
+- **Everything that changes the meaning is authenticated.** The AEAD associated data is
+  `snt-key-vault-record-v2|2|<handle>|<kind>|<alg>|<pub>|<label>`. Version, handle, kind, canonical
+  algorithm name, the stored public key and the label binding are all covered, so a public-key swap, a
+  kind or algorithm substitution, a cross-handle transplant, a label redirection or a version downgrade
+  all fail the AEAD.
+- **The stored public key is a claim, not a trust anchor.** On every load the public key is re-derived
+  from the authenticated secret and compared with the stored one in constant time. A disagreement is
+  `vault_record_mismatch`.
+- **The public key is never returned unproven.** `publicKey` — in the React Native API and the host RPC —
+  goes through an authenticated read, so no path answers with a stored key the secret has not proved.
+- **Validation happens before use.** Exact key set only (a missing or extra field changes interpretation
+  and is refused), duplicate fields refused (the platform JSON parsers silently keep the last), version
+  must be exactly 2 with no fallback to the older format, the public key must have the exact encoding
+  length for its kind (32 / 1184 / 1952 bytes), and the sealed blob must be non-empty.
+
+### Migration
+
+Legacy records (iOS JSON and the Android `kind:blob:pub` form) are migrated on first load: the secret is
+opened under the old AAD, the public key is recomputed from it and compared with the legacy stored value,
+and only then is the v2 record written in **one atomic store operation**. A disagreement fails closed —
+the record is kept, the identity is kept, and the failure is reported; a key is never silently regenerated
+and history is never deleted.
+
+The migration marker is written **last**, so a crash between the two writes leaves a valid v2 record that
+loads normally (migration is idempotent and retryable) and never a v1 record plus a marker. A v1 record for
+a handle that carries a marker is `vault_record_rollback`: that is a rollback to the weaker format, not
+history. The marker is deleted with the record.
+
+### Nonextractable hardware keys
+
+This vault always holds a wrapped secret it can open, so re-derivation is the binding. A future key kind
+whose private material is genuinely nonextractable must not be bound by exporting it to rebuild metadata;
+it must seal its public key and hardware attestation identity under this same associated data and fail
+closed on any mismatch.
+
+### Conformance
+
+`tests/helpers/vault-record.cjs` (application repository) is the normative reference for this format, and
+`tests/vault-record-format.test.cjs` executes the full mutation matrix — modified public key, modified
+ciphertext, modified version, kind and algorithm substitution, handle transplant, label redirection,
+malformed encoding, unknown fields, rollback, interrupted migration, concurrency and transfer — with real
+AES-256-GCM, Ed25519, X25519, ML-KEM-768 and ML-DSA-65 operations. **Native execution remains unverified
+until the device matrix is run**; this documentation and those tests describe and check source
+behaviour, not device behaviour.

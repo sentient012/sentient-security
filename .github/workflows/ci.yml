@@ -18,9 +18,10 @@ jobs:
         with: { node-version: "${{ matrix.node }}" }
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
-      - run: npm test
+      # Deterministic order (SMAX-007): the unit gate builds once and runs from that build; the packed-consumer
+      # gate builds and packs in its own temp copy afterwards. Nothing rebuilds `dist/` while a test imports it.
+      - run: npm run test:all
       - run: npm run verify:pack
-      - run: npm run test:packed
       - run: npm audit --omit=dev --audit-level=low
       - run: node tools/scan-secrets.mjs
   codeql:

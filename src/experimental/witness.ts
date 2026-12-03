@@ -31,7 +31,7 @@ import { ristretto255_oprf } from "@noble/curves/ed25519.js";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 
 import { signHybrid, verifyHybrid } from "../business/core.js";
-import { type LogPublicKey, type SignedTreeHead, verifyConsistency, verifyTreeHead } from "./transparency.js";
+import { evaluateTreeHead, type LogPublicKey, type SignedTreeHead, verifyConsistency, verifyEntryInclusion, verifyTreeHead } from "./transparency.js";
 import { canonicalize } from "../encoding/index.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 
@@ -125,22 +125,35 @@ export function verifyCosignedHead(params: { head: Checkpoint; cosignatures: unk
   return { ok: seen.size >= quorum, count: seen.size, witnesses: [...seen] };
 }
 
-/** Anyone holding two log-signed heads can check a split view without trusting the reporter. */
+/**
+ * Anyone holding two log-signed heads can check a split view without trusting the reporter.
+ *
+ * The evidence must demonstrate what its `kind` claims. Previously a document labelled "equivocation" whose two heads
+ * had DIFFERENT sizes was accepted as proof, even though two differently sized heads prove nothing (they may simply be
+ * an append). Both kinds are now pinned to the only head pair that actually demonstrates them.
+ */
 export function verifyEquivocationEvidence(e: unknown, logKey: LogPublicKey, reporter?: WitnessPublicKey): boolean {
   if (!e || typeof e !== "object") return false;
   const ev = e as EquivocationEvidence;
   if (ev.v !== WITNESS_PROTOCOL || !verifyTreeHead(ev.first, logKey) || !verifyTreeHead(ev.second, logKey)) return false;
   if (ev.first.logId !== ev.second.logId) return false;
-  const proves = ev.kind === "rollback" ? ev.second.size < ev.first.size : ev.first.size === ev.second.size ? ev.first.root !== ev.second.root : ev.kind === "equivocation";
+  const rollback = ev.second.size < ev.first.size;
+  const equivocation = ev.first.size === ev.second.size && ev.first.root !== ev.second.root;
+  const proves = ev.kind === "rollback" ? rollback : ev.kind === "equivocation" ? equivocation : false;
   if (!proves) return false;
   if (!reporter) return true;
   const { signature, ...fields } = ev;
   return verifyHybrid(EVIDENCE_CONTEXT, fields, signature, reporter).both;
 }
 
-/** Client-side comparison of two heads it obtained through different paths (gossip). */
-export function detectSplitView(a: SignedTreeHead, b: SignedTreeHead, logKey: LogPublicKey): "consistent_or_unknown" | "split_view" {
-  if (!verifyTreeHead(a, logKey) || !verifyTreeHead(b, logKey) || a.logId !== b.logId) return "consistent_or_unknown";
+/**
+ * Client-side comparison of two heads it obtained through different paths (gossip).
+ *
+ * "unverifiable" is a distinct answer: a head that does not verify (forged, foreign log, malformed) tells the caller
+ * nothing at all. Collapsing that into the same value as agreement would let a monitor read a forged head as consent.
+ */
+export function detectSplitView(a: SignedTreeHead, b: SignedTreeHead, logKey: LogPublicKey): "consistent_or_unknown" | "split_view" | "unverifiable" {
+  if (!a || !b || !verifyTreeHead(a, logKey) || !verifyTreeHead(b, logKey) || a.logId !== b.logId) return "unverifiable";
   return a.size === b.size && a.root !== b.root ? "split_view" : "consistent_or_unknown";
 }
 
@@ -291,13 +304,120 @@ export function activeWitnesses(c: WitnessConfig, now: Date = new Date()): Confi
   return c.witnesses.filter((w) => Date.parse(w.validFrom) <= now.getTime() && (!w.revokedAt || Date.parse(w.revokedAt) > now.getTime()));
 }
 
-/** Head acceptance under a configuration: quorum distinct active witnesses from at least minOperators operators. */
-export function verifyCosignedHeadWithConfig(params: { head: Checkpoint; cosignatures: unknown[]; config: WitnessConfig; now?: Date }): { ok: boolean; count: number; operators: number; witnesses: string[]; reason?: string } {
+/**
+ * Head acceptance under a configuration: quorum distinct active witnesses from at least minOperators operators.
+ *
+ * Cosignatures from witnesses this configuration does not know, and from witnesses whose id is revoked or not yet
+ * valid, never count (fail closed). They are REPORTED rather than silently swallowed, so monitoring can tell "nobody
+ * cosigned" apart from "strangers cosigned and were ignored", which is the difference between an outage and someone
+ * else's key set.
+ */
+export function verifyCosignedHeadWithConfig(params: { head: Checkpoint; cosignatures: unknown[]; config: WitnessConfig; now?: Date }): {
+  ok: boolean; count: number; operators: number; witnesses: string[]; reason?: string;
+  unknownWitnesses: string[]; inactiveWitnesses: string[];
+} {
   const now = params.now ?? new Date();
-  if (Date.parse(params.config.expiresAt) <= now.getTime()) return { ok: false, count: 0, operators: 0, witnesses: [], reason: "config_expired" };
+  const empty = { count: 0, operators: 0, witnesses: [], unknownWitnesses: [], inactiveWitnesses: [] };
+  if (Date.parse(params.config.expiresAt) <= now.getTime()) return { ok: false, ...empty, reason: "config_expired" };
   const active = activeWitnesses(params.config, now);
+  const activeIds = new Set(active.map((w) => w.witnessId));
+  const configured = new Set(params.config.witnesses.map((w) => w.witnessId));
+  const unknownWitnesses = new Set<string>();
+  const inactiveWitnesses = new Set<string>();
+  for (const c of params.cosignatures || []) {
+    const id = (c as Cosignature | null)?.witnessId;
+    if (typeof id !== "string" || activeIds.has(id)) continue;
+    if (configured.has(id)) inactiveWitnesses.add(id);
+    else unknownWitnesses.add(id);
+  }
   const r = verifyCosignedHead({ head: params.head, cosignatures: params.cosignatures, witnesses: active, quorum: params.config.quorum, now });
   const operators = new Set(r.witnesses.map((id) => active.find((w) => w.witnessId === id)!.operator)).size;
   const ok = r.ok && operators >= params.config.minOperators;
-  return { ok, count: r.count, operators, witnesses: r.witnesses, ...(ok ? {} : { reason: r.ok ? "operators" : "quorum" }) };
+  return {
+    ok, count: r.count, operators, witnesses: r.witnesses,
+    unknownWitnesses: [...unknownWitnesses].sort(), inactiveWitnesses: [...inactiveWitnesses].sort(),
+    ...(ok ? {} : { reason: r.ok ? "operators" : "quorum" }),
+  };
+}
+
+// --- Client trust policy for a directory answer (SMAX-002, added 2026-12-03) -----------------------------
+//
+// The primitives above each answer a narrow question. A client needs one decision, and it must be impossible to reach
+// "allow" by accident:
+//
+//   * an ESTABLISHED session and a FIRST CONTACT are different states. A first contact is trust-on-first-use against
+//     the log's key; it must never be reported as if the identity had already been verified.
+//   * a CHANGED identity key is not a new beginning. It needs the user's explicit re-verification, so this function
+//     refuses instead of choosing for them.
+//   * every failure is a refusal. There is no branch here that returns "allow" because a check could not be run, and
+//     `reason: "network"` is reserved for the caller's transport failure, which is also a refusal for a NEW lookup
+//     while an already-established session continues on the state it verified earlier.
+//
+// Witnesses this configuration does not know, or whose id is revoked, never count towards the quorum; they are
+// reported separately so monitoring can tell an outage (nobody cosigned) from a foreign key set (strangers did).
+export type TrustFailureReason =
+  | "head_signature" | "head_future" | "head_stale" | "head_rollback" | "head_equivocation" | "head_inconsistent"
+  | "quorum_short" | "operators_short" | "config_expired" | "not_included" | "identity_changed" | "network";
+
+export type TrustDecision =
+  | {
+      allow: true;
+      /** `first_contact` is TOFU against the pinned log key. Only `verified_continuation` extends a verified history. */
+      basis: "first_contact" | "verified_continuation";
+      head: SignedTreeHead;
+      witnesses: string[];
+      operators: number;
+      /** Cosigner ids that did not count because they are unknown or revoked. Presence is not an error by itself. */
+      unaccountedWitnesses: string[];
+    }
+  | { allow: false; reason: TrustFailureReason; detail: Record<string, unknown> };
+
+export function evaluateDirectoryTrust(params: {
+  head: unknown;
+  cosignatures: unknown[];
+  config: WitnessConfig;
+  /** The last head this client accepted, or null on first contact. */
+  pinnedHead: SignedTreeHead | null;
+  consistency?: (Uint8Array | string)[];
+  logKey: LogPublicKey;
+  /** When supplied, the exact log entry the answer depends on must be included in this head. */
+  entry?: { value: string; index: number; path: (Uint8Array | string)[] };
+  /** The identity key the directory just returned, and the one this client already holds for this contact. */
+  identityKey?: string | null;
+  expectedIdentityKey?: string | null;
+  now?: Date;
+  maxAgeMs?: number;
+}): TrustDecision {
+  const now = params.now ?? new Date();
+  const verdict = evaluateTreeHead(params.pinnedHead, params.head, params.consistency ?? [], params.logKey, { now, maxAgeMs: params.maxAgeMs });
+  if (verdict.status === "rejected") {
+    return { allow: false, reason: `head_${verdict.reason}` as TrustFailureReason, detail: { headReason: verdict.reason } };
+  }
+  const head = (verdict as { head: SignedTreeHead }).head;
+  const q = verifyCosignedHeadWithConfig({ head, cosignatures: params.cosignatures, config: params.config, now });
+  if (!q.ok) {
+    const reason: TrustFailureReason = q.reason === "config_expired" ? "config_expired" : q.reason === "operators" ? "operators_short" : "quorum_short";
+    return {
+      allow: false,
+      reason,
+      detail: {
+        count: q.count, operators: q.operators, quorum: params.config.quorum, minOperators: params.config.minOperators,
+        unknownWitnesses: q.unknownWitnesses, inactiveWitnesses: q.inactiveWitnesses,
+      },
+    };
+  }
+  if (params.entry && !verifyEntryInclusion({ entry: params.entry.value, index: params.entry.index, head, path: params.entry.path })) {
+    return { allow: false, reason: "not_included", detail: { size: head.size } };
+  }
+  if (params.expectedIdentityKey && params.identityKey && params.expectedIdentityKey !== params.identityKey) {
+    return { allow: false, reason: "identity_changed", detail: { expected: params.expectedIdentityKey, presented: params.identityKey } };
+  }
+  return {
+    allow: true,
+    basis: params.pinnedHead === null ? "first_contact" : "verified_continuation",
+    head,
+    witnesses: q.witnesses,
+    operators: q.operators,
+    unaccountedWitnesses: [...q.unknownWitnesses, ...q.inactiveWitnesses],
+  };
 }

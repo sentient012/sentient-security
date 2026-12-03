@@ -220,19 +220,45 @@ export function issueSeparatedFrankingToken(params: { issuer: IssuerSecrets; ope
   return { ...unsigned, sigma };
 }
 
-/** What the opener (report verification) holds: opening keys by kid, trusted issuer PUBLIC keys, revoked kids. */
-export type OpenerKeyring = { openers: OpenerSecrets[]; issuers: HybridPublic[]; legacyIdentityKey?: string; revokedKids?: string[] };
+/**
+ * What the opener (report verification) holds: opening keys by kid, trusted issuer PUBLIC keys, revoked kids.
+ *
+ * SMAX-010: `revokedIssuers` revokes an ISSUER identity (not an opener key id), and `stampers` is the stamper role's
+ * delivery-stamp key(s). When `stampers` is configured a report MUST present its delivery stamp: the report path then
+ * checks the issuer key AND the stamp key, which is the separation the module has always described.
+ */
+export type OpenerKeyring = {
+  openers: OpenerSecrets[];
+  issuers: HybridPublic[];
+  legacyIdentityKey?: string;
+  revokedKids?: string[];
+  revokedIssuers?: string[];
+  stampers?: StamperSecrets[];
+};
+/** Evidence the recipient discloses with a report so the stamper's assertion can be checked. */
+export type DeliveryStampEvidence = { stamp: string; recipientUserId: string; deliveredAt: string };
 
-function verifyTokenAny(t: FrankingToken, issuers: HybridPublic[]): HybridPublic {
+function verifyTokenAny(t: FrankingToken, issuers: HybridPublic[], revokedIssuers?: string[]): HybridPublic {
   checkTokenShape(t);
   if (!Array.isArray(issuers) || !issuers.length) throw fail("token_signature");
-  for (const k of issuers) if (verifyHybridSync(TOKEN_CONTEXT, tokenBody(t), t.sigma, k)) return k;
-  throw fail("token_signature");
+  const revoked = new Set(revokedIssuers ?? []);
+  // A revoked issuer must not be able to authenticate a token merely by being pinned alongside live keys, so the
+  // live keys are tried first and revocation is reported only when it is the reason nothing else matched.
+  let signedByRevoked = false;
+  for (const k of issuers) {
+    if (!verifyHybridSync(TOKEN_CONTEXT, tokenBody(t), t.sigma, k)) continue;
+    if (revoked.has(issuerFingerprint(k))) {
+      signedByRevoked = true;
+      continue;
+    }
+    return k;
+  }
+  throw fail(signedByRevoked ? "issuer_revoked" : "token_signature");
 }
 
 /** OPENER: opens a token's holder. Requires a signature by one of the trusted issuer keys. */
 export function openSeparatedFrankingToken(ring: OpenerKeyring, token: FrankingToken): { senderUserId: string; senderDeviceId: string; issuedAt: string; kid: string } {
-  verifyTokenAny(token, ring.issuers);
+  verifyTokenAny(token, ring.issuers, ring.revokedIssuers);
   const x = String(token.x || "");
   let opened: { u?: unknown; d?: unknown; t?: unknown };
   let kid = "legacy";
@@ -268,15 +294,34 @@ export function openSeparatedFrankingToken(ring: OpenerKeyring, token: FrankingT
   return { senderUserId: opened.u, senderDeviceId: opened.d, issuedAt: token.issuedAt, kid };
 }
 
-/** OPENER: full report verification with role-separated keys (issuer PUBLIC keys only). */
-export function verifySeparatedFrankingReport(p: { fields: FrankedFields; franking: Franking; ring: OpenerKeyring }): { commitment: string; senderUserId: string; senderDeviceId: string; kid: string } {
+/**
+ * OPENER: full report verification with role-separated keys (issuer PUBLIC keys only).
+ *
+ * SMAX-010: when the connector is configured with stamper keys (`ring.stampers`), the delivery stamp is REQUIRED and
+ * verified here. Leaving `stampers` unset keeps the previous behaviour for a deployment that has not yet split the
+ * stamping role, so this is fail-closed where the role exists and unchanged where it does not.
+ */
+export function verifySeparatedFrankingReport(p: {
+  fields: FrankedFields;
+  franking: Franking;
+  ring: OpenerKeyring;
+  stamp?: DeliveryStampEvidence;
+}): { commitment: string; senderUserId: string; senderDeviceId: string; kid: string; stampVerified: boolean } {
   const c = checkCommitment({ fields: p.fields, franking: p.franking, moderator: p.ring.issuers?.[0] });
-  verifyTokenAny(p.franking.token, p.ring.issuers);
+  verifyTokenAny(p.franking.token, p.ring.issuers, p.ring.revokedIssuers);
   checkValidity(p.franking.token, p.fields.sentAt);
   if (!verifyHybridSync(MESSAGE_CONTEXT, messageBody(c, p.franking.token), p.franking.signature, p.franking.token.epk)) throw fail("signature");
   const holder = openSeparatedFrankingToken(p.ring, p.franking.token);
   if (holder.senderUserId !== p.fields.senderUserId || holder.senderDeviceId !== p.fields.senderDeviceId) throw fail("sender_mismatch");
-  return { commitment: c, senderUserId: holder.senderUserId, senderDeviceId: holder.senderDeviceId, kid: holder.kid };
+  let stampVerified = false;
+  if (p.ring.stampers?.length) {
+    if (!p.stamp) throw fail("stamp_required");
+    // The stamp must name the recipient the report is about: a stamp for anybody else proves a different delivery.
+    if (p.stamp.recipientUserId !== p.fields.recipientUserId) throw fail("stamp_recipient");
+    verifyFrankingDeliveryStamp({ stampers: p.ring.stampers, ...p.stamp, commitment: c });
+    stampVerified = true;
+  }
+  return { commitment: c, senderUserId: holder.senderUserId, senderDeviceId: holder.senderDeviceId, kid: holder.kid, stampVerified };
 }
 
 function verifyHybridSync(context: string, body: unknown, sig: HybridSig, pub: HybridPublic): boolean {
@@ -405,4 +450,104 @@ export function frankingStamp(serverKey: Uint8Array, commitment: string, recipie
 async function anyAsync(body: unknown, sig: HybridSig, keys: HybridPublic | HybridPublic[] | undefined): Promise<boolean> {
   for (const k of ([] as HybridPublic[]).concat(keys ?? [])) if (await verifyHybridAsync(TOKEN_CONTEXT, body, sig, k)) return true;
   return false;
+}
+
+// --- STAMPER role and role-separation enforcement (SMAX-010) ------------------------------------
+//
+// The three server roles hold three DIFFERENT secrets and none of them can perform another's operation:
+//   ISSUER  (IssuerSecrets)  : hybrid signing seeds. Issues tokens. Cannot open a holder, cannot stamp.
+//   OPENER  (OpenerSecrets)  : X25519 + ML-KEM-768 opening keys. Opens holders. Holds issuer PUBLIC keys only.
+//   STAMPER (StamperSecrets) : delivery-stamp HMAC key. Stamps delivered commitments, and VERIFIES a stamp presented
+//                              with a report. Never sees the sender, the message or the token holder.
+// `verifySeparatedFrankingReport` previously described this separation but could not enforce the stamp half, because no
+// verification function existed. It does now, and it is required whenever the connector is given stamper keys.
+
+/** The stamper (database) role's key. Never leaves the component that stamps deliveries. */
+export type StamperSecrets = { stampKey: string };
+
+export function newStamperSecrets(rand: (n: number) => Uint8Array = randomBytes): StamperSecrets {
+  return { stampKey: toB64(rand(32)) };
+}
+
+function stampKeyBytes(stamper: StamperSecrets): Uint8Array {
+  if (!stamper || typeof stamper.stampKey !== "string") throw fail("stamp_key");
+  const key = fromB64(stamper.stampKey);
+  if (key.length !== 32) throw fail("stamp_key");
+  return key;
+}
+
+/** STAMPER: the same bytes `private.franking_stamp` computes in SQL for a delivered commitment. */
+export function frankingDeliveryStamp(stamper: StamperSecrets, commitment: string, recipientUserId: string, deliveredAt: string): string {
+  return frankingStamp(stampKeyBytes(stamper), commitment, recipientUserId, deliveredAt);
+}
+
+/** Constant-time comparison, so a stamp check is not an oracle for a guess at another role's key. */
+function hexEqualConstantTime(a: string, b: string): boolean {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length || a.length === 0) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+/**
+ * STAMPER (or the report path acting for it): checks that exactly this commitment was delivered to this recipient at
+ * this time. Accepts a list of stamp keys so a rotation overlap can accept both. Returns the commitment.
+ */
+export function verifyFrankingDeliveryStamp(p: {
+  stampers: StamperSecrets[];
+  stamp: string;
+  commitment: string;
+  recipientUserId: string;
+  deliveredAt: string;
+}): string {
+  if (!Array.isArray(p.stampers) || !p.stampers.length) throw fail("stamp_required");
+  if (typeof p.stamp !== "string" || !/^[0-9a-f]{64}$/.test(p.stamp)) throw fail("stamp_format");
+  if (typeof p.commitment !== "string" || typeof p.recipientUserId !== "string" || typeof p.deliveredAt !== "string") throw fail("stamp_fields");
+  for (const s of p.stampers) {
+    const expected = frankingDeliveryStamp(s, p.commitment, p.recipientUserId, p.deliveredAt);
+    if (hexEqualConstantTime(expected, p.stamp)) return p.commitment;
+  }
+  throw fail("stamp_invalid");
+}
+
+/** A stable public identifier for an ISSUER identity, for revocation lists. Derived from public keys only. */
+export function issuerFingerprint(pub: HybridPublic): string {
+  checkPublic(pub);
+  return bytesToHex(sha256(utf8ToBytes(canonicalize({ v: FRANKING_PROTOCOL, ed25519: pub.ed25519, mlDsa: pub.mlDsa }))));
+}
+
+/**
+ * Refuses a deployment that hands the same secret to two roles, or hands a role no secret at all.
+ *
+ * Role names on one unrestricted service are not organisational separation. This catches the mechanical subset that
+ * CAN be checked: the issuer signing seeds, the opener opening keys and the stamper's stamp key must all be different
+ * values. It does not and cannot prove that three different people hold them.
+ */
+export function assertFrankingRolesSeparated(roles: { issuer?: IssuerSecrets; opener?: OpenerSecrets; stamper?: StamperSecrets }): true {
+  const claimed = new Map<string, string>();
+  const claim = (role: string, field: string, value: string | undefined) => {
+    if (typeof value !== "string" || !value) throw new FrankingError("role_material_missing", `${role}.${field} is required`);
+    const prior = claimed.get(value);
+    if (prior) throw new FrankingError("role_reuse", `${role}.${field} reuses key material already held by ${prior}`);
+    claimed.set(value, `${role}.${field}`);
+  };
+  if (roles.issuer) {
+    claim("issuer", "ed25519Seed", roles.issuer.ed25519Seed);
+    claim("issuer", "mlDsaSeed", roles.issuer.mlDsaSeed);
+  }
+  if (roles.opener) {
+    claim("opener", "x25519PrivateKey", roles.opener.x25519PrivateKey);
+    claim("opener", "mlKemSeed", roles.opener.mlKemSeed);
+  }
+  if (roles.stamper) claim("stamper", "stampKey", roles.stamper.stampKey);
+  if (claimed.size === 0) throw new FrankingError("role_material_missing", "no role was configured");
+  // An opener must never be able to sign: its public keys may not equal a pinned issuer's public keys.
+  if (roles.issuer && roles.opener) {
+    const issuerPub = issuerPublicKey(roles.issuer);
+    const openerPub = openerPublicKey(roles.opener);
+    if (issuerPub.ed25519 === openerPub.x25519PublicKey || issuerPub.mlDsa === openerPub.mlKemPublicKey) {
+      throw new FrankingError("role_reuse", "opener public keys coincide with issuer public keys");
+    }
+  }
+  return true;
 }

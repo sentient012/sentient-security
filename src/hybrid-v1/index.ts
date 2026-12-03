@@ -37,6 +37,18 @@ export const PROTOCOL_VERSION = "sentient-hybrid-v1" as const;
 export const ALGORITHM = "X25519+ML-KEM-768/XChaCha20-Poly1305" as const;
 export const DEVICE_KEY_SUFFIX = ":hybrid-v1";
 
+/*
+ * Retained-ciphertext inventory (SMAX-011). Decrypt/classify only: it counts stored ciphertext by format, row age and
+ * key availability and never returns content. Declared here so the retired protocol's whole surface is one import.
+ */
+export { countClassifiedLegacyRows, inventoryLegacyCiphertext } from "./inventory.js";
+export type {
+  LegacyAgeBucket,
+  LegacyCiphertextInventory,
+  LegacyCiphertextInventoryEntry,
+  LegacyEnvelopeCountBucket,
+} from "./inventory.js";
+
 export type RandomSource = (length: number) => Uint8Array;
 
 export type DevicePublicKeyBundle = {

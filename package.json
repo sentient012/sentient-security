@@ -1,6 +1,6 @@
 {
   "name": "@sentient012/security",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "The cryptographic core of the Sentient app and Sentient Business Terminal: post-quantum (X25519 + ML-KEM-768) key agreement and ratcheting, signed device lists, identity verification, group sender keys, Business Terminal rosters, authenticated post-quantum calls, key transparency and two-key recovery, plus the formats used to interoperate with earlier Sentient releases.",
   "license": "Apache-2.0",
   "author": "Sentient",
@@ -33,13 +33,25 @@
     "ROADMAP.md",
     "tools/kt-witness-node.mjs",
     "docs/witness-operators.md",
+    "docs/witness-operator-onboarding.md",
+    "docs/backup-anchor-operators.md",
+    "docs/ratchet-specialist-review-brief.md",
     "docs/triple-ratchet-v1.md",
     "docs/key-vault.md",
+    "docs/legacy-hybrid-v1-retirement.md",
+    "docs/franking-operations.md",
     "docs/directory-privacy.md",
     "tools/directory-operator.mjs",
     "docs/directory-operators.md",
     "tools/oblivious-relay-worker.mjs",
-    "docs/secret-host.md"
+    "docs/secret-host.md",
+    "docs/operations/least-privilege-roles.md",
+    "docs/operations/credential-inventory.md",
+    "docs/operations/monitoring.md",
+    "docs/operations/incident-response.md",
+    "docs/release-trust-transition.md",
+    "docs/release-custody-policy.md",
+    "docs/release-trust-config.json"
   ],
   "exports": {
     "./package.json": "./package.json",
@@ -210,7 +222,8 @@
     "build": "node tools/clean.mjs && tsc -p tsconfig.build.json && node tools/build-host-bundle.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && tsc -p tsconfig.experimental.json && node --test test/*.test.mjs",
-    "test:packed": "node tools/test-packed.mjs",
+    "test:all": "npm run test && npm run test:packed",
+    "test:packed": "node tools/packed-consumer.mjs",
     "verify:pack": "node tools/verify-pack.mjs"
   },
   "dependencies": {

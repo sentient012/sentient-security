@@ -26,8 +26,38 @@ Clients never weaken a pinned policy.
 one -> sign config version+1 with the new keyId -> set `OBLIVIOUS_GATEWAY_CONFIG` -> after clients updated, remove the
 old key. The root secret stays offline.
 
+## Relay failure policy (added 2026-12-03)
+
+The relay is the only party that sees a client's address. What a client must do when it is unavailable is a security
+decision, not an availability one, and it is governed by the pinned `policy`:
+
+| Situation | `relay-required` | `relay-preferred` |
+|---|---|---|
+| Relay reachable | use it; never expose the query to the identity-linked service | use it |
+| Relay times out or errors | **refuse the lookup.** Do not fall back to a direct request | may fall back **only** with an explicit, visible downgrade state reported to the user and to telemetry |
+| Relay returns a malformed or wrong-size response | refuse; fixed padding is part of what hides query size | refuse |
+| Gateway key proof does not verify against the pinned directory key | refuse (`index_proof`); this is not a relay problem | refuse |
+| Policy not pinned yet (first contact) | treat as `relay-preferred` and record it as a downgrade until a policy is pinned | same |
+
+There is no configuration in which a client silently bypasses the relay and sends the query to the identity-linked
+gateway, because that is the one thing the relay exists to prevent.
+
+## Independent relay operation
+
+An independent relay must not be deployed inside Sentient's Supabase project or under a Cloudflare account Sentient
+controls; that makes it an internal component and the separation disappears. It needs a TLS endpoint, no storage, no
+log of request metadata, and no credential reaching Sentient's infrastructure. Resource requirement is small: the relay
+is a stateless forwarder with an in-memory rate limiter keyed by a salted hash of the address.
+
 ## What remains visible
 
 The gateway still evaluates the OPRF and holds the account->index mapping; collusion between relay and gateway
 operators removes the separation; timing across a client's two requests (OPRF, lookup) is visible at the relay; total
 request volume is visible to both. Two services run by the same organization provide no operator separation.
+
+## What remains for a real external relay operator
+
+An organisation that is not Sentient, with its own endpoint and administrators, willing to publish an operating
+statement and to refuse to log request metadata. Until that exists, the client policy above should be pinned to
+`relay-preferred` and the deployment must not be described as having an independent relay; today Sentient's own relay
+means there is **no** operator separation.

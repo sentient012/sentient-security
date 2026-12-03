@@ -112,4 +112,115 @@ end to end, fixed vectors `test/vectors/triple-ratchet-v1.json` from `tools/capt
 ## 6. Assurance
 
 No formal model (e.g. ProVerif/Tamarin/CryptoVerif) and no independent review exist. Both are required before any
-claim of equivalence with Signal's Triple Ratchet/SPQR.
+claim of equivalence with Signal's Triple Ratchet/SPQR. The review brief with the exact questions, the licensing
+analysis and the activation gates is `docs/ratchet-specialist-review-brief.md`.
+
+**Standards position, added 2026-12-03.** The published sources are now more complete than when this protocol was
+designed, and the record should say so:
+
+* *The Double Ratchet Algorithm*, **revision 4 (2025-11-04)**, contains section 5 (Sparse Post-Quantum Ratchet, including
+  5.1 SCKA, 5.2 external functions, 5.5/5.6 key schedules and 5.7 clearing past epochs) and section 6 (Triple Ratchet),
+  with recommended KDF instantiations in 7.2.
+* *The ML-KEM Braid Protocol* has its own Signal specification (revision 1, 2025-02-21, updated 2025-09-26) whose
+  section 4 places the document **in the public domain**.
+* Signal's reference implementation `signalapp/SparsePostQuantumRatchet` is **AGPL-3.0** and is not reusable by a
+  proprietary application. There is no permissively licensed implementation of either protocol.
+
+So the specification is implementable and the code is not reusable. This protocol follows the published construction in
+structure and in `KDF_HYBRID`/`KDF_SCKA_RK`/`KDF_SCKA_INIT`, but **does not implement the ML-KEM Braid** and is not
+wire-compatible. The element-by-element comparison is in `docs/ratchet-specialist-review-brief.md` §3; the consequence
+is that post-compromise recovery takes more messages here than in the Braid, because encapsulation cannot begin until the
+whole encapsulation key has arrived.
+
+## 7. Security-property definitions and their current status
+
+Each property is stated precisely enough to be falsified, then marked with what actually supports it. Four levels, and
+they are not interchangeable:
+
+* **T** — tested: an executable test fails if the property regresses (`test/triple-ratchet-v1.test.mjs`,
+  `test/experimental-ratchet.test.mjs`, `test/triple-ratchet-adversarial.test.mjs`).
+* **A** — argued: a reduction or argument exists in prose here, not machine-checked.
+* **U** — unasserted: no argument and no test; the property is intended but nothing establishes it.
+* **P** — proven: a machine-checked proof exists. **Nothing in this table is P.**
+
+| # | Property | Definition | Status | Where |
+|---|---|---|---|---|
+| 1 | Initial authenticated key establishment | Both parties agree on `skEc` and `skPq` through PQXDH, and `ad` binds both identities, so a session is not confusable with another pair. | A+T | `pqxdh.ts`, `test/experimental-ratchet.test.mjs` ("pqxdh: …") |
+| 2 | Classical forward secrecy | A state captured at time *t* cannot derive message keys for messages before *t*: chain keys are erased after each step and skipped keys are bounded. | A+T | "forward secrecy: a full copy of the CURRENT state…" |
+| 3 | Classical post-compromise security | After a DH ratchet step with fresh randomness, an adversary holding the previous DH private key cannot read new messages. | A+T | "post-compromise security: a stolen state stops working…" |
+| 4 | Post-quantum forward secrecy (epoch granularity) | A state captured at epoch *e* cannot derive keys for epochs `< e`: `root`, `auth`, chains and the decapsulation seed are overwritten on advance, and chains older than `PQ_RECV_EPOCHS_RETAINED` are deleted with their skipped keys. | A+T | "v1 SCKA: forward secrecy for epochs…"; adversarial model "epoch key erasure is observable in the PERSISTED state" |
+| 5 | Post-quantum post-compromise security | After a compromise, once one epoch completes **without active interference**, the adversary loses the post-quantum chain. An *active* adversary holding the state knows `auth_{e-1}` and can substitute the next transition, so PCS requires one clean epoch. | A+T | "post-compromise security — a stolen state stops decrypting after the next completed epochs" |
+| 6 | Continuous post-quantum key evolution | Epochs follow continuously with no message-count interval; the proposer alternates strictly by parity, so two parties never open the same epoch. | T | adversarial model "transition turns strictly alternate" |
+| 7 | Recovery following state compromise | Bounded by the vulnerable-message set in §4: every message until the second epoch after the compromise completes. | U | **quantification is exactly what specialist question §5.3 must settle** |
+| 8 | Key erasure | Secrets are overwritten in memory after use; the persisted state retains one `root`, one `auth`, the current chains and bounded skipped keys. JavaScript cannot guarantee memory zeroization. | T+A (with a stated limitation) | adversarial model "epoch key erasure…"; `wipe()` in `crypto-provider.ts` |
+| 9 | Replay resistance | Neither chain will derive a key index twice; a duplicate is refused with `ec_key_used` or `pq_key_used` and commits nothing. | T | "v1: replay, tampering…"; adversarial model rollback test |
+| 10 | Out-of-order, delayed and dropped messages | Skipped keys are stored per chain and per epoch up to `MAX_SKIP`; the erasure-coded transition tolerates loss and reordering of its chunks. | T | "tolerates 40% loss, reordering and duplicates" |
+| 11 | Simultaneous transitions | Unreachable by construction: `proposerOf(e)` is fixed by parity, so only one party may transmit an `ek` for a given epoch. | T | adversarial model "transition turns strictly alternate" |
+| 12 | Malicious transitions | A forged `ek`/`ct` needs `auth_{e-1}` *and* a valid AEAD message; a valid AEAD message with a substituted transition fails `pq_auth`, and nothing commits. | T | "a forged post-quantum transition is refused even inside a valid AEAD message" |
+| 13 | Session state rollback | Detected by the peer as key reuse; the stale state is strictly behind and `gen` makes a restore visible to the caller. Persistent rollback protection remains the caller's storage problem. | T (detection) / U (prevention) | adversarial model rollback test |
+| 14 | Device restoration | A restored device re-exposes only keys its state already held, and cannot rewind its peer. Multi-device = one independent session per device pair. | A+T | as 13 |
+| 15 | Device-transfer interactions | A transferred session state continues; a transferred *identity* is a new session and must not be presented as the old one. | U | not tested end to end; relies on caller behaviour |
+| 16 | Domain separation | Epoch, session (`ad`), protocol label and every header field are inside the AEAD associated data, and the hybrid key is `HKDF(salt=pq_mk, ikm=ec_mk)`, so EC and PQ contributions are not interchangeable. | T | adversarial model "domain separation" |
+| 17 | Hybrid security composition | Breaking the session requires breaking both X25519 and ML-KEM-768 (plus HKDF/HMAC/XChaCha20). The composition argument is prose, not a proof. | A | §4 above; specialist question §5.4 |
+
+## 8. Cross-implementation verification strategy
+
+A second implementation is the only way to show the specification is complete enough to be implemented by someone who
+did not write the first one.
+
+**What must be reproduced exactly**, byte for byte, from `test/vectors/triple-ratchet-v1.json` (produced by
+`tools/capture-tr-v1-vectors.mjs` with fixed randomness and a fixed clock):
+
+1. The `KDF_HYBRID` output for a given `(ec_mk, pq_mk)` and the derived AEAD key/nonce split.
+2. The epoch key schedule: `root_e`, both per-direction chain keys, and `auth_e` from a given `(root_{e-1}, ss_e)`.
+3. The transition payload layout: `P_ek = ek ‖ MAC` and `P_ct = ct ‖ MAC`, and the exact MAC input
+   `canon({v, kind, epoch}) ‖ body ‖ bind`.
+4. The chunk framing: the erasure-code evaluation points, the 160-byte default chunk, and the index cycle `0..254`.
+5. The canonical header encoding, which is AEAD associated data, including field order.
+6. The rejection codes, since a different code for the same condition usually means a different check order.
+
+**What interoperability would prove:** that the specification is unambiguous for the bytes above, that two independent
+teams read the state machine the same way, and that a wire-format change is detectable rather than silent.
+
+**What it would NOT prove:** nothing about security. Two implementations agreeing on a flawed protocol agree on a flaw.
+It also would not prove that Sentient's implementation is the *correct* reading, only that both are the same reading.
+Interoperability is a specification-quality result, not a security result, and must never be reported as the latter.
+
+## 9. Resource and denial-of-service bounds
+
+What an unauthenticated peer can force the receiver to do, and what bounds it. Every bound below is exercised in
+`test/triple-ratchet-adversarial.test.mjs` ("resource bounds an unauthenticated peer can reach are all enforced").
+
+| Bound | Value | What it stops | Enforced at |
+|---|---|---|---|
+| `MAX_SKIP` (per chain) | 1000 | a header claiming a huge gap, making the receiver derive unbounded message keys | `skipEc`, `pqRecvKey` |
+| `MAX_STORED_SKIPPED` (total) | 2000 | memory growth from many partly-advanced chains; oldest evicted | `storeSkipped` |
+| `MAX_CHUNKS` (chunk index space) | 255 | an unbounded chunk table for one transition | `validateHeader`, `processPq` |
+| Chunk size | 16–2048, fixed per session | a peer switching framing to waste decode work | `initPq`, and every message is checked against the session's own chunk size |
+| Chunk field length in the header | ≤ 4096 bytes | a single oversized header | `validateHeader` |
+| `MAX_PLAINTEXT_BYTES` | 64 KiB | an oversized plaintext | `encryptWith` |
+| Retained receiving epochs | current + 3 | unbounded per-epoch chain retention | `advance` |
+| Epoch value | `Number.isSafeInteger`, ≥ 0 | epoch wraparound and non-integer epochs | `validateHeader` |
+
+Ordering rule that makes these bounds meaningful: **the AEAD is verified before any transition state is consumed**
+(`processPq` runs after `decrypt`). An attacker who cannot forge a message cannot advance an epoch, allocate a chunk
+table entry, or commit skipped keys.
+
+One honest limit, stated rather than hidden: the classical chain requires up to `MAX_SKIP` HMAC steps for a message
+that claims a large gap, once per accepted message. That is bounded but repeatable, so a peer that is willing to be
+refused can still spend a receiver's CPU at a rate of ~1000 HMAC-SHA-256 per message. It is a small, deliberate cost of
+tolerating loss; it is not a vulnerability, and it is recorded here so it is not rediscovered as one.
+
+No unbounded path was found in this review. If one is found, it is a finding and a protocol change, not a silent
+tightening.
+
+## 10. Verification surfaces
+
+| Suite | What it covers |
+|---|---|
+| `test/triple-ratchet-v1.test.mjs` | erasure code, continuous epochs, 40 % loss/reorder/duplicates, passive-compromise recovery, epoch FS, replay/tamper/downgrade/shape, 400-case header fuzzing, forged transitions, PQXDH end to end, frozen vectors |
+| `test/experimental-ratchet.test.mjs` | randomized schedules, persistence across restarts, crash-before-persist, SessionMutex concurrency, KeySchedule cross-check against `node:crypto`, resource limits, device lists |
+| `test/triple-ratchet-adversarial.test.mjs` | **the adversarial state-machine model**: strict alternation, persisted-state rollback, domain separation across epoch/session/protocol/header, stalled-epoch liveness, serialized-state erasure, reachable resource bounds, v0 downgrade refusal |
+
+Passing all three is evidence about the implementation. It is not evidence about the protocol, and the distinction is
+the whole point of `docs/ratchet-specialist-review-brief.md` §6.
