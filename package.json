@@ -198,6 +198,10 @@
       "types": "./dist/experimental/anon-credential.d.ts",
       "default": "./dist/experimental/anon-credential.js"
     },
+    "./session/retention": {
+      "types": "./dist/experimental/retention.d.ts",
+      "default": "./dist/experimental/retention.js"
+    },
     "./session/private-group": {
       "types": "./dist/experimental/private-group.d.ts",
       "default": "./dist/experimental/private-group.js"
