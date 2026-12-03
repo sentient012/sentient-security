@@ -421,3 +421,101 @@ export function evaluateDirectoryTrust(params: {
     unaccountedWitnesses: [...q.unknownWitnesses, ...q.inactiveWitnesses],
   };
 }
+
+// --- Enforcement wrapper: what a passing evaluation is ALLOWED to mean (SMAX-002, added 2026-12-03) ---------
+//
+// `evaluateDirectoryTrust` answers "may this head be accepted". That is necessary but not sufficient: a deployment
+// can pass that check with a single operator's witnesses and still have no independent transparency guarantee. Two
+// modes exist, and the caller must name the one it is enforcing:
+//
+//   * `pinned-log`   — the supported mode today. The head is checked against the pinned log key and must carry the
+//                      configured witness quorum, but the witnesses are Sentient-operated. A pass here means
+//                      "append-only, log-signed, cosigned by the configured witnesses". It does NOT mean
+//                      independently witnessed, and `independence: "single_operator"` says so.
+//   * `witnessed`    — the stronger mode. Same checks PLUS at least MIN_INDEPENDENT_OPERATORS distinct operators
+//                      that the configuration marks `independent`. It fails closed with `independence_required`
+//                      while such operators are not enrolled, which is why it must be activated deliberately and
+//                      never silently downgraded to `pinned-log`.
+//
+// There is no third mode and no branch that turns a failed evaluation into an allow. A deployment that has not
+// enrolled independent operators keeps working in `pinned-log`; it just cannot claim independent transparency.
+export const DIRECTORY_TRUST_MODES = ["pinned-log", "witnessed"] as const;
+export type DirectoryTrustMode = (typeof DIRECTORY_TRUST_MODES)[number];
+/** "single_operator": the configured witnesses passed, but independence is not established. */
+export type TrustIndependence = "single_operator" | "independent_witnesses";
+
+export type TrustEnforcement =
+  | {
+      allow: true;
+      mode: DirectoryTrustMode;
+      independence: TrustIndependence;
+      basis: "first_contact" | "verified_continuation";
+      head: SignedTreeHead;
+      witnesses: string[];
+      operators: number;
+      independentOperators: number;
+      unaccountedWitnesses: string[];
+    }
+  | {
+      allow: false;
+      mode: DirectoryTrustMode;
+      /** Every `evaluateDirectoryTrust` refusal, plus the two this wrapper can add. */
+      reason: TrustFailureReason | "independence_required" | "mode_invalid";
+      detail: Record<string, unknown>;
+    };
+
+/** The documented activation requirement for `witnessed`. Two is a floor, not a target. */
+export const MIN_INDEPENDENT_OPERATORS = 2;
+
+/** Distinct operators among `witnessIds` that the configuration marks `independent` and that are active at `now`. */
+export function independentOperatorCount(config: WitnessConfig, witnessIds: string[], now: Date = new Date()): number {
+  const active = new Map(activeWitnesses(config, now).map((w) => [w.witnessId, w]));
+  const operators = new Set<string>();
+  for (const id of witnessIds) {
+    const w = active.get(id);
+    if (w?.independent) operators.add(w.operator);
+  }
+  return operators.size;
+}
+
+/**
+ * The single runtime authorization decision for directory material. Consumers must branch on `allow` and use
+ * `independence` to describe what they got; nothing may treat a refusal as consent.
+ */
+export function enforceDirectoryTrust(
+  params: Parameters<typeof evaluateDirectoryTrust>[0] & { mode: DirectoryTrustMode; minIndependentOperators?: number },
+): TrustEnforcement {
+  const mode = params.mode;
+  if (!(DIRECTORY_TRUST_MODES as readonly string[]).includes(mode)) {
+    return { allow: false, mode, reason: "mode_invalid", detail: { mode } };
+  }
+  const decision = evaluateDirectoryTrust(params);
+  if (!decision.allow) return { allow: false, mode, reason: decision.reason, detail: decision.detail };
+  const now = params.now ?? new Date();
+  const independentOperators = independentOperatorCount(params.config, decision.witnesses, now);
+  if (mode === "witnessed") {
+    const required = Math.max(MIN_INDEPENDENT_OPERATORS, params.minIndependentOperators ?? MIN_INDEPENDENT_OPERATORS);
+    if (params.config.minOperators < required || independentOperators < required) {
+      // Fail closed. Silent fall-back to `pinned-log` would report a weaker guarantee as the stronger one.
+      return {
+        allow: false,
+        mode,
+        reason: "independence_required",
+        detail: {
+          independentOperators, minOperators: params.config.minOperators, required,
+          witnesses: decision.witnesses, quorum: params.config.quorum,
+        },
+      };
+    }
+    return {
+      allow: true, mode, independence: "independent_witnesses", basis: decision.basis, head: decision.head,
+      witnesses: decision.witnesses, operators: decision.operators, independentOperators,
+      unaccountedWitnesses: decision.unaccountedWitnesses,
+    };
+  }
+  return {
+    allow: true, mode, independence: "single_operator", basis: decision.basis, head: decision.head,
+    witnesses: decision.witnesses, operators: decision.operators, independentOperators,
+    unaccountedWitnesses: decision.unaccountedWitnesses,
+  };
+}

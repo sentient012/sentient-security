@@ -20,7 +20,12 @@ const tarball = resolve(process.argv[2] || join(repo, "..", "npm-release", "sent
 const outDir = resolve(process.argv[3] || join(repo, "..", "audit-reports", "evidence-0.12.0-independent-audit-remediation", "artifact"));
 const appRoot = resolve(repo, "..", "sentient-app");
 const websiteRoot = resolve(repo, "..", "sentient-website");
-const vendorDir = join(websiteRoot, "supabase", "functions", "_vendor", "security-0.12.0");
+/**
+ * The vendored Edge-Function copy belongs to a specific version, so it is derived from the archive being verified
+ * (or given explicitly as argv[4]). Hard-coding it made this tool compare a 0.13.0 archive against a 0.12.0 vendor
+ * directory, which conflated "the candidate is wrong" with "the consumer still adopts the published baseline".
+ */
+const vendorDirArg = process.argv[4] ? resolve(process.argv[4]) : null;
 const nativeDirs = [
   join(appRoot, "modules", "sentient-key-vault", "android", "src", "main", "assets"),
   join(appRoot, "modules", "sentient-key-vault", "ios", "host"),
@@ -101,6 +106,36 @@ const native = nativeDirs.map((dir) => {
   };
 });
 
+/**
+ * TWO STATES, TWO VERDICTS (they are not the same claim):
+ *
+ *   CANDIDATE     this exact unpublished archive: every member equals the checkout it was built from, both native
+ *                 bundles carry the same host build, and the consumer's vendored copy of THIS version equals it.
+ *   PUBLISHED     what the consumers' manifests still declare and what their node_modules resolves. It must remain
+ *                 the published 0.12.0 until publication is authorised, so it is reported, not "verified against".
+ *
+ * Before this split, a candidate whose consumer had not adopted it yet was reported as an artifact failure, which is
+ * true of the adoption and false of the archive.
+ */
+const vendorDir = vendorDirArg || join(websiteRoot, "supabase", "functions", "_vendor", `security-${pkgJson.version}`);
+const readJsonIf = (f) => (existsSync(f) ? JSON.parse(readFileSync(f, "utf8")) : null);
+const publishedBaseline = [
+  { consumer: "sentient-app", dir: appRoot },
+  { consumer: "sentient-website", dir: websiteRoot },
+].map(({ consumer, dir }) => {
+  const declared = (readJsonIf(join(dir, "package.json"))?.dependencies || {})["@sentient012/security"] ?? null;
+  const resolved = readJsonIf(join(dir, "node_modules", "@sentient012", "security", "package.json"))?.version ?? null;
+  const staged = resolved !== null && resolved === pkgJson.version;
+  return {
+    consumer,
+    declaredInManifest: declared,
+    resolvedInNodeModules: resolved,
+    /** A staged install is a deliberate pre-publication test state; it is never a production adoption. */
+    stagedInstallOfCandidate: staged,
+    manifestUnchangedFromPublishedBaseline: declared !== null && declared !== pkgJson.version,
+  };
+});
+
 // The vendor directory's own bookkeeping files have no dist/ peer; SHA256SUMS covers every module.
 const VENDOR_META = new Set(["README.md", "SHA256SUMS", "deno.json"]);
 const vendorFiles = existsSync(vendorDir) ? walk(vendorDir).filter((rel) => !VENDOR_META.has(rel)) : [];
@@ -139,19 +174,31 @@ const report = {
   mismatches,
   hostBundle: { sha256: hostHash, pinned: hostPinned, selfConsistent: hostSelfConsistent },
   native,
-  vendor: { files: vendor.length, mismatch: vendor.filter((v) => !v.matchesPackage), sumsOk: sums.every((s) => s.ok), sums },
+  vendor: { dir: vendorDir, version: pkgJson.version, exists: existsSync(vendorDir), files: vendor.length, mismatch: vendor.filter((v) => !v.matchesPackage), sumsOk: sums.every((s) => s.ok), sums },
+  publishedBaseline,
 };
 writeFileSync(join(outDir, "artifact-verification.json"), JSON.stringify(report, null, 2));
 writeFileSync(join(outDir, "artifact-members.json"), JSON.stringify(members, null, 2));
 
-const ok = mismatches.length === 0 && hostSelfConsistent && native.every((n) => n.matchesPackage) && vendor.every((v) => v.matchesPackage) && report.vendor.sumsOk;
+/**
+ * The candidate verdict covers only what the candidate can be held to before publication. A consumer still resolving
+ * the published version is recorded, not counted as a candidate defect; a consumer whose vendored copy of THIS
+ * version differs is.
+ */
+const candidateOk = mismatches.length === 0 && hostSelfConsistent && native.every((n) => n.matchesPackage)
+  && existsSync(vendorDir) && vendor.length > 0 && vendor.every((v) => v.matchesPackage) && report.vendor.sumsOk;
+const ok = candidateOk;
 console.log(`${pkgJson.name}@${pkgJson.version} ${bytes.length} bytes`);
 console.log(`sha256    ${sha256}`);
 console.log(`integrity ${integrity}`);
 console.log(`members   ${members.length} (${matched} match the checkout, ${mismatches.length} mismatched)`);
 console.log(`host      ${hostHash} ${hostSelfConsistent ? "(matches its .sha256)" : "(DIGEST MISMATCH)"}`);
 for (const n of native) console.log(`native    ${n.dir} ${n.sha256} ${n.matchesPackage ? "matches package" : "DIFFERS FROM PACKAGE"}`);
-console.log(`vendor    ${vendor.length} files, ${vendor.filter((v) => !v.matchesPackage).length} mismatched, SHA256SUMS ${report.vendor.sumsOk ? "consistent" : "INCONSISTENT"}`);
+console.log(`vendor    ${vendor.length} files under ${vendorDir.replace(/\\/g, "/")}, ${vendor.filter((v) => !v.matchesPackage).length} mismatched, SHA256SUMS ${report.vendor.sumsOk ? "consistent" : "INCONSISTENT"}`);
 for (const m of mismatches.slice(0, 20)) console.log(`  MISMATCH ${m.path}: ${m.reason}`);
-console.log(ok ? "ARTIFACT: VERIFIED" : "ARTIFACT: NOT VERIFIED");
+for (const b of publishedBaseline) {
+  console.log(`baseline  ${b.consumer}: manifest ${b.declaredInManifest}, node_modules ${b.resolvedInNodeModules}${b.stagedInstallOfCandidate ? " (STAGED candidate install — not a production adoption)" : ""}`);
+}
+console.log(candidateOk ? "CANDIDATE ARTIFACT: VERIFIED" : "CANDIDATE ARTIFACT: NOT VERIFIED");
+console.log(`PUBLISHED BASELINE: ${publishedBaseline.every((b) => b.manifestUnchangedFromPublishedBaseline) ? "UNCHANGED (manifests do not reference the candidate)" : "REFERENCES THE CANDIDATE — publication not authorised"}`);
 process.exit(ok ? 0 : 1);
