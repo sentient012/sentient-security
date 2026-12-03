@@ -273,3 +273,147 @@ export function issuerKeyFromSet(set: IssuerKeySet, purpose: string, kid: string
   const k = set.keys.find((x) => x.kid === kid && x.purpose === purpose);
   return k && k.publicKey === publicKey ? k.publicKey : null;
 }
+
+/* ------------------------------ presentation and issuance enforcement (B2 / SMAX-004, 0.13.0) --- */
+//
+// `verifyPresentation` proves a credential is authentic, unexpired and bound to exactly one request.
+// It deliberately does not decide what happens NEXT, and a verifier that only calls it accepts the
+// same presentation twice and an unlimited number per holder. This gate is that decision, and it is
+// written so the permissive answer cannot be reached by accident:
+//
+//   * REPLAY. A presentation's `spentId` is accepted once. It is kept for at least `REPLAY_WINDOW_MS`
+//     (one hour by default, never shorter than the freshness skew `verifyPresentation` allows),
+//     because dropping a spent id while the presentation is still fresh re-opens replay. Only after
+//     that window can the entry age out, and by then the presentation is stale anyway.
+//   * MISUSE. At most `maxPerPseudonym` presentations per pseudonym inside `quotaWindowMs`, so one
+//     holder of one credential in one scope cannot spend it an unbounded number of times.
+//   * ISSUANCE. At most `maxIssuancesPerAccount` issuances per (account, issuer key) inside the same
+//     window, so a stolen endpoint cannot mint an unbounded series of credentials.
+//   * REVOCATION. A revoked issuer key `kid` is refused for BOTH presentation and issuance, and the
+//     revocation is permanent. Rotation therefore needs a NEW kid: a removed holder's old credential
+//     cannot be re-presented under a key the issuer retired, and a removed account cannot be re-issued
+//     under the same kid. This is the local enforcement of the removed-member floor; the server-side
+//     transaction remains authoritative for issuance.
+//   * CAPACITY. Memory is bounded, and the bound is a REFUSAL: evicting a live spent id would turn it
+//     back into a replayable presentation, so the gate refuses new presentations instead.
+//
+// NOT provided, stated exactly: it cannot stop an eligible holder that runs a presentation for someone
+// else (the gate has no identity to check), it does not make presentations linkable (a pseudonym is
+// still scope-scoped), and it does not replace the server-side refusal of issuance to a removed
+// member. It enforces single use and the issuance and revocation floor locally.
+
+export const REPLAY_WINDOW_MS = 60 * 60 * 1000;
+export const GATE_QUOTA_WINDOW_MS = 24 * 60 * 60 * 1000;
+/** The default freshness skew `verifyPresentation` accepts, in seconds. */
+export const PRESENTATION_MAX_SKEW_SECONDS = 300;
+
+export type SpendRefusal = "presentation" | "replay" | "pseudonym_quota" | "issuer_key_revoked" | "capacity";
+export type SpendOutcome = { ok: true; pseudonym: string; remaining: number } | { ok: false; reason: SpendRefusal };
+export type IssuanceRefusal = "account" | "issuer_key_revoked" | "issuance_rate" | "capacity";
+export type IssuanceOutcome = { ok: true; remaining: number } | { ok: false; reason: IssuanceRefusal };
+
+export type CredentialGate = {
+  spend(verified: Pick<Verified, "pseudonym" | "spentId">, issuerKeyId: string, at?: Date): SpendOutcome;
+  authorizeIssuance(accountId: string, issuerKeyId: string, at?: Date): IssuanceOutcome;
+  revokeIssuerKey(issuerKeyId: string): void;
+  isIssuerKeyRevoked(issuerKeyId: string): boolean;
+  prune(at?: Date): void;
+  snapshot(): { spent: number; pseudonyms: number; issuanceBuckets: number; revokedKeys: number; accepted: number; refused: number };
+};
+
+/**
+ * Create the enforcement gate. Every window is injected so a test (and an operator) can pin the exact
+ * behaviour; the defaults are the published ones, not hidden state.
+ */
+export function createCredentialGate(options: { maxPerPseudonym?: number; maxIssuancesPerAccount?: number; quotaWindowMs?: number; replayWindowMs?: number; maxEntries?: number } = {}): CredentialGate {
+  const maxPerPseudonym = Math.max(options.maxPerPseudonym ?? 8, 1);
+  const maxIssuances = Math.max(options.maxIssuancesPerAccount ?? 4, 1);
+  const quotaWindowMs = Math.max(options.quotaWindowMs ?? GATE_QUOTA_WINDOW_MS, 1);
+  // The replay window can be raised, never lowered below the freshness skew: a shorter window would
+  // accept a replay of a presentation that verifyPresentation still considers fresh.
+  const replayWindowMs = Math.max(options.replayWindowMs ?? REPLAY_WINDOW_MS, (PRESENTATION_MAX_SKEW_SECONDS + 60) * 1000);
+  const maxEntries = Math.max(options.maxEntries ?? 100_000, 1);
+  const spent = new Map<string, number>();
+  const pseudonymUse = new Map<string, number[]>();
+  const issuance = new Map<string, number[]>();
+  const revoked = new Set<string>();
+  const counters = { accepted: 0, refused: 0 };
+  const hexOf = (value: unknown, chars: number) => typeof value === "string" && new RegExp(`^[0-9a-f]{${chars}}$`).test(value);
+
+  function prune(t: number): void {
+    for (const [id, when] of spent) if (t - when > replayWindowMs) spent.delete(id);
+    for (const [key, times] of pseudonymUse) {
+      const live = times.filter((when) => when > t - quotaWindowMs);
+      if (live.length) pseudonymUse.set(key, live);
+      else pseudonymUse.delete(key);
+    }
+    for (const [key, times] of issuance) {
+      const live = times.filter((when) => when > t - quotaWindowMs);
+      if (live.length) issuance.set(key, live);
+      else issuance.delete(key);
+    }
+  }
+
+  function spend(verified: Pick<Verified, "pseudonym" | "spentId">, issuerKeyId: string, at: Date = new Date()): SpendOutcome {
+    const reject = (reason: SpendRefusal): SpendOutcome => {
+      counters.refused += 1;
+      return { ok: false, reason };
+    };
+    const t = at.getTime();
+    const result = verified as { pseudonym?: unknown; spentId?: unknown } | null | undefined;
+    const pseudonym = result?.pseudonym;
+    const spentId = result?.spentId;
+    // A malformed verification result is not evidence of a valid presentation.
+    if (!hexOf(pseudonym, 96) || !hexOf(spentId, 64) || typeof issuerKeyId !== "string" || !issuerKeyId) return reject("presentation");
+    if (revoked.has(issuerKeyId)) return reject("issuer_key_revoked");
+    prune(t);
+    const id = spentId as string;
+    const scope = pseudonym as string;
+    if (spent.has(id)) return reject("replay");
+    const uses = pseudonymUse.get(scope) ?? [];
+    if (uses.length >= maxPerPseudonym) return reject("pseudonym_quota");
+    if (spent.size >= maxEntries || pseudonymUse.size >= maxEntries) return reject("capacity");
+    spent.set(id, t);
+    uses.push(t);
+    pseudonymUse.set(scope, uses);
+    counters.accepted += 1;
+    return { ok: true, pseudonym: scope, remaining: Math.max(0, maxPerPseudonym - uses.length) };
+  }
+
+  function authorizeIssuance(accountId: string, issuerKeyId: string, at: Date = new Date()): IssuanceOutcome {
+    const reject = (reason: IssuanceRefusal): IssuanceOutcome => {
+      counters.refused += 1;
+      return { ok: false, reason };
+    };
+    if (typeof accountId !== "string" || !accountId || accountId.length > 256) return reject("account");
+    if (typeof issuerKeyId !== "string" || !issuerKeyId) return reject("issuer_key_revoked");
+    const t = at.getTime();
+    if (revoked.has(issuerKeyId)) return reject("issuer_key_revoked");
+    prune(t);
+    const key = `${issuerKeyId}|${accountId}`;
+    const times = issuance.get(key) ?? [];
+    if (times.length >= maxIssuances) return reject("issuance_rate");
+    if (issuance.size >= maxEntries) return reject("capacity");
+    times.push(t);
+    issuance.set(key, times);
+    counters.accepted += 1;
+    return { ok: true, remaining: Math.max(0, maxIssuances - times.length) };
+  }
+
+  function revokeIssuerKey(issuerKeyId: string): void {
+    if (typeof issuerKeyId !== "string" || !issuerKeyId) throw fail("issuer_key");
+    revoked.add(issuerKeyId);
+  }
+
+  return {
+    spend,
+    authorizeIssuance,
+    revokeIssuerKey,
+    isIssuerKeyRevoked: (issuerKeyId: string) => revoked.has(issuerKeyId),
+    prune: (at: Date = new Date()) => prune(at.getTime()),
+    snapshot: () => ({
+      spent: spent.size, pseudonyms: pseudonymUse.size, issuanceBuckets: issuance.size,
+      revokedKeys: revoked.size, accepted: counters.accepted, refused: counters.refused,
+    }),
+  };
+}
