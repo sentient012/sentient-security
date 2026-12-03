@@ -519,3 +519,114 @@ export function enforceDirectoryTrust(
     unaccountedWitnesses: decision.unaccountedWitnesses,
   };
 }
+
+/* ------------------------------ quorum security model (B4 / SMAX-002, 0.13.0) ------------------ */
+//
+// The primitives above answer "did enough witnesses cosign this head". That is not a security
+// argument by itself: `quorum: 2` of three witnesses says nothing about what happens when one of them
+// is malicious, and two cosigned heads at the same size are only IMPOSSIBLE if every two quorums must
+// share an honest witness. This block makes the argument explicit and executable, so a deployment
+// cannot pick a policy that looks strong and still permits a split view.
+//
+// Threat model (stated, not assumed away):
+//   * the adversary may corrupt up to `malicious` witnesses by count. It does not need their keys on
+//     the client; it needs only their cosignatures, because it chooses which head each witness sees;
+//   * two quorums of `quorum` out of `witnesses` intersect in at least max(0, 2q - n) witnesses;
+//   * a split view is PREVENTED iff that guaranteed intersection contains an honest witness, i.e.
+//     2q - n > malicious (equivalently q > (n + malicious) / 2). With n = 3, q = 2 and one malicious
+//     witness, 2q - n = 1, so 2-of-3 does NOT prevent a split view: that witness plus one honest
+//     signer is a quorum, and so is that witness plus the OTHER honest signer;
+//   * otherwise a split view can still be cosigned, and the remaining defence is DETECTION: a client
+//     that obtains both heads can publish equivocation evidence and refuse the second, and peers that
+//     gossip compare. Detection is weaker than prevention because it needs someone to observe the
+//     inconsistency; a client that only ever sees one branch accepts it.
+//
+// Independence is an ORGANIZATIONAL property. `operators` counts the distinct operator ids the
+// configuration declares and `analyzeWitnessConfig` uses the witnesses NOT marked independent as the
+// corruption exposure (fail closed). Software can count operators; it cannot prove they are separately
+// governed, so `independent` stays the operator's attestation.
+
+export type QuorumPolicy = { witnesses: number; quorum: number; malicious: number; operators: number };
+
+export type QuorumAnalysis = {
+  ok: boolean;
+  witnesses: number;
+  quorum: number;
+  malicious: number;
+  operators: number;
+  /** Guaranteed common witnesses between any two quorums: max(0, 2q - n). */
+  intersection: number;
+  /** Largest malicious count under which a split view cannot be cosigned: intersection - 1. */
+  toleratedMalicious: number;
+  preventsEquivocation: boolean;
+  detectsEquivocation: boolean;
+  reason?: string;
+};
+
+/**
+ * Evaluate a quorum policy. A shape error, a quorum larger than the witness set, or a corruption
+ * assumption that already covers the quorum is a refusal; `ok` means the policy PREVENTS a split
+ * view under its stated malicious assumption, not merely that it has a quorum.
+ */
+export function analyzeQuorumPolicy(policy: QuorumPolicy): QuorumAnalysis {
+  const base: QuorumAnalysis = {
+    ok: false, witnesses: Number(policy?.witnesses ?? 0), quorum: Number(policy?.quorum ?? 0),
+    malicious: Number(policy?.malicious ?? 0), operators: Number(policy?.operators ?? 0),
+    intersection: 0, toleratedMalicious: 0, preventsEquivocation: false, detectsEquivocation: false,
+  };
+  const { witnesses: n, quorum: q, malicious: f, operators: ops } = policy ?? ({} as QuorumPolicy);
+  const whole = (x: unknown, min: number) => Number.isSafeInteger(x) && (x as number) >= min;
+  if (!whole(n, 1) || !whole(q, 1) || !whole(f, 0) || !whole(ops, 0)) return { ...base, reason: "shape" };
+  if (n < 2) return { ...base, reason: "not_a_quorum" };
+  if (q > n) return { ...base, reason: "quorum_exceeds_witnesses" };
+  if (f >= q) return { ...base, reason: "quorum_inside_corruption" };
+  const intersection = Math.max(0, 2 * q - n);
+  const preventsEquivocation = intersection > f;
+  const analysis: QuorumAnalysis = {
+    ok: preventsEquivocation, witnesses: n, quorum: q, malicious: f, operators: ops,
+    intersection, toleratedMalicious: Math.max(0, intersection - 1), preventsEquivocation,
+    detectsEquivocation: n >= 2 && q >= 2,
+  };
+  return preventsEquivocation ? analysis : { ...analysis, reason: "split_view_possible" };
+}
+
+/** The documented activation floor for independent transparency: at least a 2-of-3, three operators. */
+export const MIN_WITNESSED_WITNESSES = 3;
+export const MIN_WITNESSED_QUORUM = 2;
+export const MIN_WITNESSED_OPERATORS = 3;
+/** The corruption the documented floor is expected to survive without permitting a split view. */
+export const MIN_WITNESSED_TOLERATED_MALICIOUS = 1;
+
+export type WitnessedFloor = { ok: boolean; structure: boolean; preventsEquivocation: boolean; reason?: string };
+
+/**
+ * Whether a policy meets the documented floor for `witnessed` mode: three separately governed
+ * witnesses, a 2-of-3 or stronger quorum, and PREVENTION (not merely detection) under the stated
+ * malicious assumption. A 2-of-3 policy is truthfully reported as not meeting it for one malicious
+ * witness; the operator needs a 3-of-4 or better, or must accept detection only.
+ */
+export function meetsWitnessedActivationFloor(policy: QuorumPolicy): WitnessedFloor {
+  const structure =
+    Number.isSafeInteger(policy?.witnesses) && policy.witnesses >= MIN_WITNESSED_WITNESSES &&
+    Number.isSafeInteger(policy?.quorum) && policy.quorum >= MIN_WITNESSED_QUORUM && policy.quorum <= policy.witnesses &&
+    Number.isSafeInteger(policy?.operators) && policy.operators >= MIN_WITNESSED_OPERATORS;
+  const analysis = analyzeQuorumPolicy({ ...policy, malicious: Math.max(Number(policy?.malicious ?? 0), MIN_WITNESSED_TOLERATED_MALICIOUS) });
+  if (!structure) return { ok: false, structure, preventsEquivocation: analysis.preventsEquivocation, reason: "structure" };
+  return analysis.preventsEquivocation
+    ? { ok: true, structure, preventsEquivocation: true }
+    : { ok: false, structure, preventsEquivocation: false, reason: analysis.reason ?? "split_view_possible" };
+}
+
+/**
+ * The same analysis for an actual witness configuration. Witnesses that this configuration does not
+ * mark `independent` are treated as corruption exposure, so a configuration whose quorum reuses one
+ * operator's witnesses cannot report prevention it does not have.
+ */
+export function analyzeWitnessConfig(config: WitnessConfig, now: Date = new Date()): QuorumAnalysis & { independentOperators: number; activeWitnesses: number } {
+  const active = activeWitnesses(config, now);
+  const operators = new Set(active.map((w) => w.operator));
+  const independent = new Set(active.filter((w) => w.independent).map((w) => w.operator));
+  const exposure = Math.max(0, active.length - independent.size);
+  const analysis = analyzeQuorumPolicy({ witnesses: active.length, quorum: config.quorum, malicious: exposure, operators: operators.size });
+  return { ...analysis, independentOperators: independent.size, activeWitnesses: active.length };
+}
