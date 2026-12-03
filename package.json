@@ -37,6 +37,7 @@
     "docs/backup-anchor-operators.md",
     "docs/ratchet-specialist-review-brief.md",
     "docs/triple-ratchet-v1.md",
+    "docs/ratchet-state-versioning.md",
     "docs/key-vault.md",
     "docs/legacy-hybrid-v1-retirement.md",
     "docs/franking-operations.md",
@@ -144,6 +145,10 @@
     "./session/ratchet": {
       "types": "./dist/experimental/ratchet.d.ts",
       "default": "./dist/experimental/ratchet.js"
+    },
+    "./session/ratchet-state": {
+      "types": "./dist/experimental/ratchet-state.d.ts",
+      "default": "./dist/experimental/ratchet-state.js"
     },
     "./session/device-list": {
       "types": "./dist/experimental/device-list.d.ts",

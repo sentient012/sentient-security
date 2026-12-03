@@ -4,3 +4,7 @@ dist/
 .pack-test/
 build-experimental/
 .packed-consumer-receipt.json
+
+# Python bytecode from tools/reference-verifier (development tooling, not shipped)
+__pycache__/
+*.pyc

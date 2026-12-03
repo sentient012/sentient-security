@@ -224,3 +224,113 @@ tightening.
 
 Passing all three is evidence about the implementation. It is not evidence about the protocol, and the distinction is
 the whole point of `docs/ratchet-specialist-review-brief.md` §6.
+
+## 11. Persistence: what is stored, and under which version
+
+The wire protocol and the stored format are separate contracts, and this section is the second one. Changing it
+cannot change a message: `docs/ratchet-state-versioning.md` proves, and `test/ratchet-state-versioning.test.mjs`
+asserts, that the same state read from a schema-1 row and from a schema-2 row encrypts identical bytes.
+
+The stored row is the state machine of §3 serialised, plus an explicit schema version:
+
+```
+PersistedState(schema 2) = { schema: 2, protocol: "sentient-tr-v1", state: <the object below> }
+PersistedState(schema 1) = <the object below, with no marker>          // legacy, read-only input
+state = { v, protocol, role, ad, dhs{pub,priv}, dhr, rk, cks, ckr, ns, nr, pn,
+          skipped[[scope, mk]], pq{epoch, sendEpoch, root, auth, send{ck,n}, pendingSend, recv, out, inc, chunk}, gen }
+```
+
+### 11.1 What a persisted state must contain
+
+| Field | Purpose | Retained secret |
+|---|---|---|
+| `dhs` | this party's current ratchet key pair | private key |
+| `dhr` | the peer's current ratchet public key (null before the first received message) | no |
+| `rk`, `cks`, `ckr` | root key and the two chain keys | yes |
+| `ns`, `nr`, `pn` | counters of §3 | no |
+| `skipped` | message keys for gaps, oldest evicted at `MAX_STORED_SKIPPED` | yes (bounded) |
+| `pq.root`, `pq.auth` | current epoch root and authenticator | yes |
+| `pq.send`, `pq.recv[≤4]` | current sending chain and up to four receiving chains | yes (bounded) |
+| `pq.pendingSend` | responder's waiting sending chain and authenticator for the current epoch | yes |
+| `pq.out`, `pq.inc` | the transition being transmitted / collected, and chunk cursor | yes (an `ek` proposal carries the ML-KEM decapsulation seed) |
+| `gen` | monotonic operation counter, for caller-side rollback detection | no |
+
+### 11.2 Bounds on what may be retained
+
+`MAX_SKIP` = 1000 per chain; `MAX_STORED_SKIPPED` = 2000 total, oldest evicted; receiving chains = current epoch plus
+`PQ_RECV_EPOCHS_RETAINED` = 3 earlier; `MAX_CHUNKS` = 255 chunk indices; chunk size 16–2048, fixed per session;
+plaintext ≤ 64 KiB. A persisted state that violates any of these is refused at load (`docs/ratchet-state-versioning.md`
+§4), not repaired.
+
+### 11.3 Consistency the implementation provides
+
+Every ratchet function is pure: it clones the input, and a failed check commits nothing. Therefore "state was
+partially advanced by a rejected message" is unrepresentable, and a caller that persists only *after* a successful
+return can never persist a half-transition.
+
+### 11.4 Consistency the caller must provide
+
+The implementation does not and cannot provide atomicity of the caller's storage, ordering between concurrent calls,
+or protection against restoring an older copy of the whole store. Those are:
+
+* **Persist before acting** — the returned state is committed before the plaintext is shown or the ciphertext is
+  sent. A crash between derivation and commit loses the ability to decrypt one message; it cannot cause key reuse,
+  because the *replayed* operation re-derives from the same committed state and the peer refuses the duplicate index.
+* **One writer per session** — operations on one session must be serialised (`SessionMutex`), or two callers can both
+  start from the same committed state.
+* **Crash after the peer has the ciphertext, before commit** — the sender's state is old, so the next send repeats
+  message indices (not keys). The receiver refuses the duplicate (`ec_key_used` / `pq_key_used`); recovery is for the
+  sender to re-establish the session. Nonce reuse requires the same *message key* with different plaintext, which
+  this sequence does not produce.
+* **Rollback of the whole store** — see §4 ("Rollback"). `gen` makes a restore detectable; only a non-rollbackable
+  counter outside the same storage would prevent it. No such mechanism exists in this system, and none is claimed.
+
+## 12. Epoch skew: the two parties' `epoch` may differ by one
+
+This was under-specified before and is now normative. The proposer of epoch *e* advances its `epoch` to *e* on
+**decapsulation**; the responder advances on **encapsulation**, when it also holds the sending chain only as
+`pendingSend` until the proposer's first message of *e* arrives. So at any instant:
+
+* `|initiator.pq.epoch − responder.pq.epoch| ≤ 1` — and it is exactly 1 while a transition is in flight;
+* the *leading* party always has `pq.out` non-null with `out.epoch` equal to its own `epoch`;
+* the *trailing* party is either collecting (`pq.inc` for the leader's epoch) or awaiting confirmation
+  (`pq.pendingSend` for the leader's epoch).
+
+A message is judged against the receiver's own `epoch`: newer than `epoch` → `pq_epoch_ahead`; older than
+`epoch − PQ_RECV_EPOCHS_RETAINED` → `pq_epoch_expired`. Independence evidence: both directions of the
+cross-implementation exchange in `tools/reference-verifier/verify-interop.mjs` reach this exact skew pattern, and the
+state-machine model asserts it as invariant `ALT` on every reachable state
+(`tools/reference-verifier/scka_model.py`).
+
+## 13. Failure behaviour, stated as a contract
+
+| Condition | Code | State after |
+|---|---|---|
+| `header.v` is not `sentient-tr-v1` | `version` | unchanged |
+| unknown header field, bad counter, `dh` not 32 bytes | `header_shape` / `header_dh` | unchanged |
+| `pq` chunk index ≥ 255 or chunk length ≠ session chunk size | `header_pq` | unchanged |
+| `pqEpoch > epoch` | `pq_epoch_ahead` | unchanged |
+| `pqEpoch + 3 < epoch` | `pq_epoch_expired` | unchanged |
+| classical index already used | `ec_key_used` | unchanged |
+| post-quantum index already used | `pq_key_used` | unchanged |
+| epoch has no receiving chain | `pq_epoch_unknown` | unchanged |
+| AEAD tag, nonce mismatch, or modified header/chunk | `authentication` / `nonce_mismatch` | unchanged |
+| forged or substituted `ek`/`ct` inside a valid AEAD message | `pq_auth` | unchanged |
+| gap larger than `MAX_SKIP` | `too_many_skipped` | unchanged |
+| plaintext not UTF-8 | `utf8` | unchanged |
+| stored row corrupt, unsupported or inconsistent | `RatchetStateError` (`state_*`) | the row is never handed to the ratchet |
+
+## 14. Assurance status, stated precisely
+
+| Level | Meaning | Applies to |
+|---|---|---|
+| T | an executable test fails if the property regresses | the properties in §7 marked T; §11.3; §12; §13 |
+| A | an argument in prose, not machine-checked | the composition argument in §4; the recovery bound in §7 row 7 |
+| M | a machine-checked exhaustive exploration of the state machine under fault schedules | invariants MONO, BOUND, ERASE, ALT, DELIVER, DUPLICATE, TAMPER, REORDER (`tools/reference-verifier/scka_model.py`, 625/625 schedules, zero violations) |
+| I | independent implementation agreement on the specified bytes | §5 of this document and `sentient-0.13.0-b1-independent-vector-and-model-verification.md` |
+| P | a machine-checked cryptographic proof | **nothing** |
+
+`M` and `I` are not `P`. A symbolic model (Tamarin/ProVerif) was not executed: neither toolchain is installed and
+neither could be built in this environment. The properties a symbolic model would add — secrecy and agreement under a
+Dolev-Yao adversary with an ideal KEM, and hence post-quantum forward secrecy and post-compromise security as
+*theorems* rather than arguments — remain unproven and are named as such in §7 and in the specialist-review brief.
