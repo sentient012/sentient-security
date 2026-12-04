@@ -210,6 +210,24 @@ function checkAttributes(a: MembershipAttributes): MembershipAttributes {
 const roleScalar = (role: string) => hashScalar(PGM_V2, "attr/role", role);
 const groupScalar = (groupId: string) => hashScalar(PGM_V2, "attr/group", groupId);
 
+/**
+ * Numeric attributes are MAC'd through a labeled scalar hash; they are never used as raw multiplicative scalars.
+ *
+ * `0` is not a member of the Ristretto255 scalar field (`1 <= sc < curve.n`), so a group at its initial epoch could
+ * not issue at all, and the raw-integer encoding also made "epoch 0" and "attribute absent" the same scalar. The
+ * derivation is domain-separated per attribute label, deterministic, injective over the validated integer range
+ * (0..1 000 000) up to a ~2^-252 hash collision, and disjoint from every small-integer scalar a previous build
+ * produced for the same position, so a credential from either encoding can only fail the MAC relation, never satisfy
+ * it under a different attribute value.
+ */
+const numericAttr = (label: string, v: number): bigint => {
+  const s = hashScalar(PGM_V2, label, v);
+  if (s === 0n) throw fail("attributes", `${label} is not a representable scalar`);
+  return s;
+};
+const epochScalar = (epoch: number) => numericAttr("attr/epoch", epoch);
+const expiryScalar = (day: number) => numericAttr("attr/expiry", day);
+
 /* ------------------------------ holder material ------------------------------ */
 
 /**
@@ -410,8 +428,8 @@ function attributePoints(p: Params, h: bigint, a1: bigint, a: MembershipAttribut
     mul(gen(PGM_V2, p, GEN.attrTag), a1),
     mul(s, groupScalar(p.groupId)),
     mul(s, roleScalar(a.role)),
-    mul(s, BigInt(a.groupEpoch)),
-    mul(s, BigInt(a.expiryDay)),
+    mul(s, epochScalar(a.groupEpoch)),
+    mul(s, expiryScalar(a.expiryDay)),
   ];
 }
 
@@ -438,7 +456,7 @@ export function issueMembership(params: {
   const t = scalarOf(rnd(64));
   const U = ristretto255_hasher.hashToCurve(rnd(64));
   const sBase = gen(PGM_V2, p, GEN.attrS);
-  const M = [Mh, Mtag, mul(sBase, groupScalar(p.groupId)), mul(sBase, roleScalar(a.role)), mul(sBase, BigInt(a.groupEpoch)), mul(sBase, BigInt(a.expiryDay))];
+  const M = [Mh, Mtag, mul(sBase, groupScalar(p.groupId)), mul(sBase, roleScalar(a.role)), mul(sBase, epochScalar(a.groupEpoch)), mul(sBase, expiryScalar(a.expiryDay))];
   const tag = sum(mul(U, s.x0 + s.x1 * t), ...M.map((m, i) => mul(m, s.y[ATTR[i]])));
   const V = mulG(s.w).add(tag);
   return { v: PGM_V2, kid: params.key.kid, groupId: p.groupId, seed: p.seed, attributes: a, t: scalarHex(t), U: pointHex(U), V: pointHex(V) };
@@ -677,8 +695,8 @@ export function verifyMembership(params: {
     [mul(Gn, sh), pointFromHex(T.Tn).add(mul(pointFromHex(pr.N), e))],
     [mul(gen(PGM_V2, p, GEN.ygroup), sz), pointFromHex(T.Tgroup).add(mul(cg.subtract(mul(sBase, groupScalar(p.groupId))), e))],
     [mul(gen(PGM_V2, p, GEN.yrole), sz), pointFromHex(T.Trole).add(mul(cr.subtract(mul(sBase, roleScalar(a.role))), e))],
-    [mul(gen(PGM_V2, p, GEN.yepoch), sz), pointFromHex(T.Tepoch).add(mul(ce.subtract(mul(sBase, BigInt(a.groupEpoch))), e))],
-    [mul(gen(PGM_V2, p, GEN.yexpiry), sz), pointFromHex(T.Texpiry).add(mul(cx.subtract(mul(sBase, BigInt(a.expiryDay))), e))],
+    [mul(gen(PGM_V2, p, GEN.yepoch), sz), pointFromHex(T.Tepoch).add(mul(ce.subtract(mul(sBase, epochScalar(a.groupEpoch))), e))],
+    [mul(gen(PGM_V2, p, GEN.yexpiry), sz), pointFromHex(T.Texpiry).add(mul(cx.subtract(mul(sBase, expiryScalar(a.expiryDay))), e))],
   ];
   for (const [left, right] of checks) if (!left.equals(right)) throw fail("proof");
 

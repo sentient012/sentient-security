@@ -57,7 +57,12 @@ const verify = (presentation, over = {}) =>
   verifyMembership({ presentation, key, binding: BINDING, roles: ["member", "admin"], currentEpoch: 7, now: NOW, ...over });
 
 /** Pinned after the first successful run; a change here means the presentation wire format moved. */
-const PINNED_TRANSCRIPT = "9e141d1fcf998fea6a771fd118f4b7ea64ec633f6fade00d45dbf84fe9de9429";
+/**
+ * Re-pinned in C3 for the epoch-zero remediation (`C2-B2-01`): numeric attributes are now MAC'd through a labeled
+ * scalar hash instead of being used as raw multiplicative scalars, so every attribute commitment moved. This is the one
+ * transcript change that the drift guard exists to force a reviewer to see.
+ */
+const PINNED_TRANSCRIPT = "77181abc9a72630de73a4c17c53a6dc41b886db6a3def3638f54b45991524928";
 
 test("issuer parameters carry the verification element and the VE public key, and no secret", () => {
   assert.deepEqual(Object.keys(iparams).sort(), ["I", "W", "groupId", "kid", "seed", "v", "vePublicKey"]);

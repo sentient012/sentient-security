@@ -124,6 +124,43 @@ records the argument here; v1's docstring is annotated accordingly.
 `C_W` binds `z` to `W` for key-parameter consistency; it is not part of `Z`, as in the paper (one
 generator is enough because there is a single issuer key per `kid`).
 
+### 4.2 How each attribute value becomes a scalar (and the epoch-zero defect)
+
+Text attributes are hashed into the scalar field with a per-attribute domain label (`attr/role`,
+`attr/group`). Numeric attributes use the same construction: `attr/epoch` and `attr/expiry`, with the
+validated integer appended. The scalar is therefore `H("sentient-pgm-v2/attr/epoch/<n>")` reduced
+mod `n`, never the integer itself.
+
+Earlier builds used the integer directly (`mul(sBase, BigInt(groupEpoch))`). That is wrong for two
+independent reasons, and both were live defects (`C2-B2-01`):
+
+1. **`0` is not a group scalar.** Ristretto255 requires `1 <= sc < curve.n`, so a group that had never
+   had a membership change — i.e. **every new group**, whose initial epoch is 0 — could not be issued a
+   credential at all. Issuance threw `RangeError: invalid scalar` before any MAC existed, and the Edge
+   Function's single `holder_commit` error code masked it as a client mistake.
+2. **`0` is also the "no scalar" value.** Using the integer made "epoch 0" and "attribute absent"
+   indistinguishable in the equations, which is exactly the ambiguity a credential encoding must not
+   have.
+
+Properties of the corrected derivation, stated precisely:
+
+| Property | Status |
+|---|---|
+| Representable at epoch 0 | yes — `H(.../0)` is a uniform nonzero-field element |
+| Injective over `0..1 000 000` | yes, except a hash collision (~2^-252) |
+| Canonical | yes: one integer → one scalar; `-0` normalises to `0` |
+| Domain-separated per position | yes: each attribute also has its own `y_i` generator |
+| Disjoint from the previous encoding | yes: previous values were integers `<= 10^6`, new values are uniform 252-bit scalars |
+| Cross-version acceptance | **none in either direction**: an old credential fails the MAC relation against the new derivation and a new one fails against the old, so the only possible outcome is refusal |
+| Blast radius | every previously issued credential becomes unverifiable (fail-closed). None exist in production: `PGM_MEMBERSHIP_ENABLED` is disabled and no issuer master is installed |
+
+The same change is applied to the v1 module (`pgm-issue` is reachable for the same groups) with the
+`sentient-pgm-v1` domain label.
+
+**Not independently reviewed.** This is a credential-encoding change. It removes a defect and every
+security property above is preserved by construction, but the composition has not been approved by an
+independent cryptographer, and anonymous membership stays disabled in production until it is.
+
 ## 5. Verifiable encryption (`sentient-pgm-ve-v1`)
 
 Purpose: encrypt the membership identifier — the per-member tag element — so the issuer can
@@ -337,3 +374,7 @@ The extraction argument for the keyed Z relation (section 4.1) is a sketch, not 
 unconditionally with respect to the transcript, but the composition - credential unforgeability plus the omitted
 t-binding plus the epoch attribute - still requires independent review, and the set-non-membership proof above remains
 unwritten. Anonymous membership stays DISABLED in production until both are closed.
+
+The numeric-attribute scalar derivation (section 4.2) is part of that review scope. It exists because the previous
+encoding could not represent the initial membership epoch at all, but no independent cryptographer has approved the
+corrected derivation, its disjointness argument, or the fail-closed upgrade behaviour that follows from it.

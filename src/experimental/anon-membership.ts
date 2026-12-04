@@ -158,6 +158,22 @@ const checkAttributes = (a: MembershipAttributes): MembershipAttributes => {
 const roleScalar = (role: string) => hashScalar("attr/role", role);
 const groupScalar = (groupId: string) => hashScalar("attr/group", groupId);
 
+/**
+ * Numeric attributes are MAC'd through a labeled scalar hash; they are never used as raw multiplicative scalars.
+ *
+ * The v1 generation has the same defect the v2 module fixes: a group at its initial epoch encodes the epoch as the
+ * scalar `0`, which Ristretto255 refuses (`1 <= sc < curve.n`), and the raw-integer encoding conflates "epoch 0" with
+ * "absent". `pgm-issue` (the v1 issuance path) is reachable for the same groups as `pgm-issue-valid`, so both
+ * derivations move together. See anon-membership-v2.ts for the collision and compatibility analysis.
+ */
+const numericAttr = (label: string, v: number): bigint => {
+  const s = hashScalar(label, v);
+  if (s === 0n) throw fail("attributes", `${label} is not a representable scalar`);
+  return s;
+};
+const epochScalar = (epoch: number) => numericAttr("attr/epoch", epoch);
+const expiryScalar = (day: number) => numericAttr("attr/expiry", day);
+
 export type HolderSecret = Uint8Array;
 /** Fresh holder secret (48 random bytes reduced to a scalar). Keep it in the isolated host / secure storage. */
 export function generateHolderSecret(): HolderSecret {
@@ -177,8 +193,8 @@ function attributePoints(p: GroupParams, h: bigint, a: MembershipAttributes): Po
     mul(gen(p, GEN.attrH), h),
     mul(s, groupScalar(p.groupId)),
     mul(s, roleScalar(a.role)),
-    mul(s, BigInt(a.groupEpoch)),
-    mul(s, BigInt(a.expiryDay)),
+    mul(s, epochScalar(a.groupEpoch)),
+    mul(s, expiryScalar(a.expiryDay)),
   ];
 }
 const Y_ORDER = ["h", "group", "role", "epoch", "expiry"] as const;
@@ -321,7 +337,7 @@ export function issueMembershipForCommitment(params: {
   const t = scalarOf(rnd(64));
   const U = ristretto255_hasher.hashToCurve(rnd(64));
   const sBase = gen(p, GEN.attrS);
-  const M = [Mh, mul(sBase, groupScalar(p.groupId)), mul(sBase, roleScalar(a.role)), mul(sBase, BigInt(a.groupEpoch)), mul(sBase, BigInt(a.expiryDay))];
+  const M = [Mh, mul(sBase, groupScalar(p.groupId)), mul(sBase, roleScalar(a.role)), mul(sBase, epochScalar(a.groupEpoch)), mul(sBase, expiryScalar(a.expiryDay))];
   const tag = sum(mul(U, s.x0 + s.x1 * t), ...M.map((m, i) => mul(m, s.y[Y_ORDER[i]])));
   const V = mulG(s.w).add(tag);
   return { v: PGM_PROTOCOL, kid: params.key.kid, groupId: p.groupId, seed: p.seed, attributes: a, t: scalarHex(t), U: pointHex(U), V: pointHex(V) };
@@ -556,8 +572,8 @@ export function verifyMembership(params: {
     [mul(Gn, sh), pointFromHex(T.Tn).add(mul(pointFromHex(pr.N), e))],
     [mul(gen(p, GEN.ygroup), sz), pointFromHex(T.Tgroup).add(mul(cg.subtract(mul(sBase, groupScalar(p.groupId))), e))],
     [mul(gen(p, GEN.yrole), sz), pointFromHex(T.Trole).add(mul(cr.subtract(mul(sBase, roleScalar(a.role))), e))],
-    [mul(gen(p, GEN.yepoch), sz), pointFromHex(T.Tepoch).add(mul(ce.subtract(mul(sBase, BigInt(a.groupEpoch))), e))],
-    [mul(gen(p, GEN.yexpiry), sz), pointFromHex(T.Texpiry).add(mul(cx.subtract(mul(sBase, BigInt(a.expiryDay))), e))],
+    [mul(gen(p, GEN.yepoch), sz), pointFromHex(T.Tepoch).add(mul(ce.subtract(mul(sBase, epochScalar(a.groupEpoch))), e))],
+    [mul(gen(p, GEN.yexpiry), sz), pointFromHex(T.Texpiry).add(mul(cx.subtract(mul(sBase, expiryScalar(a.expiryDay))), e))],
   ];
   for (const [left, right] of checks) if (!left.equals(right)) throw fail("proof");
 
