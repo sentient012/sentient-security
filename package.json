@@ -32,6 +32,8 @@
     "docs/session-protocols.md",
     "ROADMAP.md",
     "tools/kt-witness-node.mjs",
+    "tools/kt-witness-operator-package.mjs",
+    "tools/kt-witness-package-verify.mjs",
     "docs/witness-operators.md",
     "docs/witness-operator-onboarding.md",
     "docs/backup-anchor-operators.md",
@@ -185,6 +187,10 @@
     "./session/witness": {
       "types": "./dist/experimental/witness.d.ts",
       "default": "./dist/experimental/witness.js"
+    },
+    "./session/checkpoint-state": {
+      "types": "./dist/experimental/checkpoint-state.d.ts",
+      "default": "./dist/experimental/checkpoint-state.js"
     },
     "./session/anon-membership": {
       "types": "./dist/experimental/anon-membership.d.ts",
