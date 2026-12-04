@@ -18,7 +18,7 @@ const keys = () => signingKeysFromSeeds(newDeviceSeeds());
 const pub = (id, k, field = "witnessId") => ({ [field]: id, ed25519_public_key: toB64(k.ed25519PublicKey), ml_dsa_public_key: toB64(k.mlDsaPublicKey) });
 const logKeys = keys();
 const logKey = { logId: "log-1", ed25519_public_key: toB64(logKeys.ed25519PublicKey), ml_dsa_public_key: toB64(logKeys.mlDsaPublicKey) };
-const witnesses = { a: keys(), b: keys(), c: keys() };
+const witnesses = { a: keys(), b: keys(), c: keys(), d: keys() };
 const roots = { r1: keys(), r2: keys() };
 const now = new Date();
 const later = (d) => new Date(now.getTime() + d * 86400e3).toISOString();
@@ -120,11 +120,57 @@ test("enforcement: witnessed mode refuses when the quorum is met by non-independ
   assert.equal(d.detail.independentOperators, 1, "one independent operator is not the documented floor of two");
 });
 
+/** Four witnesses on four operator strings: the shape that can actually prevent a split view. */
+const fourOperators = (quorum = 3, minOperators = 3) => config({
+  quorum,
+  minOperators,
+  witnessesSpec: [
+    { ...pub("a", witnesses.a), operator: "sentient", independent: false, validFrom: later(-1) },
+    { ...pub("b", witnesses.b), operator: "org-b", independent: true, validFrom: later(-1) },
+    { ...pub("c", witnesses.c), operator: "org-c", independent: true, validFrom: later(-1) },
+    { ...pub("d", witnesses.d), operator: "org-d", independent: true, validFrom: later(-1) },
+  ],
+});
+
 test("enforcement: witnessed mode allows only with the documented independent operator floor", () => {
-  const d = enforce({ mode: "witnessed", cosigners: ["b", "c"], cfg: config() });
-  assert.equal(d.allow, true, "b and c are two distinct operators marked independent");
+  const d = enforce({ mode: "witnessed", cosigners: ["b", "c", "d"], cfg: fourOperators() });
+  assert.equal(d.allow, true, "b, c and d are three distinct operators marked independent");
   assert.equal(d.independence, "independent_witnesses");
   assert.ok(d.independentOperators >= W.MIN_INDEPENDENT_OPERATORS);
+  assert.equal(d.preventsSplitView, true, "a 3-of-4 over three independent operators prevents a split view");
+  assert.equal(d.quorumIntersection, 2);
+});
+
+test("enforcement: the quorum analysis DECIDES - a 2-of-3 that cannot prevent a split view is refused in witnessed mode", () => {
+  // This is the SMAX-002 gap closed at runtime: before, this configuration was accepted as
+  // "independently witnessed" even though one malicious witness plus either honest signer is a quorum,
+  // so two conflicting heads can both be cosigned. `analyzeQuorumPolicy` said so; nothing acted on it.
+  const cfg = config();
+  const analysis = W.analyzeWitnessConfig(cfg, now);
+  assert.equal(analysis.preventsEquivocation, false, "the analysis is unchanged and still truthful");
+
+  const witnessed = enforce({ mode: "witnessed", cosigners: ["b", "c"], cfg });
+  assert.equal(witnessed.allow, false, "the independent-operator floor alone is not a split-view guarantee");
+  assert.equal(witnessed.reason, "quorum_policy_insufficient");
+  assert.equal(witnessed.detail.witnesses, 3);
+  assert.equal(witnessed.detail.quorum, 2);
+  assert.equal(witnessed.detail.intersection, 1);
+  assert.equal(witnessed.detail.preventsEquivocation, false);
+
+  // `pinned-log` is unchanged: it never claimed prevention, and it must keep working.
+  const pinned = enforce({ mode: "pinned-log", cosigners: ["b", "c"], cfg });
+  assert.equal(pinned.allow, true);
+  assert.equal(pinned.independence, "single_operator");
+  assert.equal(pinned.preventsSplitView, false, "pinned-log does not inherit a prevention claim");
+});
+
+test("enforcement: three operators are not enough on their own - the quorum threshold must also intersect honestly", () => {
+  // 4 witnesses, 3 operators, but quorum 2: 2q - n = 0, so no witness is guaranteed common.
+  const cfg = fourOperators(2, 3);
+  const d = enforce({ mode: "witnessed", cosigners: ["b", "c", "d"], cfg });
+  assert.equal(d.allow, false);
+  assert.equal(d.reason, "quorum_policy_insufficient");
+  assert.equal(d.detail.intersection, 0);
 });
 
 test("enforcement: an unknown mode authorizes nothing", () => {

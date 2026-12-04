@@ -454,13 +454,17 @@ export type TrustEnforcement =
       witnesses: string[];
       operators: number;
       independentOperators: number;
+      /** Guaranteed common witnesses between any two quorums of the accepted configuration: 2q - n. */
+      quorumIntersection: number;
+      /** True only for `witnessed` with a quorum that survives its corruption exposure. */
+      preventsSplitView: boolean;
       unaccountedWitnesses: string[];
     }
   | {
       allow: false;
       mode: DirectoryTrustMode;
-      /** Every `evaluateDirectoryTrust` refusal, plus the two this wrapper can add. */
-      reason: TrustFailureReason | "independence_required" | "mode_invalid";
+      /** Every `evaluateDirectoryTrust` refusal, plus the three this wrapper can add. */
+      reason: TrustFailureReason | "independence_required" | "mode_invalid" | "quorum_policy_insufficient";
       detail: Record<string, unknown>;
     };
 
@@ -507,15 +511,43 @@ export function enforceDirectoryTrust(
         },
       };
     }
+    // B4 / SMAX-002 (0.13.0 runtime integration): the quorum analysis above is only a security property if it decides
+    // something. `witnessed` claims INDEPENDENT transparency, so the configuration must PREVENT two conflicting
+    // checkpoints under its own corruption exposure - not merely permit detecting one afterwards. Until this check
+    // existed, `analyzeQuorumPolicy` was advisory: a 2-of-3 configuration reported "independently witnessed" while
+    // one malicious witness plus either honest signer could cosign a second, conflicting head.
+    const policy = analyzeWitnessConfig(params.config, now);
+    const floor = meetsWitnessedActivationFloor({
+      witnesses: policy.activeWitnesses, quorum: params.config.quorum, malicious: policy.malicious, operators: policy.operators,
+    });
+    if (!floor.ok) {
+      // Fail closed, exactly like `independence_required`: a weaker guarantee is never reported as the stronger one.
+      return {
+        allow: false,
+        mode,
+        reason: "quorum_policy_insufficient",
+        detail: {
+          floor: floor.reason ?? "structure", witnesses: policy.activeWitnesses, quorum: params.config.quorum,
+          malicious: policy.malicious, operators: policy.operators, independentOperators,
+          intersection: policy.intersection, toleratedMalicious: policy.toleratedMalicious,
+          preventsEquivocation: policy.preventsEquivocation,
+        },
+      };
+    }
     return {
       allow: true, mode, independence: "independent_witnesses", basis: decision.basis, head: decision.head,
       witnesses: decision.witnesses, operators: decision.operators, independentOperators,
+      /** What the accepted configuration guarantees: 2q - n common witnesses and the corruption it survives. */
+      quorumIntersection: policy.intersection, preventsSplitView: true,
       unaccountedWitnesses: decision.unaccountedWitnesses,
     };
   }
+  // `pinned-log` stays as it was: an enforced append-only head under cosigned witnesses, WITHOUT an independent
+  // quorum guarantee. It is not downgraded by the check above, and it does not inherit its claim.
   return {
     allow: true, mode, independence: "single_operator", basis: decision.basis, head: decision.head,
     witnesses: decision.witnesses, operators: decision.operators, independentOperators,
+    quorumIntersection: analyzeWitnessConfig(params.config, now).intersection, preventsSplitView: false,
     unaccountedWitnesses: decision.unaccountedWitnesses,
   };
 }
