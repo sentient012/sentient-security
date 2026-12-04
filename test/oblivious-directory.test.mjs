@@ -115,3 +115,30 @@ test("timing/performance: encapsulation + decapsulation cost is small and size-i
   console.log(`oblivious round trip (crypto only): ${per.toFixed(2)} ms`);
   assert.ok(per < 100);
 });
+
+// B3 regression (measured defect): the response pad must hold the construction's worst case, and an answer that does
+// not fit must fail CLOSED inside the envelope. It used to throw, the gateway answered 500, and the client mapped
+// that to `relay_unavailable` — which under the `relay-preferred` policy silently produced the identity-linked
+// direct lookup. A size constant must never be able to buy a metadata-privacy downgrade.
+test("response pad fits eight real identity entries; overflow is an in-envelope error at the fixed size", () => {
+  const body = (n, size) => ({ v: O.OBLIVIOUS_DIRECTORY_PROTOCOL, op: "lookup", body: { entries: Array.from({ length: n }, (_, i) => ({ index: i, identity: "A".repeat(size) })) } });
+  const open = (response) => {
+    const { message, context } = O.encapsulateRequest(cfg(), body(1, 16));
+    const gateway = O.decapsulateRequest(message, [{ keyId: gw.keyId, secretKey: gw.secretKey }]);
+    const reply = gateway.respond(response);
+    assert.equal(reply.length, 32 + O.RESPONSE_PAD + 16, "one legal response size");
+    return O.decapsulateResponse(context, reply);
+  };
+  // Measured hybrid identity entry is ~7.4 KB; eight of them is the client's real 8-index batch worst case.
+  const eight = open(body(8, 7400));
+  assert.equal(eight.body.entries.length, 8, "eight real entries fit");
+  // Nine is still fine at this size; twelve is genuinely too large and must not throw out of the envelope.
+  assert.equal(open(body(12, 7400)).error, "response_too_large");
+  // The client refuses an oversized envelope instead of allocating and parsing it.
+  const { message, context } = O.encapsulateRequest(cfg(), body(1, 16));
+  const gateway = O.decapsulateRequest(message, [{ keyId: gw.keyId, secretKey: gw.secretKey }]);
+  const good = gateway.respond({ ok: true, result: [] });
+  assert.throws(() => O.decapsulateResponse(context, new Uint8Array([...good, 1])), (e) => e.code === "response_oversized");
+  // Requests keep their own fixed size.
+  assert.equal(message.length, 7 + 32 + O.REQUEST_PAD + 16);
+});

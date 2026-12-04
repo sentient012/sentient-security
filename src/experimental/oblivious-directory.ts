@@ -39,7 +39,16 @@ const REQ_LABEL = "message/sentient-dir-req";
 const RES_LABEL = "message/sentient-dir-res";
 /** Fixed request / response sizes (bytes of JSON plaintext before encryption): size reveals nothing per query. */
 export const REQUEST_PAD = 2048;
-export const RESPONSE_PAD = 16384;
+/**
+ * 64 KiB, not 16 KiB. The client's private lookup sends eight indices (one real, seven decoys drawn from entries it
+ * already knows), so a response can legitimately carry eight full identity bundles. The measured hybrid
+ * (Ed25519 + ML-DSA-65) identity entry is ~7.4 KB, i.e. ~59.5 KB for eight; 16,384 could not hold three of them.
+ * When the response overflowed, `respond` threw, the gateway answered 500, and the client mapped that to
+ * `relay_unavailable` — which under `relay-preferred` silently produced the identity-linked direct lookup. That is
+ * a metadata-privacy downgrade caused by a size constant, so the pad is sized for the construction's worst case and
+ * overflow now fails closed (see `respond`). Measured in tools/bench-metadata-sizes.mjs.
+ */
+export const RESPONSE_PAD = 65536;
 
 export class ObliviousError extends Error {
   code: string;
@@ -189,7 +198,17 @@ export function decapsulateRequest(message: Uint8Array, keys: { keyId: number; s
     const prk = hkdfExtract(sha256, secret, concatBytes(enc, responseNonce));
     const k = hkdfExpand(sha256, prk, utf8ToBytes("key"), NK);
     const n = hkdfExpand(sha256, prk, utf8ToBytes("nonce"), NN);
-    return concatBytes(responseNonce, chacha20poly1305(k, n).encrypt(pad(response, RESPONSE_PAD)));
+    let plaintext: Uint8Array;
+    try {
+      plaintext = pad(response, RESPONSE_PAD);
+    } catch {
+      // FAIL CLOSED, at the fixed size. A response that does not fit used to throw here; the gateway then answered
+      // 500 and the client read that as `relay_unavailable`, which under `relay-preferred` silently downgraded to the
+      // identity-linked direct lookup. An explicit in-envelope error keeps the size fixed, tells the client the
+      // directory refused the answer, and can never be mistaken for a transport failure.
+      plaintext = pad({ ok: false, error: "response_too_large" }, RESPONSE_PAD);
+    }
+    return concatBytes(responseNonce, chacha20poly1305(k, n).encrypt(plaintext));
   };
   return { request: { op: request.op, body: request.body }, respond };
 }
@@ -198,6 +217,8 @@ export function decapsulateRequest(message: Uint8Array, keys: { keyId: number; s
 export function decapsulateResponse(context: { enc: Uint8Array; exporterSecret: Uint8Array }, message: Uint8Array): unknown {
   const L = Math.max(NN, NK);
   if (message.length < L + 16) throw fail("response_format");
+  // An oversized response is refused rather than allocated and parsed: the envelope has exactly one legal size.
+  if (message.length > L + RESPONSE_PAD + 16) throw fail("response_oversized");
   const secret = exportSecret(context.exporterSecret, utf8ToBytes(RES_LABEL), L);
   const prk = hkdfExtract(sha256, secret, concatBytes(context.enc, message.subarray(0, L)));
   const k = hkdfExpand(sha256, prk, utf8ToBytes("key"), NK);
