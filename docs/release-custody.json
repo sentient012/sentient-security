@@ -1,0 +1,22 @@
+{
+  "v": "sentient-release-custody-v1",
+  "_comment": "Public shape of docs/release-custody-policy.md. Every entry with \"implemented\": false is a requirement that has NOT been carried out: the founder has not recorded a hardware token, an independent custodian or a transparency entry. Nothing here is a secret and no private key material is represented.",
+  "rootId": "sentient-release-2",
+  "offlineKeyGeneration": true,
+  "signingLocation": "offline-machine",
+  "encryptedBackups": [
+    { "location": "independent-location-a", "recipient": "age1-required-recipient-a", "mechanism": "age", "implemented": false },
+    { "location": "independent-location-b", "recipient": "age1-required-recipient-b", "mechanism": "age", "implemented": false }
+  ],
+  "threshold": { "required": 2, "total": 3 },
+  "shares": [
+    { "custodianId": "custodian-required-a", "location": "hardware-token-required-a", "mechanism": "fido2", "implemented": false },
+    { "custodianId": "custodian-required-b", "location": "hsm-required-b", "mechanism": "hsm", "implemented": false },
+    { "custodianId": "custodian-required-c", "location": "air-gapped-share-required-c", "mechanism": "air-gapped-shamir", "implemented": false }
+  ],
+  "passphraseStoredBesideBackup": false,
+  "provenance": "npm-provenance",
+  "transparencyLog": "https://rekor.sigstore.dev",
+  "transparencyEntries": 0,
+  "ciHoldsPrivateMaterial": false
+}

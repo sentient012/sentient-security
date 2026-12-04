@@ -1,0 +1,20 @@
+{
+  "v": "sentient-publication-governance-v1",
+  "_comment": "The governance specification for publication. It states which identity must act at each stage; that the identities are distinct is enforced by tools/d3-operational-gate.mjs. It authorises nothing: publication still requires the founder approval recorded outside this file. Environment protection rules for `npm-publish` are a provider setting this file cannot verify. See docs/operations/least-privilege-roles.md.",
+  "stages": [
+    { "stage": "development", "identity": "github-actions:ci", "environment": "development", "protectedEnvironment": false, "permissions": ["npm:build"] },
+    { "stage": "candidate", "identity": "github-actions:compatibility-gate", "environment": "development", "protectedEnvironment": false, "permissions": ["npm:pack"] },
+    { "stage": "independent-assessment", "identity": "reviewer:independent-codex", "environment": "release", "protectedEnvironment": true, "permissions": ["npm:read"] },
+    { "stage": "founder-authorization", "identity": "founder:offline", "environment": "release", "protectedEnvironment": true, "permissions": ["npm:authorize"] },
+    { "stage": "signing", "identity": "founder:offline-custody", "environment": "release", "protectedEnvironment": true, "permissions": ["npm:sign"] },
+    { "stage": "prepublication-verification", "identity": "github-actions:release", "environment": "release", "protectedEnvironment": true, "permissions": ["npm:verify"] },
+    { "stage": "publication", "identity": "github-actions:npm-publish", "environment": "release", "protectedEnvironment": true, "permissions": ["npm:publish"] },
+    { "stage": "registry-verification", "identity": "operator:read-only", "environment": "release", "protectedEnvironment": true, "permissions": ["npm:read"] },
+    { "stage": "consumer-adoption", "identity": "consumer:staged-app", "environment": "release", "protectedEnvironment": true, "permissions": ["npm:install"] },
+    { "stage": "deployment", "identity": "operator:deploy", "environment": "release", "protectedEnvironment": true, "permissions": ["npm:deploy"] }
+  ],
+  "approval": { "founder": true, "independent": true },
+  "emergency": { "disable": true, "rotation": true, "revocation": true },
+  "credentialExpiry": "2027-03-01T00:00:00.000Z",
+  "workflowCanPublish": ["github-actions:npm-publish"]
+}

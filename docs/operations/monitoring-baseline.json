@@ -1,0 +1,21 @@
+{
+  "_comment": "The expected shape that makes a deviation alert mean something (docs/operations/monitoring.md). capturedFrom says where these values came from: documentation, not observed traffic. Until an authorised operator records observed-traffic values, the gate reports the baseline as pending, because a documented expectation is not a measured normal.",
+  "capturedFrom": "documentation",
+  "adminActors": ["founder"],
+  "adminWindows": [{ "from": "09:00", "to": "17:00" }],
+  "expectedFunctions": [
+    "franking-report",
+    "privacy-tokens",
+    "private-group",
+    "sealed-attachment",
+    "kt-log",
+    "kt-witness",
+    "kt-directory-gateway",
+    "kt-directory-relay",
+    "sender-certificate"
+  ],
+  "keyChangesPerDayMax": 2,
+  "backupCadenceHoursMax": 26,
+  "pinnedRoots": ["sentient-release-2"],
+  "lastSeenRelease": "0.12.0"
+}

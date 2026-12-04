@@ -1,0 +1,4 @@
+{
+  "_comment": "No security alert is deployed and no rule has a human owner assigned yet, so this list is empty on purpose. `tools/d3-operational-gate.mjs` reports the decisive signals as PENDING rather than inventing owners. Adding a rule here is not a deployment: it requires an owner, a runbook and, in provider terms, an alerting destination.",
+  "rules": []
+}
