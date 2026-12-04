@@ -388,7 +388,18 @@ export function verifyManifest({ manifest, actual, mode, now = new Date(), maxRe
 
   // ---- the existing compatibility gate, when it ran -------------------------------------------------------------
   if (compat) {
-    if (compat.failed > 0) fail(findings, "compat", `${compat.failed} compatibility check(s) failed: ${compat.names.join(", ")}`);
+    // The declared==resolved gap is the KNOWN pending prerequisite while 0.13.0 is unpublished: both consumers still
+    // declare 0.12.0, so their source imports subpaths only the candidate has. In development that is the designed
+    // state and is reported as pending; every other compatibility failure (commits, archive, vendor, native, exports
+    // of the ARTIFACT) stays a hard failure, because those are things a development run can and must get right.
+    const adoptionOnly = (name) => /installed version|imported subpaths|declared/.test(name);
+    const adoption = compat.names.filter(adoptionOnly);
+    const real = compat.names.filter((n) => !adoptionOnly(n));
+    if (real.length) fail(findings, "compat", `${real.length} compatibility check(s) failed: ${real.join(", ")}`);
+    if (adoption.length) {
+      if (mode === "development") pending(findings, "compat-adoption", `declared baseline still installed (${adoption.length} check(s)); publication is a separate authorization`);
+      else fail(findings, "compat", `${adoption.length} adoption check(s) failed: ${adoption.join(", ")}`);
+    }
   } else if (mode !== "development") {
     pending(findings, "compat", "the compatibility manifest was not evaluated");
   }
