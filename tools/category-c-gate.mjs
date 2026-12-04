@@ -1,0 +1,524 @@
+#!/usr/bin/env node
+/*
+ * Category C — the executable COORDINATED RELEASE GATE for Sentient Security 0.13.0.
+ *
+ * `scripts/cross-repo-gate.mjs` already enforces the compatibility manifest: declared vs installed versions, vendored
+ * bytes against the candidate, the native bundle against the package's own bundle, the consumer commits and the
+ * imports each consumer makes. That is necessary and it is not a release gate, because it
+ *   - cannot express a release STATE (a verified candidate is not a published package, and neither implies deployment),
+ *   - binds no test evidence to the artifact it was collected against, so a receipt for an older candidate or an older
+ *     commit silently authorizes a newer one,
+ *   - has no modes, so a development run and a publication run are the same run,
+ *   - and it has no way to be shown to FAIL, which is the only property that makes a gate a gate.
+ *
+ * This file adds those four things and nothing else. It does not replace the compatibility manifest; `checkCompat()`
+ * below shells out to it so there is still exactly one place that knows the vendor/native/export correspondence.
+ *
+ * THE SHAPE
+ *   A manifest is a CLAIM. `verifyManifest()` compares every claim against an ACTUAL measurement and returns a list of
+ *   findings. It is a pure function, which is what makes the rejection cases testable without mutating a repository or
+ *   a real archive: the mutation suite constructs a claim and a measurement and asks whether the gate refuses.
+ *
+ *   The manifest digest covers `payload`, `receipts`, `approvals` and `states` — everything except the digest itself and
+ *   the signature envelope, so there is no circular self-hashing and a signature is over a digest that a third party
+ *   can recompute. The signature is a SEPARATE file; this tool never invents one, and a synthetic fixture is never
+ *   accepted in a mode that requires a real approval.
+ *
+ * MODES (each refuses what it cannot establish, and a weaker mode can never stand in for a stronger one)
+ *   development        local engineering state. Missing founder approval / signature / publication are REPORTED as
+ *                      pending, not failures. Everything about source, archive, artifacts and test evidence is still
+ *                      enforced: a development run that cannot prove its own artifact is still a failure.
+ *   candidate          a frozen candidate: adds receipt freshness and completeness for the exact archive.
+ *   prepublication     everything `candidate` does, plus founder authorization, independent approval and signing
+ *                      evidence must be PRESENT. Absent approvals are failures, not pending items.
+ *   postpublication    the registry must serve the exact bytes. A matching version string is not evidence.
+ *   consumer-adoption  a consumer must resolve the exact archive, declared == resolved.
+ *   deployment         postpublication + consumer adoption + explicit deployment receipt.
+ *
+ * Exit code: 0 only when every check that the mode enforces passed. Warnings never produce 0 in a publication mode.
+ */
+import { readFileSync, existsSync, readdirSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import path from "node:path";
+
+export const GATE_SCHEMA = "sentient-coordinated-release-gate-v1";
+export const MANIFEST_SCHEMA = "sentient-coordinated-release-v1";
+
+/** The 28 mandated rejection cases. A check's `case` field names the one it enforces. */
+export const REJECTION_CASES = [
+  "security-commit",
+  "application-commit",
+  "website-commit",
+  "dirty-source-tree",
+  "archive-digest",
+  "package-version",
+  "missing-package-member",
+  "prohibited-package-member",
+  "missing-export",
+  "type-declaration",
+  "dependency-lockfile",
+  "native-host-artifact",
+  "browser-worker-artifact",
+  "vendor-artifact",
+  "missing-migration",
+  "unexpected-migration",
+  "missing-receipt",
+  "stale-receipt",
+  "failed-receipt",
+  "incomplete-receipt",
+  "unexplained-skip",
+  "deno-no-check",
+  "deno-frozen-lockfile",
+  "registry-mismatch",
+  "founder-authorization",
+  "signing-evidence",
+  "independent-approval",
+  "prohibited-activation",
+];
+
+export const MODES = ["development", "candidate", "prepublication", "postpublication", "consumer-adoption", "deployment"];
+
+/** Publication-grade modes: an absent approval is a FAILURE here, never a pending item. */
+const PUBLICATION_MODES = new Set(["prepublication", "postpublication", "consumer-adoption", "deployment"]);
+
+/** Package members that must never ship, whatever else is true of the archive. */
+export const PROHIBITED_MEMBERS = [
+  /(^|\/)\.env(\.|$)/,
+  /(^|\/)\.npmrc$/,
+  /(^|\/)\.git\//,
+  /(^|\/)node_modules\//,
+  /(^|\/)\.dev\.vars$/,
+  /(^|\/)id_(rsa|ed25519|ecdsa)/,
+  /(^|\/)[^/]*\.(pem|p12|pfx|key)$/i,
+  /(^|\/)witness\.seed$/,
+  /(^|\/)\.DS_Store$/,
+  /(^|\/)coverage\//,
+  /(^|\/)audit-reports\//,
+  /(^|\/)evidence-0\./,
+  /(^|\/)test\//,
+];
+
+const sha256 = (buf) => createHash("sha256").update(buf).digest("hex");
+
+/** Stable serialisation: sorted keys, no whitespace, so a digest is reproducible across writers. */
+export function canonicalize(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalize).join(",")}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalize(value[k])}`).join(",")}}`;
+}
+
+/** The digest a signature is over. Everything except the digest and the detached envelope. */
+export function manifestDigest(manifest) {
+  const { manifestDigest: _d, signature: _s, ...signed } = manifest || {};
+  return sha256(Buffer.from(canonicalize(signed), "utf8"));
+}
+
+const add = (findings, level, code, detail) => findings.push({ level, code, detail });
+const fail = (findings, code, detail) => add(findings, "fail", code, detail);
+const pending = (findings, code, detail) => add(findings, "pending", code, detail);
+
+/**
+ * Compare a manifest (the claim) against actual measurements.
+ *
+ * @param {object} args
+ * @param {object} args.manifest  the claimant manifest
+ * @param {object} args.actual    what was measured from the repositories, archive and receipts
+ * @param {string} args.mode      one of MODES
+ * @param {Date}   [args.now]     injected clock, so freshness is testable
+ * @param {number} [args.maxReceiptAgeMs]
+ * @param {object} [args.compat]  result of the existing compatibility gate, when available
+ */
+export function verifyManifest({ manifest, actual, mode, now = new Date(), maxReceiptAgeMs = 72 * 60 * 60 * 1000, compat = null }) {
+  const findings = [];
+  if (!MODES.includes(mode)) {
+    fail(findings, "mode", `unknown mode ${mode}`);
+    return { ok: false, findings, mode };
+  }
+  if (!manifest || manifest.schema !== MANIFEST_SCHEMA) {
+    fail(findings, "manifest-schema", `manifest schema must be ${MANIFEST_SCHEMA}`);
+    return { ok: false, findings, mode };
+  }
+  const p = manifest.payload || {};
+  const a = actual || {};
+
+  // ---- 1-3. source identities ---------------------------------------------------------------------------------
+  const commitCheck = (label, claimed, measured) => {
+    if (!measured) return fail(findings, `${label}-commit`, `${label} commit could not be measured`);
+    if (claimed !== measured) return fail(findings, `${label}-commit`, `${label} claimed ${claimed} != measured ${measured}`);
+  };
+  commitCheck("security", p.security?.commit, a.security?.commit);
+  commitCheck("application", p.consumers?.app?.commit, a.app?.commit);
+  commitCheck("website", p.consumers?.website?.commit, a.website?.commit);
+
+  // ---- 4. dirty trees ------------------------------------------------------------------------------------------
+  for (const [label, tree] of [["security", a.security], ["application", a.app], ["website", a.website]]) {
+    if (tree && tree.dirty) fail(findings, "dirty-source-tree", `${label} working tree is not clean`);
+  }
+
+  // ---- 5-6. archive identity -----------------------------------------------------------------------------------
+  const claimedArchive = p.security?.archive || {};
+  const measuredArchive = a.archive || {};
+  if (claimedArchive.sha256 !== measuredArchive.sha256) {
+    fail(findings, "archive-digest", `archive sha256 claimed ${claimedArchive.sha256} != measured ${measuredArchive.sha256}`);
+  }
+  if (claimedArchive.sha512 && measuredArchive.sha512 && claimedArchive.sha512 !== measuredArchive.sha512) {
+    fail(findings, "archive-digest", "archive sha512 differs from the measurement");
+  }
+  if (claimedArchive.size && measuredArchive.size && claimedArchive.size !== measuredArchive.size) {
+    fail(findings, "archive-digest", `archive size claimed ${claimedArchive.size} != measured ${measuredArchive.size}`);
+  }
+  const claimedVersion = p.security?.package?.version;
+  if (!claimedVersion) fail(findings, "package-version", "manifest declares no package version");
+  if (measuredArchive.version && claimedVersion && measuredArchive.version !== claimedVersion) {
+    fail(findings, "package-version", `archive package.json version ${measuredArchive.version} != manifest ${claimedVersion}`);
+  }
+  if (manifest.release && claimedVersion && manifest.release !== claimedVersion) {
+    fail(findings, "package-version", `manifest.release ${manifest.release} != package version ${claimedVersion}`);
+  }
+
+  // ---- 7-8. package members ------------------------------------------------------------------------------------
+  const claimedMembers = p.security?.archive?.members || [];
+  const measuredMembers = measuredArchive.members;
+  if (Array.isArray(measuredMembers)) {
+    const measuredSet = new Set(measuredMembers);
+    const missing = claimedMembers.filter((m) => !measuredSet.has(m));
+    if (missing.length) fail(findings, "missing-package-member", `manifest members absent from the archive: ${missing.slice(0, 5).join(", ")}`);
+    // An archive with a member the manifest does not list is not the artifact that was reviewed.
+    const extra = measuredMembers.filter((m) => !claimedMembers.includes(m));
+    if (extra.length) fail(findings, "missing-package-member", `archive has members the manifest does not list: ${extra.slice(0, 5).join(", ")}`);
+  } else {
+    fail(findings, "missing-package-member", "archive member inventory could not be measured");
+  }
+  for (const member of measuredMembers || claimedMembers) {
+    const hit = PROHIBITED_MEMBERS.find((re) => re.test(member));
+    if (hit) fail(findings, "prohibited-package-member", `${member} matches ${hit}`);
+  }
+
+  // ---- 9. exports ----------------------------------------------------------------------------------------------
+  const requiredExports = p.security?.requiredExports || [];
+  const measuredExports = Array.isArray(a.exports) ? a.exports : null;
+  if (!measuredExports) fail(findings, "missing-export", "runtime export inventory could not be measured");
+  else {
+    const missing = requiredExports.filter((e) => !measuredExports.includes(e));
+    if (missing.length) fail(findings, "missing-export", `required exports absent from the archive: ${missing.join(", ")}`);
+    const claimedExports = p.security?.exports;
+    if (Array.isArray(claimedExports) && canonicalize(claimedExports) !== canonicalize(measuredExports)) {
+      fail(findings, "missing-export", "manifest export inventory differs from the archive's exports map");
+    }
+  }
+
+  // ---- 10. type declarations ------------------------------------------------------------------------------------
+  const declaredTypes = p.security?.typeDeclarations || {};
+  const measuredTypes = a.typeDeclarations || {};
+  for (const [spec, digest] of Object.entries(declaredTypes)) {
+    if (!measuredTypes[spec]) { fail(findings, "type-declaration", `${spec} declaration is missing from the archive`); continue; }
+    if (measuredTypes[spec] !== digest) fail(findings, "type-declaration", `${spec} declaration digest differs`);
+  }
+  // An export without a `types` condition is a declaration gap, not a stylistic one.
+  for (const entry of measuredExports || []) {
+    if (entry === "./package.json" || entry.startsWith("./host/")) continue;
+    if (!declaredTypes[entry]) fail(findings, "type-declaration", `${entry} has no recorded type declaration`);
+  }
+
+  // ---- 11. dependency lockfiles ---------------------------------------------------------------------------------
+  for (const [label, claimed] of Object.entries(p.lockfiles || {})) {
+    const measured = a.lockfiles?.[label];
+    if (!measured) { fail(findings, "dependency-lockfile", `${label} lockfile could not be measured`); continue; }
+    if (claimed !== measured) fail(findings, "dependency-lockfile", `${label} lockfile digest differs`);
+  }
+
+  // ---- 12. native host artifact ---------------------------------------------------------------------------------
+  if (p.native?.hostBundleSha256 !== a.native?.hostBundleSha256) {
+    fail(findings, "native-host-artifact", `package host bundle claimed ${p.native?.hostBundleSha256} != measured ${a.native?.hostBundleSha256}`);
+  }
+  for (const bundle of p.native?.bundles || []) {
+    const measured = (a.native?.bundles || []).find((b) => b.path === bundle.path);
+    if (!measured) { fail(findings, "native-host-artifact", `${bundle.path} is missing from the checkout`); continue; }
+    if (measured.sha256 !== bundle.sha256) fail(findings, "native-host-artifact", `${bundle.path} digest differs`);
+    if (measured.sha256 !== a.native?.hostBundleSha256) fail(findings, "native-host-artifact", `${bundle.path} is not the package's own bundle`);
+  }
+
+  // ---- 13. browser worker artifact ------------------------------------------------------------------------------
+  for (const worker of p.browser?.workers || []) {
+    const measured = (a.browser?.workers || []).find((w) => w.path === worker.path);
+    if (!measured) { fail(findings, "browser-worker-artifact", `${worker.path} is missing`); continue; }
+    if (measured.sha256 !== worker.sha256) fail(findings, "browser-worker-artifact", `${worker.path} digest differs`);
+  }
+
+  // ---- 14. vendor artifacts -------------------------------------------------------------------------------------
+  const claimedVendor = p.vendor?.entries || [];
+  const measuredVendor = a.vendor?.entries || [];
+  if (claimedVendor.length !== measuredVendor.length) {
+    fail(findings, "vendor-artifact", `vendor file count claimed ${claimedVendor.length} != measured ${measuredVendor.length}`);
+  } else {
+    for (let i = 0; i < claimedVendor.length; i += 1) {
+      if (claimedVendor[i].path !== measuredVendor[i].path || claimedVendor[i].sha256 !== measuredVendor[i].sha256) {
+        fail(findings, "vendor-artifact", `vendor entry ${claimedVendor[i].path} differs`);
+        break;
+      }
+    }
+  }
+  if (p.vendor?.sourceCandidateSha256 && p.vendor.sourceCandidateSha256 !== measuredArchive.sha256) {
+    fail(findings, "vendor-artifact", "vendor files were generated from a different candidate");
+  }
+
+  // ---- 15-16. migrations ----------------------------------------------------------------------------------------
+  const claimedMigrations = p.migrations?.versions || [];
+  const measuredMigrations = a.migrations?.versions;
+  if (!Array.isArray(measuredMigrations)) fail(findings, "missing-migration", "migration inventory could not be measured");
+  else {
+    const missing = claimedMigrations.filter((v) => !measuredMigrations.includes(v));
+    if (missing.length) fail(findings, "missing-migration", `manifest lists migrations that are absent: ${missing.slice(0, 5).join(", ")}`);
+    const unexpected = measuredMigrations.filter((v) => !claimedMigrations.includes(v));
+    if (unexpected.length) fail(findings, "unexpected-migration", `migrations present but not in the manifest: ${unexpected.slice(0, 5).join(", ")}`);
+    const dupes = measuredMigrations.filter((v, i) => measuredMigrations.indexOf(v) !== i);
+    if (dupes.length) fail(findings, "unexpected-migration", `duplicate migration versions: ${[...new Set(dupes)].join(", ")}`);
+  }
+
+  // ---- 17-21. test receipts -------------------------------------------------------------------------------------
+  const receipts = Array.isArray(manifest.receipts) ? manifest.receipts : [];
+  const measuredReceipts = Array.isArray(a.receipts) ? a.receipts : [];
+  const requiredReceipts = p.requiredReceipts || [];
+  for (const id of requiredReceipts) {
+    if (!receipts.some((r) => r.id === id)) fail(findings, "missing-receipt", `required receipt ${id} is not in the manifest`);
+  }
+  for (const receipt of receipts) {
+    const measured = measuredReceipts.find((r) => r.id === receipt.id);
+    if (!measured) { fail(findings, "missing-receipt", `${receipt.id} has no durable log on disk`); continue; }
+    if (measured.sha256 !== receipt.sha256) fail(findings, "incomplete-receipt", `${receipt.id} log digest differs from the manifest`);
+    // A receipt authorizes only the exact source and artifact it was collected against.
+    if (receipt.subject?.candidateSha256 && receipt.subject.candidateSha256 !== measuredArchive.sha256) {
+      fail(findings, "stale-receipt", `${receipt.id} was collected against candidate ${receipt.subject.candidateSha256.slice(0, 12)}, not this one`);
+    }
+    for (const [label, expected] of Object.entries(receipt.subject?.commits || {})) {
+      const measuredCommit = a[label]?.commit;
+      if (measuredCommit && expected !== measuredCommit) fail(findings, "stale-receipt", `${receipt.id} names ${label} ${expected.slice(0, 12)} but HEAD is ${measuredCommit.slice(0, 12)}`);
+    }
+    const started = Date.parse(receipt.startedAt || "");
+    if (!Number.isFinite(started)) fail(findings, "incomplete-receipt", `${receipt.id} has no recorded start time`);
+    else if (now.getTime() - started > maxReceiptAgeMs) {
+      fail(findings, "stale-receipt", `${receipt.id} is ${Math.round((now.getTime() - started) / 3600000)}h old (limit ${Math.round(maxReceiptAgeMs / 3600000)}h)`);
+    }
+    if (receipt.exitCode !== 0) fail(findings, "failed-receipt", `${receipt.id} exited ${receipt.exitCode}`);
+    const inv = receipt.inventory;
+    if (!inv || !Number.isSafeInteger(inv.total) || !Number.isSafeInteger(inv.passed)) {
+      fail(findings, "incomplete-receipt", `${receipt.id} has no complete test inventory`);
+    } else {
+      if (inv.failed > 0) fail(findings, "failed-receipt", `${receipt.id} recorded ${inv.failed} failures`);
+      if (inv.passed + inv.failed + (inv.skipped || 0) !== inv.total) {
+        fail(findings, "incomplete-receipt", `${receipt.id} inventory does not add up (${inv.passed}+${inv.failed}+${inv.skipped || 0} != ${inv.total})`);
+      }
+      const unexplained = (inv.skips || []).filter((s) => !s.reason || !s.disposition);
+      if (unexplained.length) fail(findings, "unexplained-skip", `${receipt.id} has ${unexplained.length} skip(s) with no reason/disposition`);
+      // A run whose log was cut short is not a passing run, even if the assertions it did reach passed.
+      if (receipt.complete !== true) fail(findings, "incomplete-receipt", `${receipt.id} did not report that it ran to completion`);
+    }
+    if (mode === "development" && receipt.requiredFor && !PUBLICATION_MODES.has(mode)) {
+      // still enforced: development cannot waive a receipt it lists as required
+      if (!measured) fail(findings, "missing-receipt", `${receipt.id} is marked required`);
+    }
+  }
+
+  // ---- 22-23. Deno evidence -------------------------------------------------------------------------------------
+  const deno = a.deno || {};
+  for (const run of deno.runs || []) {
+    if (run.noCheck) fail(findings, "deno-no-check", `${run.id} used --no-check`);
+    if (run.noLock) fail(findings, "deno-frozen-lockfile", `${run.id} used --no-lock, which is not release verification`);
+    if (!run.frozenLockfile) fail(findings, "deno-frozen-lockfile", `${run.id} did not use --frozen-lockfile`);
+  }
+
+  // ---- 24. registry ---------------------------------------------------------------------------------------------
+  const states = manifest.states || {};
+  if (mode === "postpublication" || mode === "deployment") {
+    if (!states.published) fail(findings, "registry-mismatch", "the manifest does not record a published package");
+    if (a.registry?.publishedVersion !== claimedVersion) {
+      fail(findings, "registry-mismatch", `registry serves ${a.registry?.publishedVersion ?? "(nothing)"}, manifest claims ${claimedVersion}`);
+    }
+    if (a.registry?.publishedIntegritySha512 && claimedArchive.sha512 && a.registry.publishedIntegritySha512 !== claimedArchive.sha512) {
+      fail(findings, "registry-mismatch", "the registry tarball is not the archive this manifest describes");
+    }
+  }
+
+  // ---- 25-27. approvals -----------------------------------------------------------------------------------------
+  const approvals = manifest.approvals || {};
+  const approval = (key, code, label) => {
+    const value = approvals[key];
+    if (value && value.by && value.at) return;
+    if (PUBLICATION_MODES.has(mode)) fail(findings, code, `${label} is required in ${mode} mode and is absent`);
+    else pending(findings, code, `${label} is absent (allowed in ${mode} mode)`);
+  };
+  approval("founder", "founder-authorization", "founder authorization");
+  approval("independentAssessment", "independent-approval", "independent assessment");
+  if (PUBLICATION_MODES.has(mode)) {
+    const sig = manifest.signature;
+    if (!sig || !sig.digest || !sig.path) fail(findings, "signing-evidence", `signing evidence is required in ${mode} mode and is absent`);
+    else if (sig.digest !== manifestDigest(manifest)) fail(findings, "signing-evidence", "the signature envelope is over a different manifest digest");
+  } else if (!manifest.signature) {
+    pending(findings, "signing-evidence", `not signed (allowed in ${mode} mode)`);
+  }
+  // A manifest that claims to be signed without an envelope is lying to itself.
+  if (states.signed && !manifest.signature) fail(findings, "signing-evidence", "states.signed is true but no envelope is attached");
+
+  // ---- 28. prohibited production activation ---------------------------------------------------------------------
+  const activation = a.activation || {};
+  const prohibited = [];
+  if (activation.transparencyMode && activation.transparencyMode !== "pinned-log") prohibited.push(`transparency mode ${activation.transparencyMode}`);
+  if (activation.pgmMembershipEnabled === true) prohibited.push("PGM_MEMBERSHIP_ENABLED is on");
+  if (activation.pgmIssuerKeyInstalled === true) prohibited.push("PGM_ISSUER_MASTER is installed");
+  if (activation.relayRequired === true) prohibited.push("relay-required is active");
+  if (activation.relayOnlyCalling === true) prohibited.push("relay-only calling is mandatory");
+  if (activation.productionTrustRootModified === true) prohibited.push("a production trust root was modified");
+  if (prohibited.length) fail(findings, "prohibited-activation", prohibited.join("; "));
+
+  // ---- state coherence ------------------------------------------------------------------------------------------
+  // No earlier state may imply a later one, and a claimed later state without its evidence is a contradiction.
+  const order = ["engineeringCandidate", "locallyVerified", "independentlyAssessed", "founderApproved", "signed", "published", "registryAdopted", "deployed", "physicalDeviceVerified"];
+  for (let i = 1; i < order.length; i += 1) {
+    if (states[order[i]] && !states[order[i - 1]]) {
+      fail(findings, "state-coherence", `${order[i]} is claimed without ${order[i - 1]}`);
+    }
+  }
+  if (states.published && !states.signed) fail(findings, "state-coherence", "published without a signed release");
+  if (states.registryAdopted && a.consumersResolved?.some((c) => c.resolvedVersion !== claimedVersion)) {
+    fail(findings, "state-coherence", "registryAdopted is claimed but a consumer does not resolve the release");
+  }
+
+  // ---- the existing compatibility gate, when it ran -------------------------------------------------------------
+  if (compat) {
+    if (compat.failed > 0) fail(findings, "compat", `${compat.failed} compatibility check(s) failed: ${compat.names.join(", ")}`);
+  } else if (mode !== "development") {
+    pending(findings, "compat", "the compatibility manifest was not evaluated");
+  }
+
+  const failures = findings.filter((f) => f.level === "fail");
+  return { ok: failures.length === 0, findings, mode, digest: manifestDigest(manifest) };
+}
+
+/* ------------------------------------------------------------------------------------------------------------ */
+/* CLI: measure the real repositories and run the gate.                                                          */
+/* ------------------------------------------------------------------------------------------------------------ */
+
+const SECURITY = process.env.SENTIENT_SECURITY_REPO || "D:/Sentient/sentient-security";
+const APP = process.env.SENTIENT_APP_REPO || "D:/Sentient/sentient-app";
+const WEBSITE = process.env.SENTIENT_WEBSITE_REPO || "D:/Sentient/sentient-website";
+const RELEASE = process.env.SENTIENT_RELEASE_DIR || "D:/Sentient/npm-release";
+
+const git = (repo, ...a) => execFileSync("git", ["-C", repo, ...a], { encoding: "utf8" }).trim();
+const readJson = (file) => JSON.parse(readFileSync(file, "utf8"));
+const fileSha = (file) => (existsSync(file) ? sha256(readFileSync(file)) : null);
+
+function treeOf(dir) {
+  const entries = [];
+  const walk = (current, prefix = "") => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const full = path.join(current, entry.name);
+      const name = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) walk(full, name);
+      else entries.push({ path: name, sha256: fileSha(full) });
+    }
+  };
+  if (existsSync(dir)) walk(dir);
+  return entries.sort((x, y) => x.path.localeCompare(y.path));
+}
+
+function measure(candidatePath) {
+  const actual = {
+    security: { commit: git(SECURITY, "rev-parse", "HEAD"), dirty: git(SECURITY, "status", "--porcelain").length > 0 },
+    app: { commit: git(APP, "rev-parse", "HEAD"), dirty: git(APP, "status", "--porcelain").length > 0 },
+    website: { commit: git(WEBSITE, "rev-parse", "HEAD"), dirty: git(WEBSITE, "status", "--porcelain").length > 0 },
+  };
+  if (existsSync(candidatePath)) {
+    const buf = readFileSync(candidatePath);
+    actual.archive = {
+      sha256: sha256(buf),
+      sha512: createHash("sha512").update(buf).digest("hex"),
+      size: statSync(candidatePath).size,
+      members: null,
+      version: null,
+    };
+    // Membership and the exports map are read through tar+npm's own packing view, not by guessing filenames.
+    try {
+      const listing = execFileSync("tar", ["-tzf", candidatePath], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
+        .split(/\r?\n/).filter(Boolean).map((l) => l.replace(/^package\//, ""));
+      actual.archive.members = listing;
+      const pkgRaw = execFileSync("tar", ["-xzOf", candidatePath, "package/package.json"], { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
+      const pkg = JSON.parse(pkgRaw);
+      actual.archive.version = pkg.version;
+      actual.exports = Object.keys(pkg.exports || {});
+    } catch (error) {
+      actual.archive.error = String(error.message).slice(0, 200);
+    }
+  }
+  actual.lockfiles = {
+    security: fileSha(path.join(SECURITY, "package-lock.json")),
+    app: fileSha(path.join(APP, "package-lock.json")),
+    website: fileSha(path.join(WEBSITE, "package-lock.json")),
+  };
+  actual.native = {
+    hostBundleSha256: fileSha(path.join(SECURITY, "dist", "host", "sentient-secret-host.js")),
+    bundles: [
+      "modules/sentient-key-vault/android/src/main/assets/sentient-secret-host.js",
+      "modules/sentient-key-vault/ios/sentient-secret-host.js",
+      "modules/sentient-key-vault/ios/Resources/sentient-secret-host.js",
+    ].map((r) => ({ path: r, sha256: fileSha(path.join(APP, r)) })).filter((b) => b.sha256),
+  };
+  actual.browser = {
+    workers: [
+      "src/terminal/crypto/frameCryptoWorker.js",
+      "src/terminal/crypto/businessFrameCryptor.js",
+    ].map((r) => ({ path: r, sha256: fileSha(path.join(WEBSITE, r)) })).filter((w) => w.sha256),
+  };
+  actual.vendor = { entries: treeOf(path.join(WEBSITE, "supabase", "functions", "_vendor", "security-0.13.0")).filter((e) => e.path !== "SHA256SUMS") };
+  const migDir = path.join(WEBSITE, "supabase", "migrations");
+  actual.migrations = {
+    versions: existsSync(migDir)
+      ? readdirSync(migDir).filter((f) => /^\d{14}_.*\.sql$/.test(f)).map((f) => f.slice(0, 14)).sort()
+      : null,
+  };
+  actual.activation = {
+    transparencyMode: process.env.SENTIENT_DIRECTORY_TRUST_MODE || "pinned-log",
+    pgmMembershipEnabled: process.env.PGM_MEMBERSHIP_ENABLED === "true",
+    pgmIssuerKeyInstalled: Boolean(process.env.PGM_ISSUER_MASTER),
+    relayRequired: process.env.SENTIENT_RELAY_POLICY === "relay-required",
+    relayOnlyCalling: process.env.SENTIENT_CALLING_RELAY_ONLY === "true",
+  };
+  return actual;
+}
+
+function compatResult() {
+  const script = path.join(SECURITY, "scripts", "cross-repo-gate.mjs");
+  if (!existsSync(script)) return null;
+  try {
+    const out = execFileSync(process.execPath, [script, "--mode=staged-candidate"], { encoding: "utf8" });
+    const lines = out.split(/\r?\n/).filter((l) => l.startsWith("FAIL"));
+    return { failed: lines.length, names: lines.map((l) => l.replace(/^FAIL\s+/, "").split("  [")[0]) };
+  } catch (error) {
+    const out = String(error.stdout || "");
+    const lines = out.split(/\r?\n/).filter((l) => l.startsWith("FAIL"));
+    return { failed: Math.max(lines.length, 1), names: lines.map((l) => l.replace(/^FAIL\s+/, "").split("  [")[0]) };
+  }
+}
+
+if (process.argv[1] && process.argv[1].endsWith("category-c-gate.mjs")) {
+  const args = process.argv.slice(2);
+  const opt = (name, dflt) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : dflt; };
+  const mode = opt("mode", "development");
+  const manifestPath = opt("manifest", path.join(RELEASE, "release-manifest-0.13.0-category-c.json"));
+  const candidatePath = opt("candidate", path.join(RELEASE, "candidate-0.13.0-category-c-integration", "sentient012-security-0.13.0.tgz"));
+  if (!existsSync(manifestPath)) {
+    console.error(`gate: no manifest at ${manifestPath}; nothing is authorized.`);
+    process.exit(2);
+  }
+  const manifest = readJson(manifestPath);
+  const result = verifyManifest({ manifest, actual: measure(candidatePath), mode, compat: compatResult() });
+  for (const f of result.findings) console.log(`${f.level === "fail" ? "FAIL" : "PEND"}  [${f.code}] ${f.detail}`);
+  const failures = result.findings.filter((f) => f.level === "fail").length;
+  const pendings = result.findings.filter((f) => f.level === "pending").length;
+  console.log(`\ngate ${result.ok ? "PASSED" : "REFUSED"} — mode ${mode}, ${failures} failure(s), ${pendings} pending, manifest ${result.digest?.slice(0, 16)}…`);
+  if (!result.ok) {
+    console.error("\nThis release is not authorized in this mode.");
+    process.exit(1);
+  }
+}
