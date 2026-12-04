@@ -27,8 +27,10 @@ const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const VERIFIER = join(repo, "tools", "external-artifact-verify.mjs");
 const DIST = "D:/Sentient/sentient-website/dist";
 const WEBSITE = "D:/Sentient/sentient-website";
-const MANIFEST = "D:/Sentient/npm-release/release-manifest-0.13.0-category-c.json";
-const ARCHIVE = "D:/Sentient/npm-release/candidate-0.13.0-category-c-integration/sentient012-security-0.13.0.tgz";
+// C3: the current coordinated manifest. The Category C manifest is preserved as history but pins the vendor digests
+// of the pre-C3 build, so it can no longer describe the artifacts that exist.
+const MANIFEST = "D:/Sentient/npm-release/release-manifest-0.13.0-category-c3.json";
+const ARCHIVE = "D:/Sentient/npm-release/candidate-0.13.0-category-c3/sentient012-security-0.13.0.tgz";
 const VENDOR = join(WEBSITE, "supabase", "functions", "_vendor", "security-0.13.0");
 const VENDOR_OLD = join(WEBSITE, "supabase", "functions", "_vendor", "security-0.10.0");
 
