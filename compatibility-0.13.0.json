@@ -1,7 +1,7 @@
 {
   "schema": "sentient-compatibility-v1",
   "release": "0.13.0",
-  "generatedAt": "2026-12-04T21:02:04.919Z",
+  "generatedAt": "2026-12-04T22:05:00.000Z",
   "security": {
     "repo": "D:/Sentient/sentient-security",
     "branch": "main",
@@ -24,7 +24,7 @@
     "website": {
       "repo": "D:/Sentient/sentient-website",
       "branch": "main",
-      "commit": "3e509295d4d9661539cd0af1945f7d4cb7a34487",
+      "commit": "b50c71ecaa73ed61f937ac80bf93e35d63567d76",
       "declared": "0.12.0"
     }
   },
