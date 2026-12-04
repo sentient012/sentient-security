@@ -1,54 +1,54 @@
 {
   "schema": "sentient-compatibility-v1",
   "release": "0.13.0",
-  "generatedAt": "2026-12-04T15:58:25.133Z",
+  "generatedAt": "2026-12-04T21:02:04.919Z",
   "security": {
     "repo": "D:/Sentient/sentient-security",
     "branch": "main",
-    "commit": "d44c7c7df162af28941ea5b9eb20566cce961213",
+    "commit": "9f93a1ec0fa62a6e069e32d70d17d4c85603e760",
     "candidate": {
-      "path": "D:/Sentient/npm-release/candidate-0.13.0-category-c-integration/sentient012-security-0.13.0.tgz",
-      "sha256": "92658a706dc630b24117f611bf524699abd4731314004c53ab7e8935cd30a948",
-      "sha512": "aa045b43a613e1906f82189b5a83dc3a5d2845b644e2e8ee6cdf11ec2a2b77ccf6ca1511ae7ec8fc96a589c641d33132506a87ce0b64a12fcb223881faa64d99",
-      "size": 712158
+      "path": "D:/Sentient/npm-release/candidate-0.13.0-category-c3/sentient012-security-0.13.0.tgz",
+      "sha256": "120ad0ec6bd6cd1b1c441cdf795a043101f95fbb98e8237d08d08939333ec6e4",
+      "sha512": "2b114b5bc26361d53538f41de5ea0b0889add0d479495ee8019b561f018f8f975a4c61a37d3a2e033d83e137a5a9a953b7dc7b237567d73d267f3c20858ef3f4",
+      "size": 713675
     }
   },
   "consumers": {
     "app": {
       "repo": "D:/Sentient/sentient-app",
       "branch": "master",
-      "commit": "cfe078ee2ebc15d610e4d562a707b8a048b9a80a",
+      "commit": "3de765bed2908ceda2764bad278845bc472b23f7",
       "declared": "0.12.0",
       "directoryTrustMode": "pinned-log"
     },
     "website": {
       "repo": "D:/Sentient/sentient-website",
       "branch": "main",
-      "commit": "d1bc4674874b2fa330a3cbd0f917dd7e4b190e6b",
+      "commit": "1c29353fa0c21edf28532798372082ba7339a4b9",
       "declared": "0.12.0"
     }
   },
   "vendor": {
     "path": "supabase/functions/_vendor/security-0.13.0",
     "files": 34,
-    "manifestSha256": "2527b6059c2a9a6945773b9ccf255d5b9f8eaa29c885875e264baa8e4a481dad",
+    "manifestSha256": "559653581aee2bd8cb2b370693de1ea621aa57121bb1f26b9072d8e56baa6244",
     "listed": [
       "0fb9d3cdcca118b33c06ed7683fa55e1d8430686f6e5c8b90f7ebd159686e733  business/core.js",
       "49382b42877b1e45b82a7b73c8e8e162bb270a13493954489f38ebe0127348b7  deno.json",
       "558cc3b10f7becad86a20d4423e00f55ab5d90147bd3ac8d49dd1729cd7da4b0  encoding/index.js",
-      "caa9f25ad2d72a82ccc8ba31279acae23892f09aaddd2d21e3c2bcb34989d4c8  experimental/anon-credential.js",
-      "745b0a5b75be38ef3137e9ad3b1b91ba0d5cb472c819cbe8620ca2cb27a193b5  experimental/anon-membership-v2.js",
-      "7c266d4679f014e598d6d6f41a515d9c845a0be4010e197c11b91dd1ebca68ae  experimental/anon-membership.js",
+      "dd840a242c39580fbb18959c0179f28657e53e183418acf8726c807a4835a3e8  experimental/anon-credential.js",
+      "9aefb41a481bc69c774c550bb744566b8b593301d1e5d6bba1a1312781ed7537  experimental/anon-membership-v2.js",
+      "47c4d361cc0c3b230b0d3ac49e814f3d473aad56a7e774bf47c1bc7093820b2b  experimental/anon-membership.js",
       "ba51a1fd8fd108352e0b03fe0c230f60bfa3107d9fba8c96865c4fe0e2447c91  experimental/crypto-provider.js",
       "01d0da40168ff3439e3bd381348acbb6b65846e061b340d90ce3ec0c38ad1e12  experimental/franking.js",
       "145832f67666f9b5eb83ac4c50d90d33c518082375e3127c4f26408c72edbb61  experimental/key-vault.js",
-      "a73b056586aa71d78ca3215c78fb8b3ce36972bc1cdb063a2a622f2fc3c5749a  experimental/oblivious-directory.js",
+      "7b81af0a89480bab8c9667dd5f498044d60a9c0b3de9d7086466f2c037410ee1  experimental/oblivious-directory.js",
       "0b9aa579a2d0b4650fd185deb469ef82f5ce26a2d9850ecd025587bd94b5d3ed  experimental/pgm/primitives.js",
       "c53ad46beda3413e12e79272ad11e07dcbb6a26e5441d94809c1c6182343cbd6  experimental/pgm/verifiable-encryption.js",
       "93d7d77643cb1867f9f2f54627df507872061711e7cf7f5d7fd0792a4ad47edc  experimental/private-group.js",
       "2d2e52f45711da9edf63464e6747b71c9e8d83576a9edcc48b115f9cfa543e9d  experimental/sealed-sender.js",
       "78237b92ff7dfa0d13ceed6923c81df835eabda25ae375db9e877e9090f6c046  experimental/transparency.js",
-      "467e8a805fa77d6b5bff3e70a515f2fc968193b96971703b764ea2fccaf4583c  experimental/witness.js",
+      "a09ffbe03851e7d76b64cdc773b8a7ac504063bf775de9c5c98820abb9e4bfdf  experimental/witness.js",
       "ea355f990011a672ac3873b3f10691c92a2ecdeb053e7153aa44daf4665d8e77  kem/index.js",
       "76e17e52c4bc2b97e9b66697009cb8196202ffbb144df78706eb7f2ecd9718ff  README.md",
       "aaeb7d77d77a2a02e212b6d71904f442eccfd08ae3f30dc6b0525b466297229c  third_party/bbs-signatures/assert.js",
@@ -71,14 +71,14 @@
   },
   "native": {
     "hostBundle": {
-      "sha256": "73b1dfdb83bc735aae70fea42c54f2be657c66da7d05e77542a36b11dccc468b",
-      "recorded": "73b1dfdb83bc735aae70fea42c54f2be657c66da7d05e77542a36b11dccc468b"
+      "sha256": "3d32ad52e0e7588dcf11653065188774eea11e849407a43069c5b1852583a1f5",
+      "recorded": "3d32ad52e0e7588dcf11653065188774eea11e849407a43069c5b1852583a1f5"
     },
     "bundles": {
       "android": [
         {
           "path": "modules/sentient-key-vault/android/src/main/assets/sentient-secret-host.js",
-          "sha256": "73b1dfdb83bc735aae70fea42c54f2be657c66da7d05e77542a36b11dccc468b"
+          "sha256": "3d32ad52e0e7588dcf11653065188774eea11e849407a43069c5b1852583a1f5"
         }
       ],
       "ios": []
