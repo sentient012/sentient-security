@@ -29,7 +29,7 @@ const u8 = (b) => new Uint8Array(b);
 const b64 = (b) => Buffer.from(b).toString("base64");
 const RELAY_URL = "https://relay.independent-example.org/ohttp";
 const REQUEST_BYTES = 7 + 32 + O.REQUEST_PAD + 16; // 2103
-const RESPONSE_BYTES = 32 + O.RESPONSE_PAD + 16; // 16432
+const RESPONSE_BYTES = 32 + O.RESPONSE_PAD + 16; // 65584 (RESPONSE_PAD is 65536 since the 16 KiB -> 64 KiB change)
 
 /** Observations written to evidence when B3_EVIDENCE_DIR is set. */
 const capture = { startedAt: new Date().toISOString(), requestBytes: REQUEST_BYTES, responseBytes: RESPONSE_BYTES, steps: [] };
