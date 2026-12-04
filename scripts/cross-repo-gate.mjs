@@ -31,7 +31,11 @@ const APP = process.env.SENTIENT_APP_REPO || "D:/Sentient/sentient-app";
 const WEBSITE = process.env.SENTIENT_WEBSITE_REPO || "D:/Sentient/sentient-website";
 const RELEASE = process.env.SENTIENT_RELEASE_DIR || "D:/Sentient/npm-release";
 const MANIFEST = path.join(SECURITY, "compatibility-0.13.0.json");
-const CANDIDATE = path.join(RELEASE, "candidate-0.13.0", "sentient012-security-0.13.0.tgz");
+// The candidate under test is overridable: a Category C release is built into its own directory, and continuing to
+// verify the ORIGINAL audited candidate while claiming to verify the coordinated one would make this gate report on an
+// archive nobody is releasing.
+const CANDIDATE = process.env.SENTIENT_CANDIDATE_TGZ
+  || path.join(RELEASE, "candidate-0.13.0", "sentient012-security-0.13.0.tgz");
 const PKG = "@sentient012/security";
 
 const args = process.argv.slice(2);

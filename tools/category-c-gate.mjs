@@ -406,6 +406,8 @@ const APP = process.env.SENTIENT_APP_REPO || "D:/Sentient/sentient-app";
 const WEBSITE = process.env.SENTIENT_WEBSITE_REPO || "D:/Sentient/sentient-website";
 const RELEASE = process.env.SENTIENT_RELEASE_DIR || "D:/Sentient/npm-release";
 const PKG_NAME = "@sentient012/security";
+let CANDIDATE_TGZ = process.env.SENTIENT_CANDIDATE_TGZ
+  || path.join(RELEASE, "candidate-0.13.0-category-c-integration", "sentient012-security-0.13.0.tgz");
 
 const git = (repo, ...a) => execFileSync("git", ["-C", repo, ...a], { encoding: "utf8" }).trim();
 const readJson = (file) => JSON.parse(readFileSync(file, "utf8"));
@@ -425,7 +427,7 @@ function treeOf(dir) {
   return entries.sort((x, y) => x.path.localeCompare(y.path));
 }
 
-function measure(candidatePath) {
+function measure(candidatePath, receiptsDir = null) {
   const actual = {
     security: { commit: git(SECURITY, "rev-parse", "HEAD"), dirty: git(SECURITY, "status", "--porcelain").length > 0 },
     app: { commit: git(APP, "rev-parse", "HEAD"), dirty: git(APP, "status", "--porcelain").length > 0 },
@@ -442,15 +444,31 @@ function measure(candidatePath) {
     };
     // Membership and the exports map are read through tar+npm's own packing view, not by guessing filenames.
     try {
-      const listing = execFileSync("tar", ["-tzf", candidatePath], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
+      // `--force-local`: on Windows, GNU tar reads `D:/...` as a remote host spec, not a path.
+      const listing = execFileSync("tar", ["--force-local", "-tzf", candidatePath], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
         .split(/\r?\n/).filter(Boolean).map((l) => l.replace(/^package\//, ""));
       actual.archive.members = listing;
-      const pkgRaw = execFileSync("tar", ["-xzOf", candidatePath, "package/package.json"], { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
+      const pkgRaw = execFileSync("tar", ["--force-local", "-xzOf", candidatePath, "package/package.json"], { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
       const pkg = JSON.parse(pkgRaw);
       actual.archive.version = pkg.version;
       actual.exports = Object.keys(pkg.exports || {});
+      // The `types` condition of every export, read back out of the archive: a declaration that changed without
+      // the export changing is exactly what a consumer would break on.
+      actual.typeDeclarations = {};
+      for (const [subpath, target] of Object.entries(pkg.exports || {})) {
+        if (typeof target === "object" && target.types) {
+          actual.typeDeclarations[subpath] = fileShaFromArchive(candidatePath, target.types);
+        }
+      }
     } catch (error) {
       actual.archive.error = String(error.message).slice(0, 200);
+    }
+  }
+  // Receipts, measured from their logs on disk rather than trusted from the manifest.
+  actual.receipts = [];
+  if (receiptsDir && existsSync(receiptsDir)) {
+    for (const file of readdirSync(receiptsDir).filter((f) => f.endsWith(".log"))) {
+      actual.receipts.push({ id: file.replace(/\.log$/, ""), sha256: fileSha(path.join(receiptsDir, file)) });
     }
   }
   actual.lockfiles = {
@@ -489,11 +507,16 @@ function measure(candidatePath) {
   return actual;
 }
 
-function compatResult() {
+function compatResult(gateMode) {
   const script = path.join(SECURITY, "scripts", "cross-repo-gate.mjs");
   if (!existsSync(script)) return null;
+  // In development the consumers intentionally still declare the PUBLISHED baseline, so the truthful compatibility
+  // question is "is the declared package what is installed"; in every later mode it is "is the exact candidate the
+  // thing each consumer resolved". Asking the staged question during development would report a failure that is the
+  // designed state, and asking the published question later would let an un-staged consumer pass.
+  const compatMode = gateMode === "development" ? "published" : "staged-candidate";
   try {
-    const out = execFileSync(process.execPath, [script, "--mode=staged-candidate"], { encoding: "utf8" });
+    const out = execFileSync(process.execPath, [script, `--mode=${compatMode}`], { encoding: "utf8", env: { ...process.env, SENTIENT_CANDIDATE_TGZ: CANDIDATE_TGZ } });
     const lines = out.split(/\r?\n/).filter((l) => l.startsWith("FAIL"));
     return { failed: lines.length, names: lines.map((l) => l.replace(/^FAIL\s+/, "").split("  [")[0]) };
   } catch (error) {
@@ -512,7 +535,7 @@ function writeManifest({ candidatePath, receiptsDir, outPath }) {
   const actual = measure(candidatePath);
   if (!actual.archive || !actual.archive.members) throw new Error("the candidate archive could not be read; refusing to write a manifest");
   // Type declarations: the `types` condition of every runtime export.
-  const pkgRaw = execFileSync("tar", ["-xzOf", candidatePath, "package/package.json"], { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
+  const pkgRaw = execFileSync("tar", ["--force-local", "-xzOf", candidatePath, "package/package.json"], { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
   const pkg = JSON.parse(pkgRaw);
   const typeDeclarations = {};
   for (const [subpath, target] of Object.entries(pkg.exports || {})) {
@@ -587,16 +610,20 @@ function writeManifest({ candidatePath, receiptsDir, outPath }) {
 
 /** sha256 of one file inside the archive, read without extracting it. */
 function fileShaFromArchive(archive, member) {
-  const buf = execFileSync("tar", ["-xzOf", archive, `package/${member.replace(/^\.\//, "")}`], { maxBuffer: 16 * 1024 * 1024 });
+  const buf = execFileSync("tar", ["--force-local", "-xzOf", archive, `package/${member.replace(/^\.\//, "")}`], { maxBuffer: 16 * 1024 * 1024 });
   return sha256(buf);
 }
 
 if (process.argv[1] && process.argv[1].endsWith("category-c-gate.mjs")) {
   const args = process.argv.slice(2);
   const opt = (name, dflt) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : dflt; };
-  const mode = opt("mode", "development");
+  // Both `--mode X` and `--mode=X` are accepted; reading only the first form silently ran every publication
+  // verification as a development run, which is the exact bypass a mode system exists to prevent.
+  const modeEq = args.find((a) => a.startsWith("--mode="));
+  const mode = modeEq ? modeEq.slice("--mode=".length) : opt("mode", "development");
   const manifestPath = opt("manifest", path.join(RELEASE, "release-manifest-0.13.0-category-c.json"));
   const candidatePath = opt("candidate", path.join(RELEASE, "candidate-0.13.0-category-c-integration", "sentient012-security-0.13.0.tgz"));
+  CANDIDATE_TGZ = candidatePath;
   if (args.includes("--write")) {
     const result = writeManifest({ candidatePath, receiptsDir: opt("receipts", path.join(process.env.SENTIENT_AUDIT_DIR || "D:/Sentient/audit-reports/evidence-0.13.0-category-c/logs")), outPath: manifestPath });
     console.log(`wrote ${result.outPath}`);
@@ -608,7 +635,16 @@ if (process.argv[1] && process.argv[1].endsWith("category-c-gate.mjs")) {
     process.exit(2);
   }
   const manifest = readJson(manifestPath);
-  const result = verifyManifest({ manifest, actual: measure(candidatePath), mode, compat: compatResult() });
+  const receiptsDir = opt("receipts", path.join(process.env.SENTIENT_AUDIT_DIR || "D:/Sentient/audit-reports/evidence-0.13.0-category-c/logs"));
+  // The compatibility gate must be asked about the SAME archive this manifest describes.
+  const previousCandidate = process.env.SENTIENT_CANDIDATE_TGZ;
+  const result = verifyManifest({ manifest, actual: measure(candidatePath, receiptsDir), mode, compat: (() => {
+    process.env.SENTIENT_CANDIDATE_TGZ = candidatePath;
+    try { return compatResult(mode); } finally {
+      if (previousCandidate === undefined) delete process.env.SENTIENT_CANDIDATE_TGZ;
+      else process.env.SENTIENT_CANDIDATE_TGZ = previousCandidate;
+    }
+  })() });
   for (const f of result.findings) console.log(`${f.level === "fail" ? "FAIL" : "PEND"}  [${f.code}] ${f.detail}`);
   const failures = result.findings.filter((f) => f.level === "fail").length;
   const pendings = result.findings.filter((f) => f.level === "pending").length;
