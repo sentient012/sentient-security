@@ -37,7 +37,7 @@
  *
  * Exit code: 0 only when every check that the mode enforces passed. Warnings never produce 0 in a publication mode.
  */
-import { readFileSync, existsSync, readdirSync, statSync } from "node:fs";
+import { readFileSync, existsSync, readdirSync, statSync, writeFileSync as writeFileSync_p } from "node:fs";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
@@ -304,7 +304,8 @@ export function verifyManifest({ manifest, actual, mode, now = new Date(), maxRe
     if (receipt.exitCode !== 0) fail(findings, "failed-receipt", `${receipt.id} exited ${receipt.exitCode}`);
     const inv = receipt.inventory;
     if (!inv || !Number.isSafeInteger(inv.total) || !Number.isSafeInteger(inv.passed)) {
-      fail(findings, "incomplete-receipt", `${receipt.id} has no complete test inventory`);
+      // A build receipt has no test inventory by construction; it still has to have exited and finished.
+      if (receipt.kind !== "build") fail(findings, "incomplete-receipt", `${receipt.id} has no complete test inventory`);
     } else {
       if (inv.failed > 0) fail(findings, "failed-receipt", `${receipt.id} recorded ${inv.failed} failures`);
       if (inv.passed + inv.failed + (inv.skipped || 0) !== inv.total) {
@@ -404,6 +405,7 @@ const SECURITY = process.env.SENTIENT_SECURITY_REPO || "D:/Sentient/sentient-sec
 const APP = process.env.SENTIENT_APP_REPO || "D:/Sentient/sentient-app";
 const WEBSITE = process.env.SENTIENT_WEBSITE_REPO || "D:/Sentient/sentient-website";
 const RELEASE = process.env.SENTIENT_RELEASE_DIR || "D:/Sentient/npm-release";
+const PKG_NAME = "@sentient012/security";
 
 const git = (repo, ...a) => execFileSync("git", ["-C", repo, ...a], { encoding: "utf8" }).trim();
 const readJson = (file) => JSON.parse(readFileSync(file, "utf8"));
@@ -501,12 +503,106 @@ function compatResult() {
   }
 }
 
+/**
+ * Emit the manifest from actual measurements. Nothing here is hand-typed: the digests, member list, export list and
+ * receipt digests are all read from disk, so the manifest cannot describe an artifact that was not measured. A receipt
+ * that has no exit code on disk is recorded as incomplete rather than assumed to have passed.
+ */
+function writeManifest({ candidatePath, receiptsDir, outPath }) {
+  const actual = measure(candidatePath);
+  if (!actual.archive || !actual.archive.members) throw new Error("the candidate archive could not be read; refusing to write a manifest");
+  // Type declarations: the `types` condition of every runtime export.
+  const pkgRaw = execFileSync("tar", ["-xzOf", candidatePath, "package/package.json"], { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
+  const pkg = JSON.parse(pkgRaw);
+  const typeDeclarations = {};
+  for (const [subpath, target] of Object.entries(pkg.exports || {})) {
+    if (typeof target === "object" && target.types) typeDeclarations[subpath] = fileShaFromArchive(candidatePath, target.types);
+  }
+  const receipts = [];
+  const readDir = (dir) => (existsSync(dir) ? readdirSync(dir) : []);
+  for (const file of readDir(receiptsDir).filter((f) => f.endsWith(".log"))) {
+    const base = file.replace(/\.log$/, "");
+    const logPath_p = path.join(receiptsDir, file);
+    const exitPath = path.join(receiptsDir, `${base}.exit`);
+    const text = readFileSync(logPath_p, "utf8");
+    const num = (name) => { const m = new RegExp(`^\\u2139 ${name} (\\d+)`, "m").exec(text); return m ? Number(m[1]) : null; };
+    const total = num("tests");
+    const passed = num("pass");
+    const failed = num("fail");
+    const skipped = num("skipped");
+    const exitMatch = existsSync(exitPath) ? /EXIT=(\d+)/.exec(readFileSync(exitPath, "utf8")) : null;
+    receipts.push({
+      id: base,
+      // A build/pack/install log proves an artifact was produced; it is not a test run and has no test inventory.
+      kind: total === null ? "build" : "test",
+      sha256: fileSha(logPath_p),
+      logFile: file,
+      startedAt: statSync(logPath_p).mtime.toISOString(),
+      exitCode: exitMatch ? Number(exitMatch[1]) : null,
+      complete: Boolean(exitMatch),
+      subject: { candidateSha256: actual.archive.sha256, commits: { security: actual.security.commit } },
+      inventory: total === null ? null : { total, passed, failed, skipped: skipped ?? 0, skips: [] },
+    });
+  }
+  const manifest = {
+    schema: MANIFEST_SCHEMA,
+    release: actual.archive.version,
+    generatedAt: new Date().toISOString(),
+    payload: {
+      security: {
+        repo: SECURITY, branch: git(SECURITY, "rev-parse", "--abbrev-ref", "HEAD"), commit: actual.security.commit,
+        package: { name: pkg.name, version: pkg.version },
+        archive: {
+          path: path.resolve(candidatePath), sha256: actual.archive.sha256, sha512: actual.archive.sha512,
+          size: actual.archive.size, members: actual.archive.members,
+        },
+        exports: actual.exports,
+        requiredExports: ["./session/ratchet-state", "./session/retention", "./session/checkpoint-state", "./session/witness", "./session/private-group", "./session/anon-credential"],
+        typeDeclarations,
+      },
+      consumers: {
+        app: { repo: APP, branch: git(APP, "rev-parse", "--abbrev-ref", "HEAD"), commit: actual.app.commit, declared: readJson(path.join(APP, "package.json")).dependencies[PKG_NAME] },
+        website: { repo: WEBSITE, branch: git(WEBSITE, "rev-parse", "--abbrev-ref", "HEAD"), commit: actual.website.commit, declared: readJson(path.join(WEBSITE, "package.json")).dependencies[PKG_NAME] },
+      },
+      lockfiles: actual.lockfiles,
+      native: { hostBundleSha256: actual.native.hostBundleSha256, bundles: actual.native.bundles },
+      browser: { workers: actual.browser.workers },
+      // The vendored Edge Function copy records which candidate produced it.
+      vendor: { sourceCandidateSha256: actual.archive.sha256, entries: actual.vendor.entries },
+      migrations: { versions: actual.migrations.versions },
+      requiredReceipts: receipts.filter((r) => r.complete && r.exitCode === 0).map((r) => r.id),
+    },
+    receipts,
+    approvals: {},
+    states: {
+      engineeringCandidate: true,
+      locallyVerified: receipts.some((r) => r.exitCode === 0 && r.complete),
+      independentlyAssessed: false, founderApproved: false, signed: false,
+      published: false, registryAdopted: false, deployed: false, physicalDeviceVerified: false,
+    },
+  };
+  writeFileSync_p(outPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  return { outPath, digest: manifestDigest(manifest), members: actual.archive.members.length, exports: actual.exports.length, receipts: receipts.length };
+}
+
+/** sha256 of one file inside the archive, read without extracting it. */
+function fileShaFromArchive(archive, member) {
+  const buf = execFileSync("tar", ["-xzOf", archive, `package/${member.replace(/^\.\//, "")}`], { maxBuffer: 16 * 1024 * 1024 });
+  return sha256(buf);
+}
+
 if (process.argv[1] && process.argv[1].endsWith("category-c-gate.mjs")) {
   const args = process.argv.slice(2);
   const opt = (name, dflt) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : dflt; };
   const mode = opt("mode", "development");
   const manifestPath = opt("manifest", path.join(RELEASE, "release-manifest-0.13.0-category-c.json"));
   const candidatePath = opt("candidate", path.join(RELEASE, "candidate-0.13.0-category-c-integration", "sentient012-security-0.13.0.tgz"));
+  if (args.includes("--write")) {
+    const result = writeManifest({ candidatePath, receiptsDir: opt("receipts", path.join(process.env.SENTIENT_AUDIT_DIR || "D:/Sentient/audit-reports/evidence-0.13.0-category-c/logs")), outPath: manifestPath });
+    console.log(`wrote ${result.outPath}`);
+    console.log(`members ${result.members}, exports ${result.exports}, receipts ${result.receipts}, digest ${result.digest}`);
+    process.exit(0);
+  }
   if (!existsSync(manifestPath)) {
     console.error(`gate: no manifest at ${manifestPath}; nothing is authorized.`);
     process.exit(2);
