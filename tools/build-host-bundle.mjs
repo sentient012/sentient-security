@@ -15,6 +15,16 @@ await build({
   mainFields: ["module", "main"],
   conditions: ["import", "default"],
   minify: false,
+  /*
+   * SMAX-007 (Category C2): the bundle must be byte-identical wherever the tree is copied, because the archive's
+   * digest is the release identity. esbuild resolves module identity through symlinks by default, so when the
+   * packaging harness gives its throwaway copy a junctioned `node_modules`, real paths escape the copy's working
+   * directory, the per-module `// <path>` comments stop being relativised, and the emitted bundle - and the .sha256
+   * that records it - differ from the checkout's. That was the unexplained packed-consumer digest discrepancy.
+   * This is a no-op for the checkout itself (no symlinks under `node_modules`), which is why the release bundle is
+   * unchanged, and it makes the bundle reproducible under any copy layout.
+   */
+  preserveSymlinks: true,
   legalComments: "eof",
   outfile: "dist/host/sentient-secret-host.js",
   banner: { js: "/* @sentient012/security isolated secret host (sentient-secret-ops-host-v1). Generated; do not edit. */" },

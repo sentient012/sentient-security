@@ -37,8 +37,88 @@ const receipt = join(repo, ".packed-consumer-receipt.json");
 const sh = (cmd, args, cwd) => execFileSync(cmd, args, { cwd, stdio: "inherit", shell: process.platform === "win32" });
 const temp = (prefix) => mkdtempSync(join(tmpdir(), prefix));
 
+const flag = (name) => {
+  const i = process.argv.indexOf(`--${name}`);
+  return i >= 0 ? process.argv[i + 1] : null;
+};
+/**
+ * SMAX-007 CORRESPONDENCE — what this harness must be able to prove.
+ *
+ * This harness packs a COPY of the tree, so it does not claim to reproduce the release archive's tar container. What it
+ * must prove is that the bytes a consumer receives are the intended bytes: the same MEMBERS, each with the same
+ * content. That is exactly what `memberDigest` measures — sorted `path<TAB>sha256` over the archive's members — and it
+ * is independent of tar metadata (mtime, mode, member order, gzip header), which is why two archives can share a member
+ * digest while their file SHA-256 differs.
+ *
+ * Before this existed the harness reported only its own tarball SHA-256, which differed from the release archive and
+ * was left unexplained (SMAX-007). A digest that is merely DIFFERENT says nothing about whether the harness tested the
+ * intended package; a MEMBER-level comparison does, and it names the member when it does not match.
+ */
+const memberDigest = (tarball) => {
+  const list = execFileSync("tar", ["--force-local", "-tzf", tarball], { encoding: "utf8" }).split("\n").filter(Boolean);
+  const members = list.filter((p) => !p.endsWith("/")).sort();
+  const rows = members.map((p) => {
+    const bytes = execFileSync("tar", ["--force-local", "-xzOf", tarball, p], { maxBuffer: 256 * 1024 * 1024 });
+    return `${p}\t${createHash("sha256").update(bytes).digest("hex")}`;
+  });
+  return { members, rows, digest: createHash("sha256").update(rows.join("\n")).digest("hex") };
+};
+
+/**
+ * Compare a packed archive with the archive it is supposed to correspond to. One implementation, used both by the
+ * harness below and by `--digest-only`, so the rejection path is executable without paying for a build.
+ * Returns `{ ok, message }`; `ok:false` lists the members whose presence or bytes differ.
+ */
+const correspondence = (packed, expectedArchivePath, expectedDigest) => {
+  const expected = expectedArchivePath ? memberDigest(resolve(expectedArchivePath)) : null;
+  const want = expected ? expected.digest : expectedDigest;
+  if (want === packed.digest) return { ok: true, message: `member digest matches (${packed.digest})`, want };
+  const differing = expected
+    ? [
+        ...expected.rows.filter((r) => !packed.rows.includes(r)).map((r) => `expected-only  ${r}`),
+        ...packed.rows.filter((r) => !expected.rows.includes(r)).map((r) => `packed-only    ${r}`),
+      ]
+    : [];
+  const setEqual = expected ? expected.members.length === packed.members.length : null;
+  return {
+    ok: false,
+    want,
+    message:
+      `packed archive does not correspond to the expected archive.\n` +
+      `  packed   memberDigest ${packed.digest} (${packed.members.length} members)\n` +
+      `  expected memberDigest ${want}${expected ? ` (${expected.members.length} members)` : ""}\n` +
+      `  member SET equal: ${setEqual === null ? "unknown (a digest was supplied, not an archive)" : setEqual}\n` +
+      (differing.length ? `  differing members (path<TAB>sha256):\n    ${differing.join("\n    ")}` : "  no member differs in presence or content"),
+  };
+};
+
 // A receipt from an earlier run must never be mistaken for this run's result.
 rmSync(receipt, { force: true });
+
+// `--digest-only <tarball>`: measure an existing archive and exit, with no rebuild. This is the C3 form — it compares
+// two archives rather than an archive against a claim about how it was built. Add `--expect-archive <tgz>` or
+// `--expect-member-digest <hex>` to make it an assertion (exit 1 on mismatch).
+const digestOnly = flag("digest-only");
+if (digestOnly) {
+  const target = resolve(digestOnly);
+  const md = memberDigest(target);
+  const sha = createHash("sha256").update(readFileSync(target)).digest("hex");
+  const expectedArchive = flag("expect-archive");
+  const expectedDigest = flag("expect-member-digest");
+  const verdict = expectedArchive || expectedDigest ? correspondence(md, expectedArchive, expectedDigest) : null;
+  console.log(
+    JSON.stringify(
+      { archive: target, sha256: sha, members: md.members.length, memberDigest: md.digest, correspondence: verdict ? { ok: verdict.ok, expected: verdict.want } : null },
+      null,
+      2,
+    ),
+  );
+  if (verdict && !verdict.ok) {
+    console.error(verdict.message);
+    process.exit(1);
+  }
+  process.exit(0);
+}
 
 /** Copied into the isolated build tree. `dist` is excluded so the build starts from nothing. */
 const NOT_COPIED = new Set(["node_modules", "dist", ".git"]);
@@ -77,12 +157,36 @@ try {
 
   sh("node", ["--test", "test/legacy-parity.test.mjs", "test/negative.test.mjs"], consumer);
 
-  // Only a run that reached this point leaves a receipt.
   const digest = createHash("sha256").update(readFileSync(tarball)).digest("hex");
+  const packed = memberDigest(tarball);
+  console.log(`packed archive ${tarball.replace(/^.*[\\/]/, "")}: sha256 ${digest}, ${packed.members.length} members, memberDigest ${packed.digest}`);
+
+  // Correspondence against the archive this harness is supposed to be standing in for. Supplied by the caller, never
+  // inferred from this run: an expected value read out of the run itself would assert nothing.
+  const expectedArchive = flag("expect-archive");
+  const expectedDigest = flag("expect-member-digest");
+  if (expectedArchive || expectedDigest) {
+    const verdict = correspondence(packed, expectedArchive, expectedDigest);
+    if (!verdict.ok) throw new Error(`${verdict.message}\n  packed sha256 ${digest}`);
+    console.log(`correspondence: ${verdict.message}`);
+  } else {
+    console.log("correspondence: no --expect-archive/--expect-member-digest supplied; member digest recorded but NOT asserted");
+  }
+
+  // Only a run that reached this point leaves a receipt.
   writeFileSync(
     receipt,
     JSON.stringify(
-      { ok: true, archive: tarball.replace(/^.*[\\/]/, ""), sha256: digest, node: process.version, at: new Date().toISOString() },
+      {
+        ok: true,
+        archive: tarball.replace(/^.*[\\/]/, ""),
+        sha256: digest,
+        members: packed.members.length,
+        memberDigest: packed.digest,
+        memberDigestAsserted: Boolean(expectedArchive || expectedDigest),
+        node: process.version,
+        at: new Date().toISOString(),
+      },
       null,
       2,
     ) + "\n",
