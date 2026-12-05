@@ -627,13 +627,37 @@ function fileShaFromArchive(archive, member) {
 
 if (process.argv[1] && process.argv[1].endsWith("category-c-gate.mjs")) {
   const args = process.argv.slice(2);
-  const opt = (name, dflt) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : dflt; };
+  // Both `--name value` and `--name=value` are accepted. Reading only the first form silently ignored
+  // `--candidate=PATH` and fell back to the built-in archive — the run then verified a DIFFERENT package than the one
+  // the operator named, and still printed a verdict about it.
+  const opt = (name, dflt) => {
+    const eq = args.find((a) => a.startsWith(`--${name}=`));
+    if (eq) {
+      const value = eq.slice(name.length + 3);
+      return value === "" ? dflt : value;
+    }
+    const i = args.indexOf(`--${name}`);
+    return i >= 0 && typeof args[i + 1] === "string" && !args[i + 1].startsWith("--") ? args[i + 1] : dflt;
+  };
   // Both `--mode X` and `--mode=X` are accepted; reading only the first form silently ran every publication
   // verification as a development run, which is the exact bypass a mode system exists to prevent.
   const modeEq = args.find((a) => a.startsWith("--mode="));
   const mode = modeEq ? modeEq.slice("--mode=".length) : opt("mode", "development");
   const manifestPath = opt("manifest", path.join(RELEASE, "release-manifest-0.13.0-category-c.json"));
-  const candidatePath = opt("candidate", path.join(RELEASE, "candidate-0.13.0-category-c-integration", "sentient012-security-0.13.0.tgz"));
+  // ONE archive, chosen deterministically: a supplied path selects exactly that file, the environment is honored when
+  // no path is supplied, and the two disagreeing is refused rather than resolved by precedence (silently preferring one
+  // of two named artifacts is how a gate ends up reporting on a package the operator did not name).
+  const candidateFlag = opt("candidate", null);
+  const candidateEnv = process.env.SENTIENT_CANDIDATE_TGZ || null;
+  if (candidateFlag && candidateEnv && path.resolve(candidateFlag) !== path.resolve(candidateEnv)) {
+    console.error(`gate: --candidate (${candidateFlag}) and SENTIENT_CANDIDATE_TGZ (${candidateEnv}) name different archives; refusing to choose one.`);
+    process.exit(2);
+  }
+  const candidatePath = candidateFlag || candidateEnv || path.join(RELEASE, "candidate-0.13.0-category-c-integration", "sentient012-security-0.13.0.tgz");
+  if (!existsSync(candidatePath)) {
+    console.error(`gate: no candidate archive at ${candidatePath}; nothing can be verified.`);
+    process.exit(2);
+  }
   CANDIDATE_TGZ = candidatePath;
   if (args.includes("--write")) {
     const result = writeManifest({ candidatePath, receiptsDir: opt("receipts", path.join(process.env.SENTIENT_AUDIT_DIR || "D:/Sentient/audit-reports/evidence-0.13.0-category-c/logs")), outPath: manifestPath });
