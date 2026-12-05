@@ -231,6 +231,30 @@
     "./call/hosted": {
       "types": "./dist/call/hosted.d.ts",
       "default": "./dist/call/hosted.js"
+    },
+    "./operations/release-custody": {
+      "types": "./dist/operations/release-custody.d.ts",
+      "default": "./dist/operations/release-custody.js"
+    },
+    "./operations/publication-governance": {
+      "types": "./dist/operations/publication-governance.d.ts",
+      "default": "./dist/operations/publication-governance.js"
+    },
+    "./operations/security-events": {
+      "types": "./dist/operations/security-events.d.ts",
+      "default": "./dist/operations/security-events.js"
+    },
+    "./operations/incident-response": {
+      "types": "./dist/operations/incident-response.d.ts",
+      "default": "./dist/operations/incident-response.js"
+    },
+    "./operations/restoration": {
+      "types": "./dist/operations/restoration.d.ts",
+      "default": "./dist/operations/restoration.js"
+    },
+    "./operations/production-equivalence": {
+      "types": "./dist/operations/production-equivalence.d.ts",
+      "default": "./dist/operations/production-equivalence.js"
     }
   },
   "scripts": {

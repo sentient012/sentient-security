@@ -1,8 +1,13 @@
 // Copies the import closure of the given dist entry modules (byte for byte) into an Edge Function vendor
 // directory, with SHA256SUMS, an import map and a README. Refuses to vendor embargoed modules (hybrid-v1).
+//
+// D3.3: each vendored `.js` is accompanied by its `.d.ts` when the build produced one. Without the declaration, Deno
+// re-infers the types from the JavaScript and the discriminated unions collapse — `created.ok` stops narrowing and
+// `AlertRule`/`SecurityEvent` are not nominal types at all, so the Edge Functions could not type-check against a
+// surface the package does declare. The declarations are the build's own bytes, never edited here.
 // Usage: node tools/vendor-edge.mjs <targetDir> <entry.js>...   (entries relative to dist/)
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, normalize, relative } from "node:path";
 
 const [target, ...entries] = process.argv.slice(2);
@@ -29,6 +34,14 @@ for (const rel of [...seen].sort()) {
   mkdirSync(dirname(join(target, rel)), { recursive: true });
   writeFileSync(join(target, rel), bytes);
   sums.push(`${createHash("sha256").update(bytes).digest("hex")}  ${rel.replace(/\\/g, "/")}`);
+  // The declaration file is part of the same shipped member: vendor it so type checking sees the declared surface.
+  const declaration = rel.replace(/\.js$/, ".d.ts");
+  if (existsSync(join(dist, declaration))) {
+    const types = readFileSync(join(dist, declaration));
+    mkdirSync(dirname(join(target, declaration)), { recursive: true });
+    writeFileSync(join(target, declaration), types);
+    sums.push(`${createHash("sha256").update(types).digest("hex")}  ${declaration.replace(/\\/g, "/")}`);
+  }
 }
 writeFileSync(join(target, "SHA256SUMS"), sums.join("\n") + "\n");
 const deps = pkg.dependencies;
