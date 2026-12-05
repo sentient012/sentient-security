@@ -1,0 +1,110 @@
+/*
+  MINIMAL ISOLATED DIFFIE–HELLMAN DIAGNOSTIC — Category I3
+  ============================================================================
+
+  Purpose. The previous session isolated defect D2 (shared secrets built
+  `priv ^ pub`) from `diagnostics/ladder2.spthy`, where every single-step
+  reachability succeeded but the cross-side key agreement (L12) failed. The
+  assignment requires a MINIMAL ISOLATED Diffie–Hellman diagnostic before the
+  complete authenticated-establishment model is rerun, so that the operand
+  orientation is settled on its own terms and not confounded with the size of
+  the protocol model.
+
+  This file contains two theories over the same three-rule shape. They differ
+  ONLY in the orientation of the shared-secret expression:
+
+    DHOrderCorrect  shared = pub ^ priv   (what scenario/base.part now uses)
+    DHOrderBroken   shared = priv ^ pub   (what the previous model used)
+
+  Controls:
+    agree_positive_control   must be VERIFIED in DHOrderCorrect
+    agree_negative_control   must be FALSIFIED in DHOrderBroken
+
+  A mechanism whose negative control verifies is not a discriminating
+  experiment, and a mechanism whose positive control fails is unusable. Both
+  controls are required here — the previous session's `Eq` premise investigation
+  failed exactly because it had no working positive control.
+
+  Production correspondence: x25519.getSharedSecret(privA, pubB). X25519 is
+  symmetric in its two arguments, which is why `pub ^ priv` and `priv ^ pub` are
+  the SAME function in code but NOT the same term in Tamarin's DH theory. The
+  symbol in the model has to be written in the orientation Tamarin normalises,
+  and the symmetry of the real primitive is measured separately by
+  correspondence test C-DH-ORDER in
+  sentient-security/test/pqxdh-formal-correspondence.test.mjs.
+  ============================================================================
+*/
+
+/* ===================== POSITIVE CONTROL — correct orientation ============ */
+
+theory DHOrderCorrect
+begin
+
+builtins: diffie-hellman
+
+/* Device A creates an ephemeral and publishes its public form g^a, written
+   `~a^'g'` exactly as the protocol model writes every public key. */
+rule CreateA:
+  [ Fr(~a) ] --[ ]-> [ !A(~a) ]
+
+rule CreateB:
+  [ Fr(~b) ] --[ ]-> [ !B(~b), Out(~b^'g') ]
+
+/* Initiator: reads B's public key, emits its own, derives the shared secret as
+   PUBLIC ^ PRIVATE. */
+rule Init:
+  [ !A(~a), In(pubB) ]
+  --[ Send(pubB ^ ~a) ]->
+  [ Out(~a^'g') ]
+
+/* Responder: reads A's public key, derives the shared secret as
+   PUBLIC ^ PRIVATE. */
+rule Resp:
+  [ !B(~b), In(pubA) ]
+  --[ Accept(pubA ^ ~b) ]->
+  [ ]
+
+/* POSITIVE CONTROL: both roles derive the same symbol. */
+lemma agree_positive_control:
+  exists-trace
+  "Ex sk #i #j. Send(sk)@i & Accept(sk)@j"
+
+end
+
+/* ===================== NEGATIVE CONTROL — broken orientation ============= */
+
+theory DHOrderBroken
+begin
+
+builtins: diffie-hellman
+
+rule CreateA:
+  [ Fr(~a) ] --[ ]-> [ !A(~a) ]
+
+rule CreateB:
+  [ Fr(~b) ] --[ ]-> [ !B(~b), Out(~b^'g') ]
+
+rule Init:
+  [ !A(~a), In(pubB) ]
+  --[ Send(~a ^ pubB) ]->
+  [ Out(~a^'g') ]
+
+rule Resp:
+  [ !B(~b), In(pubA) ]
+  --[ Accept(~b ^ pubA) ]->
+  [ ]
+
+/* NEGATIVE CONTROL: with the private operand in the base position the two
+   roles' terms do not normalise to the same expression, so agreement fails even
+   though each side derives *a* key. This is what ladder2 measured at L12. */
+lemma agree_negative_control:
+  exists-trace
+  "Ex sk #i #j. Send(sk)@i & Accept(sk)@j"
+
+/* Executability remains reachable in the broken model: that is the whole point.
+   Each side deriving a key is not agreement. */
+lemma broken_model_still_executes:
+  exists-trace
+  "Ex sk #i. Send(sk)@i"
+
+end

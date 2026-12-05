@@ -1,0 +1,40 @@
+/*
+  MINIMAL ISOLATED DIFFIE-HELLMAN DIAGNOSTIC — POSITIVE CONTROL
+  Shared secret built `pub ^ priv` on both roles, exactly as scenario/base.part.
+
+  See dh-order-broken.spthy for the negative control. The two are split into
+  separate files because Tamarin 1.12.0 validates a `--prove=<lemma>` argument
+  against EVERY theory in the file, so a file holding two theories produces a
+  failed wellformedness check ("does not correspond to a specified lemma in the
+  theory") for whichever lemma belongs to the other theory. Measured, not
+  assumed: see evidence 12-tractability-probe.log.
+*/
+
+theory DHOrderCorrect
+begin
+
+builtins: diffie-hellman
+
+rule CreateA:
+  [ Fr(~a) ] --[ ]-> [ !A(~a) ]
+
+rule CreateB:
+  [ Fr(~b) ] --[ ]-> [ !B(~b), Out(~b^'g') ]
+
+/* Initiator derives the shared secret as PUBLIC ^ PRIVATE. */
+rule Init:
+  [ !A(~a), In(pubB) ]
+  --[ Send(pubB ^ ~a) ]->
+  [ Out(~a^'g') ]
+
+/* Responder derives the shared secret as PUBLIC ^ PRIVATE. */
+rule Resp:
+  [ !B(~b), In(pubA) ]
+  --[ Accept(pubA ^ ~b) ]->
+  [ ]
+
+lemma agree_positive_control:
+  exists-trace
+  "Ex sk #i #j. Send(sk)@i & Accept(sk)@j"
+
+end

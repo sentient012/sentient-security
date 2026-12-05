@@ -1,0 +1,18 @@
+theory DHCost4
+begin
+builtins: diffie-hellman
+functions: f/4
+rule CreateA:
+  [ Fr(~a), Fr(~ea) ] --> [ !A(~a,~ea), Out(~a^'g'), Out(~ea^'g') ]
+rule CreateB:
+  [ Fr(~b), Fr(~eb) ] --> [ !B(~b,~eb), Out(~b^'g'), Out(~eb^'g') ]
+rule Init:
+  [ !A(~a,~ea), In(pb), In(eb) ]
+  --[ Send(f(pb^~a, pb^~ea, eb^~a, eb^~ea)) ]->
+  [ Out(~ea^'g') ]
+rule Resp:
+  [ !B(~b,~eb), In(pa), In(pka) ]
+  --[ Accept(f(pa^~b, pka^~eb, pa^~eb, pka^~b)) ]->
+  [ ]
+lemma agree4: exists-trace "Ex sk #i #j. Send(sk)@i & Accept(sk)@j"
+end

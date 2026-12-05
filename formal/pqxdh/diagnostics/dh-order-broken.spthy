@@ -1,0 +1,42 @@
+/*
+  MINIMAL ISOLATED DIFFIE–HELLMAN DIAGNOSTIC — NEGATIVE CONTROL
+  Same three-rule shape as dh-order-correct.spthy, but the shared secret is built
+  `priv ^ pub` — the orientation the superseded model used.
+
+  A mechanism is only a discriminating experiment if its negative control FAILS.
+  This file must report agree_negative_control FALSIFIED while
+  broken_model_still_executes remains VERIFIED: each side still derives *a* key,
+  which is precisely why the defect in ladder2 showed up only at L12.
+*/
+
+theory DHOrderBroken
+begin
+
+builtins: diffie-hellman
+
+rule CreateA:
+  [ Fr(~a) ] --[ ]-> [ !A(~a) ]
+
+rule CreateB:
+  [ Fr(~b) ] --[ ]-> [ !B(~b), Out(~b^'g') ]
+
+rule Init:
+  [ !A(~a), In(pubB) ]
+  --[ Send(~a ^ pubB) ]->
+  [ Out(~a^'g') ]
+
+rule Resp:
+  [ !B(~b), In(pubA) ]
+  --[ Accept(~b ^ pubA) ]->
+  [ ]
+
+lemma agree_negative_control:
+  exists-trace
+  "Ex sk #i #j. Send(sk)@i & Accept(sk)@j"
+
+/* Reachability of a derived key survives the defect: the point of the control. */
+lemma broken_model_still_executes:
+  exists-trace
+  "Ex sk #i. Send(sk)@i"
+
+end

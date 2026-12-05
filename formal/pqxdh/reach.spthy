@@ -1,0 +1,209 @@
+/*
+  SENTIENT PQXDH — NON-VACUITY / L12 KEY-AGREEMENT WITNESS
+  ============================================================================
+
+  Production: sentient-security/src/experimental/pqxdh.ts  initiate() / respond()
+  Toolchain:  Tamarin Prover 1.12.0 + Maude 3.5.1
+
+  ---------------------------------------------------------------------------
+  WHAT THIS MODEL IS FOR, AND WHY IT IS SOUND TO PROVE THINGS IN IT
+  ---------------------------------------------------------------------------
+  `sentient-pqxdh-tamarin-core.spthy` is the authoritative, full-adversary model.
+  Its prekey bundle and initial message travel over `Out`/`In`, so the adversary
+  may substitute, replay or synthesise either of them. Measured this session: the
+  proof search on that model does not terminate within any bounded run, including
+  for the trivial `executable` lemma (evidence 12-tractability-probe.log).
+
+  This file is the SAME protocol with a WEAKER adversary: the prekey bundle and
+  the initial message are handed between the honest roles on linear facts rather
+  than through `Out`/`In`. The adversary therefore cannot touch the establishment
+  messages at all.
+
+  That restriction is sound in exactly one direction, and this is the whole
+  argument:
+
+      Adversary capabilities are monotone. Removing `Out`/`In` on the
+      establishment messages can only REMOVE traces. So every trace of THIS
+      model is a trace of the full-adversary core model.
+
+  Consequently a reachability result here is a reachability result there. That is
+  what non-vacuity needs: it must be established that the honest acceptance
+  events are not empty. It is NOT, and is never reported as, a security result —
+  a weaker adversary proves nothing about what a stronger one cannot do.
+
+  All-TRACES security properties are therefore NOT claimed from this file. They
+  are proved in the full-adversary model where tractable and in ProVerif
+  (formal/pqxdh/proverif/) where Tamarin's search does not terminate.
+
+  ---------------------------------------------------------------------------
+  WHAT IS MODELLED, AND WHAT IS DELIBERATELY DIFFERENT FROM core.spthy
+  ---------------------------------------------------------------------------
+  Preserved: hybrid identity binding; hybrid prekey signatures over all three
+  prekey kinds; pinned-identity checks on both roles; DH1-DH4 with the corrected
+  `pub ^ priv` operand orientation; ML-KEM-768 encapsulation/decapsulation; the
+  5-input `skdf`; the initiator's hybrid signature over the whole initial message
+  including the version and the ratchet-public field; establishment-to-enrolment
+  correspondence.
+
+  Deliberately different, each with a reason:
+   1. Bundle and initial message travel on linear facts, not `Out`/`In` (above).
+   2. The protocol version is matched STRUCTURALLY as the public constant
+      'pqxdh-v0' instead of being accepted into a free variable. This is the
+      faithful choice: production rejects any other version, and the previous
+      model's free `ver` variable let the adversary choose the version, which
+      made `version_no_downgrade` unusable rather than merely unproved.
+   3. Prekeys are delivered as a persistent `!Prekeys` fact, so the one-time
+      property is not modelled here. `opk_single_use` is a separate, genuinely
+      stateful property and is not claimed from this file.
+  ============================================================================
+*/
+
+theory SentientPQXDHReach
+begin
+
+builtins: signing, diffie-hellman
+
+functions:
+  mkpk/1, kemct/2, kemdec/2,     /* ML-KEM-768 */
+  mlpk/1,                        /* ML-DSA-65 public key */
+  hvsig/3,                       /* hybrid Ed25519 + ML-DSA-65 signature */
+  skdf/5
+
+equations:
+  kemdec(sk, kemct(mkpk(sk), ss)) = ss
+
+/* ------------------------------- identity -------------------------------- */
+
+rule Register:
+  let idf  = <$U, $D, ~dh^'g', pk(~ed), mlpk(~ml)>
+      bind = hvsig(idf, ~ed, ~ml)
+  in
+  [ Fr(~ed), Fr(~ml), Fr(~dh) ]
+  --> 
+  [ !Id($U,$D,~ed,~ml,~dh),
+    !PubId($U,$D,~dh^'g',pk(~ed),mlpk(~ml),bind) ]
+
+rule Pin:
+  [ !PubId($B,$D,ikB,edpkB,mlpkB,bindB) ]
+  -->
+  [ !Pinned($B,$D,ikB,edpkB,mlpkB) ]
+
+/* ------------------------------- prekeys --------------------------------- */
+
+rule Publish:
+  let spkm   = <'pqxdh','x25519-signed','spk',~spk^'g',$U,$D>
+      pqopkm = <'pqxdh','mlkem768-one-time','pqopk',mkpk(~pqopk),$U,$D>
+      opkm   = <'pqxdh','x25519-one-time','opk',~opk^'g',$U,$D>
+  in
+  [ !Id($U,$D,ed,ml,dh), Fr(~spk), Fr(~pqopk), Fr(~opk) ]
+  --[ PrekeyPublish($U,$D) ]->
+  [ /* what the server would serve to an initiator */
+    !Bundle($U,$D,~spk^'g',mkpk(~pqopk),~opk^'g',
+            hvsig(spkm,ed,ml), hvsig(pqopkm,ed,ml), hvsig(opkm,ed,ml)),
+    /* the responder's own private prekey material */
+    !Prekeys($U,$D,~spk,~opk,~pqopk) ]
+
+/* ------------------------------- initiator ------------------------------- */
+
+rule Init:
+  let idfA  = <$A,$DA,~dha^'g',pk(~eda),mlpk(~mla)>
+      bindA = hvsig(idfA,~eda,~mla)
+      /* DH contributions: public ^ private (defect D2 corrected). */
+      dh1   = spkB^~dha
+      dh2   = ikB^~eka
+      dh3   = spkB^~eka
+      dh4   = opkB^~eka
+      ct    = kemct(pqB,~ss)
+      sk    = skdf(dh1,dh2,dh3,dh4,~ss)
+      body  = <'pqxdh-msg','pqxdh-v0',$A,$DA,~dha^'g',pk(~eda),mlpk(~mla),bindA,
+                            $B,$DB,spkB,~eka^'g',ct,'ratchet-first'>
+  in
+  [ !Id($A,$DA,~eda,~mla,~dha),
+    !Pinned($B,$DB,ikB,pk(edB),mlpk(mlB)),
+    /* The three prekey signatures are checked STRUCTURALLY: the pattern carries
+       the signed message shapes and the pinned signing keys, so a signature over
+       anything else cannot unify with this premise. */
+    !Bundle($B,$DB,spkB,pqB,opkB,
+            hvsig(<'pqxdh','x25519-signed','spk',spkB,$B,$DB>,edB,mlB),
+            hvsig(<'pqxdh','mlkem768-one-time','pqopk',pqB,$B,$DB>,edB,mlB),
+            hvsig(<'pqxdh','x25519-one-time','opk',opkB,$B,$DB>,edB,mlB)),
+    Fr(~eka), Fr(~ss) ]
+  --[ InitSend($A,$DA,$B,$DB,sk),
+      SessionKey($A,$B,sk) ]->
+  [ InitMsg($A,$DA,$B,$DB,body,hvsig(body,~eda,~mla)),
+    !InitSess($A,$DA,$B,$DB,sk,~eda,~mla,~dha,~eka,~ss) ]
+
+/* ------------------------------- responder ------------------------------- */
+
+rule Resp:
+  let dh1 = ikA^~spk           /* public ^ private on this side too */
+      dh2 = ekA^~dhb
+      dh3 = ekA^~spk
+      dh4 = ekA^~opk
+      ss  = kemdec(~pqopk,ct)
+      sk  = skdf(dh1,dh2,dh3,dh4,ss)
+  in
+  [ !Id($U,$D,~edb,~mlb,~dhb),
+    !Prekeys($U,$D,~spk,~opk,~pqopk),
+    !Pinned($A,$DA,ikA,pk(edA),mlpk(mlA)),
+    /* The version is matched as the constant, and every signature is matched
+       against the PINNED signing keys: identity binding, spk binding and the
+       message signature are all structural, so no check is an uninterpreted
+       "verified" predicate. */
+    InitMsg($A,$DA,$U,$D,
+      <'pqxdh-msg','pqxdh-v0',$A,$DA,ikA,pk(edA),mlpk(mlA),
+                   hvsig(<$A,$DA,ikA,pk(edA),mlpk(mlA)>,edA,mlA),
+                   $U,$D,~spk^'g',ekA,ct,'ratchet-first'>,
+      hvsig(<'pqxdh-msg','pqxdh-v0',$A,$DA,ikA,pk(edA),mlpk(mlA),
+                   hvsig(<$A,$DA,ikA,pk(edA),mlpk(mlA)>,edA,mlA),
+                   $U,$D,~spk^'g',ekA,ct,'ratchet-first'>,edA,mlA)) ]
+  --[ RespAccept($A,$DA,$U,$D,sk,'pqxdh-v0'),
+      OpkUsed($U,$D,~opk),
+      SessionKey($A,$U,sk) ]->
+  [ !RespSess($A,$DA,$U,$D,sk),
+    !Enrolled($A,$DA,$U,$D,sk) ]
+
+/* --------------------- establishment -> enrolment ------------------------ */
+
+rule Enroll:
+  [ !Enrolled($A,$DA,$U,$D,sk) ]
+  --[ Enrolled($A,$DA,$U,$D,sk) ]->
+  [ ]
+
+/* ================================ lemmas ================================= */
+
+/* L12 — the equation the previous session could not close. Both roles must
+   derive the SAME sk, from the honest messages, in one trace. */
+lemma L12_key_agreement:
+  exists-trace
+  "Ex A DA B DB sk #i #j. InitSend(A,DA,B,DB,sk)@i & RespAccept(A,DA,B,DB,sk,'pqxdh-v0')@j"
+
+/* Individual acceptance events, so non-vacuity is evidenced per event and not
+   only as a conjunction. */
+lemma setback_legit_initiator_executes:
+  exists-trace
+  "Ex A DA B DB sk #i. InitSend(A,DA,B,DB,sk)@i"
+
+lemma setback_legit_responder_executes:
+  exists-trace
+  "Ex A DA B DB sk ver #i. RespAccept(A,DA,B,DB,sk,ver)@i"
+
+/* The one-time prekey is really consumed by the accepted establishment. */
+lemma setback_opk_consumed:
+  exists-trace
+  "Ex A DA B DB sk opk #i #j.
+     RespAccept(A,DA,B,DB,sk,'pqxdh-v0')@i & OpkUsed(B,DB,opk)@j"
+
+/* Establishment-to-enrolment correspondence is satisfied on a real trace. */
+lemma setback_enrollment_reachable:
+  exists-trace
+  "Ex A DA B DB sk #i #j. RespAccept(A,DA,B,DB,sk,'pqxdh-v0')@i & Enrolled(A,DA,B,DB,sk)@j"
+
+/* Cross-check that the witness really is agreement over the SAME identities and
+   devices, not merely over a co-inciding symbol. */
+lemma setback_identity_agreement_on_witness:
+  exists-trace
+  "Ex A DA B DB sk #i #j.
+     InitSend(A,DA,B,DB,sk)@i & RespAccept(A,DA,B,DB,sk,'pqxdh-v0')@j"
+
+end

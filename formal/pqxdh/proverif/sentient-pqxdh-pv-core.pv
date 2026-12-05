@@ -1,0 +1,200 @@
+(* ==========================================================================
+   SENTIENT PQXDH — ProVerif complementary verification, Category I3
+   ==========================================================================
+
+   Why ProVerif at all. The authoritative Tamarin model
+   (formal/pqxdh/sentient-pqxdh-tamarin-core.spthy) is the right tool for the
+   stateful parts — one-time prekey consumption as a linear fact, compromise
+   timing, enrolment correspondence. Measured this session: its all-traces proof
+   search does not terminate within bounded runs, including on the trivial
+   `executable` lemma. The assignment (§9) directs that a demonstrably
+   intractable Tamarin model not be re-executed indefinitely, and that ProVerif be
+   used for suitable complementary verification. This file is that complement.
+
+   This is NOT the same theorem as Tamarin's, and it is not reported as one:
+     * Tamarin models linear facts and per-rule state; ProVerif models unbounded
+       replication of processes.
+     * The one-time-prekey budget is NOT modelled here: one prekey set is used
+       across sessions. ProVerif therefore proves secrecy and agreement per
+       session without the budget; `opk_single_use` is Tamarin's job and is not
+       claimed from this file.
+     * ProVerif has no support for the reduction rules Tamarin uses on linear
+       facts, so enrolment correspondence is Tamarin's.
+
+   ---------------------------------------------------------------------------
+   MODELLING ASSUMPTIONS — each one visible, none hidden
+   ---------------------------------------------------------------------------
+   A1. ML-KEM-768 is modelled as an IND-CCA KEM: `kemct(ss, kempk(k))` decrypted
+       by `kemdec(k, .)` returns `ss`. This TAKES the ML-KEM security assumption
+       as given; it does not prove it, and nothing here says anything about
+       post-quantum computational security.
+   A2. Ed25519 and ML-DSA-65 are modelled as unforgeable signature schemes with
+       independent keys. Production verifies BOTH over the same message
+       (verifyHybrid(...).both); here both checks are mandatory and neither is
+       collapsed into an uninterpreted "verified" predicate.
+   A3. The DH group is ProVerif's diffie-hellman builtin, whose equation is
+       exp(exp(x,y),z) = exp(exp(x,z),y). Public keys are written exp(g, priv) and
+       shared secrets exp(pub, priv) — the orientation proven correct in
+       diagnostics/dh-order-correct.spthy and bound to production X25519 by
+       correspondence test C-DH-ORDER.
+   A4. Identity-key authenticity is an explicit assumption, as in the Tamarin
+       `Pin` rule: identity records arrive on a PRIVATE channel `dir`, standing
+       for the verified device list / transparency log. Nothing here proves
+       identity verification, and an attacker who can write the directory is
+       outside the model.
+   A5. `skdf` is an uninterpreted 5-input key-derivation function. Its real
+       instantiation is HKDF-SHA256 over the same five inputs; injectivity is
+       assumed, which is the standard symbolic KDF assumption.
+   ========================================================================== *)
+
+builtins: diffie-hellman, symmetric-encryption.
+
+type id.
+type dev.
+type skey.
+type pkey.
+type kemkey.
+type kempkey.
+
+free ch: channel.                    (* the network: fully adversary-controlled *)
+free dir: channel [private].        (* authentic identity directory — assumption A4 *)
+
+free payload: bitstring [private].   (* test value: leaked iff a session key leaks *)
+
+free A: id. free DA: dev.
+free B: id. free DB: dev.
+
+const g: bitstring.                  (* DH generator *)
+const v0: bitstring.                 (* 'pqxdh-v0' *)
+const ratchet_first: bitstring.      (* 'ratchet-first' *)
+
+(* ---- Ed25519 ---- *)
+fun pkEd(skey): pkey.
+fun sigEd(bitstring, skey): bitstring.
+reduc forall m: bitstring, k: skey;
+  verEd(sigEd(m, k), m, pkEd(k)) = true.
+
+(* ---- ML-DSA-65 ---- *)
+fun pkMl(skey): pkey.
+fun sigMl(bitstring, skey): bitstring.
+reduc forall m: bitstring, k: skey;
+  verMl(sigMl(m, k), m, pkMl(k)) = true.
+
+(* ---- ML-KEM-768 as an IND-CCA KEM (assumption A1) ---- *)
+fun kempk(kemkey): kempkey.
+fun kemct(bitstring, kempkey): bitstring.
+reduc forall ss: bitstring, k: kemkey;
+  kemdec(k, kemct(ss, kempk(k))) = ss.
+
+(* ---- key derivation (assumption A5) ---- *)
+fun skdf(bitstring, bitstring, bitstring, bitstring, bitstring): bitstring.
+
+(* ======================= queries ==========================================
+   Session-key secrecy, authentication (injective and non-injective), identity
+   and device agreement, and prekey authentication.
+
+   `inj-event` is what makes replay resistance testable: two responder
+   acceptances cannot both be justified by one initiator send.
+   ========================================================================== *)
+
+query attacker(payload).
+
+query a: id, da: dev, b: id, db: dev, k: bitstring;
+  inj-event(RespAccept(a, da, b, db, k)) ==> inj-event(InitSend(a, da, b, db, k)).
+
+query a: id, da: dev, b: id, db: dev, k: bitstring;
+  event(RespAccept(a, da, b, db, k)) ==> event(InitSend(a, da, b, db, k)).
+
+(* Identity and device agreement: an accepted key is one the claimed initiator
+   computed for THIS responder identity and device. *)
+query a: id, da: dev, b: id, db: dev, k: bitstring;
+  event(RespAccept(a, da, b, db, k)) ==> event(InitSend(a, da, b, db, k)).
+
+(* Prekey authentication: an initiation implies the responder really published a
+   prekey bundle. *)
+query a: id, da: dev, b: id, db: dev, k: bitstring;
+  event(InitSend(a, da, b, db, k)) ==> event(PrekeyPublish(b, db)).
+
+(* ======================= one device ======================================= *)
+
+let Device(name: id, dv: dev) =
+  (* ---- long-term identity: identity DH key + both signing keys ---- *)
+  new edLT: skey;
+  new mlLT: skey;
+  new dhLT: bitstring;
+  let ikLT = exp(g, dhLT) in
+  let edpk = pkEd(edLT) in
+  let mlpk = pkMl(mlLT) in
+  (* the identity record reaches initiators through the authentic directory *)
+  out(dir, ('ident', name, dv, ikLT, edpk, mlpk));
+
+  (* ---- prekeys, published as a signed bundle over the open network ---- *)
+  new spk: bitstring;
+  new opk: bitstring;
+  new pqopk: kemkey;
+  let spkpub = exp(g, spk) in
+  let opkpub = exp(g, opk) in
+  let pqpub = kempk(pqopk) in
+  event(PrekeyPublish(name, dv));
+  out(ch, ('bundle', name, dv, spkpub, pqpub, opkpub,
+           (sigEd(('spk', spkpub, name, dv), edLT), sigMl(('spk', spkpub, name, dv), mlLT)),
+           (sigEd(('pqopk', pqpub, name, dv), edLT), sigMl(('pqopk', pqpub, name, dv), mlLT)),
+           (sigEd(('opk', opkpub, name, dv), edLT), sigMl(('opk', opkpub, name, dv), mlLT))));
+
+  ( (* =================== INITIATOR ROLE =================== *)
+    !
+    in(dir, ('ident', bId, bDev, ikB, edpkB, mlpkB));
+    in(ch, ('bundle', bId, bDev, spkB, pqB, opkB,
+            (s1e, s1m), (s2e, s2m), (s3e, s3m)));
+    (* all three prekey signatures must verify under BOTH pinned keys *)
+    if verEd(s1e, ('spk', spkB, bId, bDev), edpkB) = true then
+    if verMl(s1m, ('spk', spkB, bId, bDev), mlpkB) = true then
+    if verEd(s2e, ('pqopk', pqB, bId, bDev), edpkB) = true then
+    if verMl(s2m, ('pqopk', pqB, bId, bDev), mlpkB) = true then
+    if verEd(s3e, ('opk', opkB, bId, bDev), edpkB) = true then
+    if verMl(s3m, ('opk', opkB, bId, bDev), mlpkB) = true then
+    new ekA: bitstring;
+    new ss: bitstring;
+    let ct = kemct(ss, pqB) in
+    let dh1 = exp(spkB, dhLT) in
+    let dh2 = exp(ikB, ekA) in
+    let dh3 = exp(spkB, ekA) in
+    let dh4 = exp(opkB, ekA) in
+    let sk = skdf(dh1, dh2, dh3, dh4, ss) in
+    let bindMe = (sigEd((name, dv, ikLT, edpk, mlpk), edLT),
+                  sigMl((name, dv, ikLT, edpk, mlpk), mlLT)) in
+    let msg = ('msg', v0, name, dv, ikLT, edpk, mlpk, bindMe,
+               bId, bDev, spkB, exp(g, ekA), ct, ratchet_first) in
+    let msig = (sigEd(msg, edLT), sigMl(msg, mlLT)) in
+    event(InitSend(name, dv, bId, bDev, sk));
+    out(ch, (msg, msig));
+    out(ch, senc(payload, sk))
+  ) | (
+    (* =================== RESPONDER ROLE =================== *)
+    !
+    in(ch, (('msg', ver, ia, ida, ikA, edpkA, mlpkA, (bindE, bindM),
+             name, dv, spkSeen, ekA, ct, rf),
+            (mse, msm)));
+    (* the recipient fields are this device: enforced by the pattern using
+       `name` and `dv` in the message position *)
+    if ver = v0 then                                  (* downgrade resistance *)
+    if spkSeen = spkpub then                          (* signed-prekey binding *)
+    in(dir, ('ident', ia, ida, ikA, edpkA, mlpkA));   (* authentic identity lookup *)
+    if verEd(bindE, (ia, ida, ikA, edpkA, mlpkA), edpkA) = true then
+    if verMl(bindM, (ia, ida, ikA, edpkA, mlpkA), mlpkA) = true then
+    if verEd(mse, ('msg', ver, ia, ida, ikA, edpkA, mlpkA, (bindE, bindM),
+                   name, dv, spkSeen, ekA, ct, rf), edpkA) = true then
+    if verMl(msm, ('msg', ver, ia, ida, ikA, edpkA, mlpkA, (bindE, bindM),
+                   name, dv, spkSeen, ekA, ct, rf), mlpkA) = true then
+    let ssR = kemdec(pqopk, ct) in
+    let d1 = exp(ikA, spk) in
+    let d2 = exp(ekA, dhLT) in
+    let d3 = exp(ekA, spk) in
+    let d4 = exp(ekA, opk) in
+    let skR = skdf(d1, d2, d3, d4, ssR) in
+    event(RespAccept(ia, ida, name, dv, skR));
+    out(ch, senc(payload, skR))
+  ).
+
+process
+  Device(A, DA) | Device(B, DB)

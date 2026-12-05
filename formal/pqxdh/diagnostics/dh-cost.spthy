@@ -1,0 +1,84 @@
+/*
+  DH UNIFICATION COST CURVE — Category I3
+  ============================================================================
+
+  The reach model (formal/pqxdh/reach.spthy) removes the adversary from the
+  establishment messages entirely and STILL exceeds a 300 s bound on L12. So the
+  cost is not adversary routing: it is the AC-unification of several Diffie-
+  Hellman equations at once. This file measures that cost directly, so the
+  decision about how to decompose the proof rests on a measurement rather than on
+  an assumption.
+
+  Four theories, same shape, differing only in how many independent DH
+  contributions compose the session key:
+
+    DH1  sk = f(dh1)
+    DH2  sk = f(dh1,dh2)
+    DH4  sk = f(dh1,dh2,dh3,dh4)     <- the shape the real protocol uses
+
+  Each has the same three-rule structure and the same `pub ^ priv` orientation
+  proven correct in dh-order-correct.spthy. A rising wall time with N is the
+  signature of exponential DH unification and explains every bounded TIMEOUT
+  recorded against the full model.
+
+  NOTE ON SOUNDNESS: these theories are a COST MEASUREMENT, not a security
+  result. Nothing is claimed from them about the protocol.
+  ============================================================================
+*/
+
+theory DHCost1
+begin
+builtins: diffie-hellman
+functions: f/1
+rule CreateA:
+  [ Fr(~a), Fr(~ea) ] --> [ !A(~a,~ea), Out(~a^'g'), Out(~ea^'g') ]
+rule CreateB:
+  [ Fr(~b), Fr(~eb) ] --> [ !B(~b,~eb), Out(~b^'g'), Out(~eb^'g') ]
+rule Init:
+  [ !A(~a,~ea), In(pb), In(eb) ]
+  --[ Send(f(pb^~a)) ]->
+  [ Out(~ea^'g') ]
+rule Resp:
+  [ !B(~b,~eb), In(pa), In(pka) ]
+  --[ Accept(f(pa^~b)) ]->
+  [ ]
+lemma agree1: exists-trace "Ex sk #i #j. Send(sk)@i & Accept(sk)@j"
+end
+
+theory DHCost2
+begin
+builtins: diffie-hellman
+functions: f/2
+rule CreateA:
+  [ Fr(~a), Fr(~ea) ] --> [ !A(~a,~ea), Out(~a^'g'), Out(~ea^'g') ]
+rule CreateB:
+  [ Fr(~b), Fr(~eb) ] --> [ !B(~b,~eb), Out(~b^'g'), Out(~eb^'g') ]
+rule Init:
+  [ !A(~a,~ea), In(pb), In(eb) ]
+  --[ Send(f(pb^~a, pb^~ea)) ]->
+  [ Out(~ea^'g') ]
+rule Resp:
+  [ !B(~b,~eb), In(pa), In(pka) ]
+  --[ Accept(f(pa^~b, pka^~eb)) ]->
+  [ ]
+lemma agree2: exists-trace "Ex sk #i #j. Send(sk)@i & Accept(sk)@j"
+end
+
+theory DHCost4
+begin
+builtins: diffie-hellman
+functions: f/4
+rule CreateA:
+  [ Fr(~a), Fr(~ea) ] --> [ !A(~a,~ea), Out(~a^'g'), Out(~ea^'g') ]
+rule CreateB:
+  [ Fr(~b), Fr(~eb) ] --> [ !B(~b,~eb), Out(~b^'g'), Out(~eb^'g') ]
+rule Init:
+  [ !A(~a,~ea), In(pb), In(eb) ]
+  --[ Send(f(pb^~a, pb^~ea, eb^~a, eb^~ea)) ]->
+  [ Out(~ea^'g') ]
+rule Resp:
+  [ !B(~b,~eb), In(pa), In(pka) ]
+  --[ Accept(f(pa^~b, pka^~eb, pa^~eb, pka^~b)) ]->
+  [ ]
+lemma agree4: exists-trace "Ex sk #i #j. Send(sk)@i & Accept(sk)@j"
+end
