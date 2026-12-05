@@ -133,7 +133,9 @@ const hostBundle = existsSync(HOST_BUNDLE)
 const nativeBundles = {};
 for (const [platform, rels] of Object.entries({
   android: ["modules/sentient-key-vault/android/src/main/assets/sentient-secret-host.js"],
-  ios: ["modules/sentient-key-vault/ios/sentient-secret-host.js", "modules/sentient-key-vault/ios/Resources/sentient-secret-host.js"],
+  // G2: the iOS resource the device actually bundles lives at `ios/host/`. Without this path the gate reported the iOS
+  // half of the three-way correspondence as N/A, so a stale iOS copy could not fail the release.
+  ios: ["modules/sentient-key-vault/ios/sentient-secret-host.js", "modules/sentient-key-vault/ios/Resources/sentient-secret-host.js", "modules/sentient-key-vault/ios/host/sentient-secret-host.js"],
 })) {
   nativeBundles[platform] = rels
     .map((r) => path.join(APP, r))

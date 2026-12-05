@@ -17,7 +17,7 @@
     "app": {
       "repo": "D:/Sentient/sentient-app",
       "branch": "master",
-      "commit": "5c395e151d3172658c4fcd4e53bf0f528ce1218c",
+      "commit": "fb9ee46ee311e3bc47ea33bec42f897eaa816797",
       "declared": "0.12.0",
       "directoryTrustMode": "pinned-log"
     },
@@ -117,13 +117,18 @@
           "sha256": "3d32ad52e0e7588dcf11653065188774eea11e849407a43069c5b1852583a1f5"
         }
       ],
-      "ios": []
+      "ios": [
+        {
+          "path": "modules/sentient-key-vault/ios/host/sentient-secret-host.js",
+          "sha256": "3d32ad52e0e7588dcf11653065188774eea11e849407a43069c5b1852583a1f5"
+        }
+      ]
     }
   },
   "verificationStates": {
     "publishedBaseline": "0.12.0",
     "unreleasedCandidate": "0.13.0",
-    "stagedConsumers": "see evidence-0.13.0-final-signal-parity-implementation/staged-swap-receipt.txt",
+    "stagedConsumers": "evidence-0.13.0-category-g2/receipts/staged-app-matrix.json (G2: five suites, TypeScript 0 diagnostics, invariants 10/10)",
     "registryAdoption": "NOT STARTED (publication is a separate, authorized gate)",
     "productionDeployment": "NOT STARTED"
   }
