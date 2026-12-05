@@ -189,7 +189,11 @@ function equivalenceCheck() {
   );
 }
 
+// `--name value` and `--name=value` are both accepted. Reading only the first form silently ran
+// `--mode=activation` as a DEVELOPMENT run: the strongest mode quietly became the weakest, and it printed ACCEPTED.
 const arg = (name, fallback) => {
+  const eq = process.argv.find((a) => a.startsWith(`${name}=`));
+  if (eq) return eq.slice(name.length + 1);
   const index = process.argv.indexOf(name);
   return index === -1 ? fallback : process.argv[index + 1];
 };
