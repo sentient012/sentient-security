@@ -1,0 +1,89 @@
+/*
+  EQUALITY-MECHANISM VALIDATION — Category I3, assignment §13.
+
+  Question: which supported Tamarin construct expresses "this verification must succeed"?
+
+  Candidates tested, each with a POSITIVE control (a real signature over the right message must
+  be accepted) and a NEGATIVE control (a signature over a different message must NOT be accepted):
+
+    A. Eq(...) in the PREMISE position          (used by the previous core model)
+    B. Eq(...) as an ACTION fact + restriction  (the documented idiom)
+    C. In(...) pattern binding of the signed term (structural)
+
+  A model that reports the positive control falsified, or the negative control verified, has a
+  defective equality mechanism and any "verified" lemma in it is vacuous.
+*/
+
+theory EqMechanism
+begin
+
+builtins: signing
+
+functions:
+  mlpk/1, hvsig/3, hv/4
+
+equations:
+  hv(hvsig(m, ed, ml), m, pk(ed), mlpk(ml)) = true
+
+/* B: the documented equality constraint */
+restriction EqConstraint:
+  "All x y #i. Eq(x, y)@i ==> x = y"
+
+rule Gen:
+  [ Fr(~ed), Fr(~ml) ]
+  --[ Gen() ]->
+  [ !Key(~ed,~ml) ]
+
+rule SignRight:
+  [ !Key(~ed,~ml) ]
+  --[ Signed() ]->
+  [ Out(hvsig('right',~ed,~ml)) ]
+
+/* ---------------- A: premise-position Eq ---------------- */
+
+rule PremisePositive:
+  [ !Key(~ed,~ml), In(s),
+    Eq(hv(s,'right',pk(~ed),mlpk(~ml)), true) ]
+  --[ PremisePos() ]->
+  [ ]
+
+rule PremiseNegative:
+  [ !Key(~ed,~ml), In(s),
+    Eq(hv(s,'wrong',pk(~ed),mlpk(~ml)), true) ]
+  --[ PremiseNeg() ]->
+  [ ]
+
+/* ---------------- B: action Eq + restriction ---------------- */
+
+rule RestrictionPositive:
+  [ !Key(~ed,~ml), In(s) ]
+  --[ Eq(hv(s,'right',pk(~ed),mlpk(~ml)), true), RestrictPos() ]->
+  [ ]
+
+rule RestrictionNegative:
+  [ !Key(~ed,~ml), In(s) ]
+  --[ Eq(hv(s,'wrong',pk(~ed),mlpk(~ml)), true), RestrictNeg() ]->
+  [ ]
+
+/* ---------------- C: structural pattern binding ---------------- */
+
+rule PatternPositive:
+  [ !Key(~ed,~ml), In(hvsig('right',~ed,~ml)) ]
+  --[ PatternPos() ]->
+  [ ]
+
+rule PatternNegative:
+  [ !Key(~ed,~ml), In(hvsig('wrong',~ed,~ml)) ]
+  --[ PatternNeg() ]->
+  [ ]
+
+/* ---------------- lemmas ---------------- */
+
+lemma premise_positive_control:     exists-trace "Ex #i. PremisePos()@i"
+lemma premise_negative_control:     exists-trace "Ex #i. PremiseNeg()@i"
+lemma restriction_positive_control: exists-trace "Ex #i. RestrictPos()@i"
+lemma restriction_negative_control: exists-trace "Ex #i. RestrictNeg()@i"
+lemma pattern_positive_control:     exists-trace "Ex #i. PatternPos()@i"
+lemma pattern_negative_control:     exists-trace "Ex #i. PatternNeg()@i"
+
+end

@@ -1,0 +1,46 @@
+
+/* ================================ lemmas ==================================
+   Scope: no compromise rules are present in this model, so the classic
+   authentication / agreement / secrecy properties are proved WITHOUT the
+   search-space inflation that compromise rules cause. Properties that need a
+   compromise scenario are proved in their own model whose protocol rules are
+   byte-identical (see scenario/base.part and GENERATOR.sh).
+   ========================================================================= */
+
+lemma executable:
+  exists-trace
+  "Ex A DA B DB sk ver #i #j.
+     InitSend(A,DA,B,DB,sk)@i & RespAccept(A,DA,B,DB,sk,ver)@j"
+
+lemma secrecy:
+  "not (Ex A B sk #i. SessionKey(A,B,sk)@i & KU(sk)@i)"
+
+lemma resp_auth:
+  "All A DA B DB sk ver #i. RespAccept(A,DA,B,DB,sk,ver)@i
+     ==> (Ex #j. InitSend(A,DA,B,DB,sk)@j & j<i)"
+
+lemma resp_auth_inj:
+  "All A DA B DB sk ver #i. RespAccept(A,DA,B,DB,sk,ver)@i
+     ==> (Ex #j. InitSend(A,DA,B,DB,sk)@j & j<i
+          & not (Ex ver2 #k. RespAccept(A,DA,B,DB,sk,ver2)@k & not (k=i)))"
+
+lemma init_key_auth:
+  "All A DA B DB sk #i. InitSend(A,DA,B,DB,sk)@i
+     ==> (Ex #j. PrekeyPublish(B,DB)@j & j<i)"
+
+/* Unknown-key-share resistance / agreement: agreeing on a key implies agreeing
+   on identities and devices. */
+lemma agreement_uuk:
+  "All A DA B DB A2 DA2 B2 DB2 sk ver #i #j.
+     InitSend(A,DA,B,DB,sk)@i & RespAccept(A2,DA2,B2,DB2,sk,ver)@j
+     ==> (A=A2 & DA=DA2 & B=B2 & DB=DB2)"
+
+lemma version_no_downgrade:
+  "All A DA B DB sk ver #i. RespAccept(A,DA,B,DB,sk,ver)@i ==> ver = 'pqxdh-v0'"
+
+lemma opk_single_use:
+  "All U D k #i #j. OpkUsed(U,D,k)@i & OpkUsed(U,D,k)@j ==> i=j"
+
+lemma enrollment_anchored:
+  "All A DA B DB sk #i. Enrolled(A,DA,B,DB,sk)@i
+     ==> (Ex ver #j. RespAccept(A,DA,B,DB,sk,ver)@j & j<i)"

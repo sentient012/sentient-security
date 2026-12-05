@@ -1,0 +1,24 @@
+
+/* HYBRID CONTRIBUTION scenario.
+   KemBroken models a TOTAL break of ML-KEM-768 for a session (the PQ component
+   provides no confidentiality at all). RevealSpk models disclosure of the
+   responder's signed prekey private. Each lemma asks whether the OTHER
+   contribution still protects the session key.
+   This is a SYMBOLIC statement about the symbolic construction. It is NOT a
+   computational hybrid-combiner proof and must not be reported as one. */
+
+rule KemBroken:
+  [ !InitSess($A,$DA,$B,$DB,sk,~eda,~mla,~dha,~eka,~ss) ]
+  --[ KemBreak($A,$DA) ]->
+  [ Out(~ss) ]
+
+rule RevealSpk:
+  [ !Spk($U,$D,~spk,spkpub) ] --[ RevealSpk($U,$D) ]-> [ Out(~spk) ]
+
+lemma hybrid_pq_break:
+  "not (Ex A DA B DB sk #i #j.
+        SessionKey(A,B,sk)@i & KemBreak(A,DA)@j & j<i & KU(sk)@i)"
+
+lemma hybrid_spk_break:
+  "not (Ex A DA B DB sk #i #j.
+        SessionKey(A,B,sk)@i & RevealSpk(B,DB)@j & j<i & KU(sk)@i)"

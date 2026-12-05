@@ -3,10 +3,18 @@
  *
  * WHAT THIS IS
  *   The Tamarin model (formal/pqxdh/sentient-pqxdh-tamarin-core.spthy) represents a set of
- *   authentication checks as `Eq` premises. A symbolic proof says nothing about whether the
- *   production code actually performs them. This file exercises each represented check directly
- *   against the shipped implementation and asserts that removing/altering the corresponding input
- *   is refused.
+ *   authentication checks as `Eq` action facts constrained by the model's `EqConstraint`
+ *   restriction. A symbolic proof says nothing about whether the production code actually performs
+ *   them, and the model also makes structural assumptions (the Diffie-Hellman operand orientation,
+ *   the hybrid-signature conjunction, the KEM decapsulation equation) that only the implementation
+ *   can confirm. This file exercises each represented check and each structural assumption
+ *   directly against the shipped implementation and asserts that removing/altering the
+ *   corresponding input is refused.
+ *
+ *   C-DH-ORDER, C-KEM and C-AGREE below are the structural correspondences the corrected model
+ *   depends on. The model computes every shared secret as `public ^ private`; that only reflects
+ *   production if the real X25519 ECDH is symmetric across the two roles, which is what C-DH-ORDER
+ *   measures rather than assumes.
  *
  * WHAT THIS IS NOT
  *   These are NOT formal proofs. They are the evidence that binds each model transition to real
@@ -17,7 +25,12 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
+import { x25519 } from "@noble/curves/ed25519.js";
+import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 import * as X from "../dist/experimental/pqxdh.js";
+import { fromB64 } from "../dist/encoding/index.js";
+
+const hex = (u8) => Buffer.from(u8).toString("hex");
 
 const setup = (oneTimeCount = 2) => {
   const alice = X.newDeviceIdentity("alice", "a1");
@@ -190,5 +203,96 @@ test("model hybrid assumption — both halves are required, neither alone suffic
     assert.ok(keys.mlDsaPublicKey, "signing keys expose both public halves");
     const sig = { ed25519: "AAAA", mlDsa: "AAAA" };
     assert.equal(X.verifySignedPrekey(bobPub, { kind: "x25519-signed", id: "x", pub: bobPub.ik, signature: sig }, "x25519-signed"), false);
+  });
+});
+
+/*
+ * STRUCTURAL CORRESPONDENCE (added with the corrected model).
+ *
+ * The corrected Tamarin model makes three structural assumptions that a symbolic proof cannot check
+ * for itself: the Diffie-Hellman operand orientation (`pub ^ priv`), the ML-KEM decapsulation
+ * equation (`kemdec(sk, kemct(mkpk(sk), ss)) = ss`), and the claim that both roles derive the SAME
+ * `sk` (the model's `executable` / `agreement_uuk` lemmas). Each is measured here on production key
+ * material rather than assumed.
+ */
+test("corrected model assumptions — DH orientation, KEM equation and key agreement", async (t) => {
+  await t.test("C-DH-ORDER: every X25519 contribution is symmetric across the two roles", () => {
+    const alice = X.newDeviceIdentity("alice", "a1");
+    const bob = X.newDeviceIdentity("bob", "b1");
+    const pre = X.generatePrekeys(bob, { oneTimeCount: 1 });
+    const bundle = pre.bundle(0);
+
+    const ikA = fromB64(alice.ikPriv);
+    const ikB = fromB64(bob.ikPriv);
+    const spkPriv = fromB64(pre.store.spk.priv);
+    const opkPriv = fromB64(pre.store.opks[bundle.opk.id]);
+
+    /* The model writes dh1 = spkB^~dha (public ^ private). That is only faithful to production if
+       X25519 is symmetric, i.e. DH(priv_A, pub_B) == DH(priv_B, pub_A). */
+    const pairs = [
+      ["DH1 (ik_A, spk_B)", ikA, x25519.getPublicKey(spkPriv), spkPriv, x25519.getPublicKey(ikA)],
+      ["DH2 (ik_B, ek_A/ik_A probe)", ikB, x25519.getPublicKey(ikA), ikA, x25519.getPublicKey(ikB)],
+      ["DH4 (opk_B, ik_A probe)", opkPriv, x25519.getPublicKey(ikA), ikA, x25519.getPublicKey(opkPriv)],
+    ];
+    for (const [label, privA, pubB, privB, pubA] of pairs) {
+      assert.equal(
+        hex(x25519.getSharedSecret(privA, pubB)),
+        hex(x25519.getSharedSecret(privB, pubA)),
+        `${label} must normalise to the same secret on both sides`,
+      );
+    }
+  });
+
+  await t.test("C-KEM: the production ML-KEM decapsulates to the encapsulated secret", () => {
+    const bob = X.newDeviceIdentity("bob", "b1");
+    const pre = X.generatePrekeys(bob, { oneTimeCount: 1 });
+    const bundle = pre.bundle(0);
+    const { cipherText, sharedSecret } = ml_kem768.encapsulate(fromB64(bundle.pqopk.pub));
+    const dk = fromB64(pre.store.pqopks[bundle.pqopk.id]);
+    assert.equal(
+      hex(ml_kem768.decapsulate(cipherText, dk)),
+      hex(sharedSecret),
+      "kemdec(sk, kemct(mkpk(sk), ss)) = ss must hold on real key material",
+    );
+  });
+
+  await t.test("C-AGREE: both roles derive the same sk and can exchange traffic", () => {
+    const alice = X.newDeviceIdentity("alice", "a1");
+    const bob = X.newDeviceIdentity("bob", "b1");
+    const pre = X.generatePrekeys(bob, { oneTimeCount: 1 });
+    const a = X.initiate({
+      self: alice,
+      bundle: pre.bundle(0),
+      expectedResponder: X.publicIdentity(bob),
+      plaintext: "establishment-agreement",
+    });
+    const r = X.respond({
+      self: bob,
+      store: pre.store,
+      message: a.message,
+      expectedInitiator: X.publicIdentity(alice),
+    });
+    /* respond() only returns the plaintext if the responder reconstructed exactly the initiator's
+       ratchet root, which is derived from sk. This is the model's `executable`/`agreement_uuk`
+       claim measured end to end. */
+    assert.equal(r.plaintext, "establishment-agreement");
+    assert.ok(r.state, "the responder holds a ratchet state after establishment");
+  });
+
+  await t.test("C-ENROLL: establishment consumes the one-time prekey, anchoring the session", () => {
+    const alice = X.newDeviceIdentity("alice", "a1");
+    const bob = X.newDeviceIdentity("bob", "b1");
+    const pre = X.generatePrekeys(bob, { oneTimeCount: 1 });
+    const bundle = pre.bundle(0);
+    const a = X.initiate({
+      self: alice,
+      bundle,
+      expectedResponder: X.publicIdentity(bob),
+      plaintext: "enrol-me",
+    });
+    assert.ok(pre.store.opks[bundle.opk.id], "the one-time prekey exists before establishment");
+    const r = X.respond({ self: bob, store: pre.store, message: a.message, expectedInitiator: X.publicIdentity(alice) });
+    assert.equal(r.store.opks[bundle.opk.id], undefined, "establishment consumed the one-time prekey");
+    assert.equal(r.store.pqopks[bundle.pqopk.id], undefined, "establishment consumed the one-time PQ prekey");
   });
 });

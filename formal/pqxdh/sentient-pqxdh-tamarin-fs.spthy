@@ -1,0 +1,200 @@
+/*
+  Sentient PQXDH — protocol base (shared verbatim by every compositional scenario).
+
+  Production: sentient-security/src/experimental/pqxdh.ts  initiate() / respond()
+  Protocol:   "sentient-pqxdh-v0-experimental"
+  Toolchain:  Tamarin Prover 1.12.0 + Maude 3.5.1
+
+  ============================================================================
+  DEFECTS FIXED IN THIS CONTINUATION (the previous model was NON-EXECUTABLE)
+  ============================================================================
+
+  D1. EQUALITY MECHANISM — the root cause of non-executability.
+      The previous model wrote every verification check as `Eq(...)` in the
+      PREMISE position. Measured with controlled positive and negative controls
+      (diagnostics/eq-mechanism.spthy): in Tamarin 1.12.0 an `Eq` premise makes a
+      rule PERMANENTLY UNFIRABLE. It is an ordinary linear fact that no rule
+      produces, not an equality constraint. Tamarin's own wellformedness output
+      says exactly that:
+          "Facts occur in the left-hand-side but not in any right-hand-side
+           ... factName `Eq' arity: 2".
+      Every rule carrying such a premise was dead, so the responder was
+      unreachable and every "verified" lemma was vacuously true.
+      FIX: verification is expressed STRUCTURALLY. A rule premise requires the
+      message to have the shape of a validly signed term; a wrong signature
+      simply fails to unify. Validated by control (diagnostics/eq-mechanism.spthy,
+      pattern_positive_control verified / pattern_negative_control falsified).
+      The alternative documented idiom (Eq action fact + restriction
+      "All x y #i. Eq(x,y)@i ==> x = y") was ALSO validated as correct, but was
+      measured to be too expensive for all-traces properties on this protocol
+      (every lemma exceeded its bounded limit), which is why the structural form
+      is used here.
+
+  D2. DIFFIE-HELLMAN OPERAND ORDER.
+      The previous model computed shared secrets as `priv ^ pub`
+      (e.g. `~dha ^ spkB`). Tamarin's DH theory orients on `(x^y)^z = (x^z)^y`,
+      so a shared secret has to be built as `pub ^ priv` for the two roles'
+      terms to normalise to the same expression. Measured: with `priv ^ pub`
+      each side still computed *a* key, but key agreement failed
+      (diagnostics/ladder2.spthy: L07 and L11 verified, L12 falsified).
+      This is a MODEL defect: production X25519 is correct, bound by
+      correspondence test C-DH-ORDER.
+
+  D3. Hybrid-signature modelling. Production verifies verifyHybrid(...).both:
+      Ed25519 AND ML-DSA-65 over the same message under the same identity.
+      Here the signed term carries both keys (`hvsig(m, ed, ml)`) and the
+      premise matches it against the pinned `pk(ed)` and `mlpk(ml)`, so a
+      signature valid under only one half cannot unify. No check is collapsed
+      into an uninterpreted "verified" predicate.
+
+  ============================================================================
+  MODELLING SCOPE (stated, not hidden)
+  ============================================================================
+
+  * Optional prekey branch: this base always negotiates a one-time OPK and a
+    one-time PQ prekey, i.e. the STRONGEST configuration. The fallback
+    (signed-PQ-prekey only) branch is not modelled.
+  * 'ratchet-first': the first ratchet message inside the signed transcript is
+    the public constant 'ratchet-first'. Its BINDING is retained (it sits inside
+    every signed body), so the transcript really is bound to it. Ratchet
+    behaviour is Category I4 and nothing about it is claimed here.
+  * Pinning is an explicit rule, so the identity-key authenticity assumption
+    (transparency / verified device list) is visible rather than hidden.
+  * Compromise rules are NOT in this base; they live in separate scenarios
+    (scenario/fs.part, scenario/hybrid.part, scenario/kci.part) so that the
+    classic properties are proved without compromise-inflated search.
+  ============================================================================
+*/
+
+theory SentientPQXDH
+begin
+
+builtins: signing, diffie-hellman
+
+functions:
+  mkpk/1, kemct/2, kemdec/2,     /* ML-KEM-768 */
+  mlpk/1,                        /* ML-DSA-65 public key */
+  hvsig/3,                       /* hybrid Ed25519+ML-DSA signature over a message */
+  skdf/5
+
+equations:
+  kemdec(sk, kemct(mkpk(sk), ss)) = ss
+
+/* ------------------------------- identity -------------------------------- */
+
+rule Register:
+  let idf  = <$U, $D, ~dh^'g', pk(~ed), mlpk(~ml)>
+      bind = hvsig(idf, ~ed, ~ml)
+  in
+  [ Fr(~ed), Fr(~ml), Fr(~dh) ]
+  -->
+  [ !Id($U,$D,~ed,~ml,~dh),
+    !PubId($U,$D,~dh^'g',pk(~ed),mlpk(~ml),bind) ]
+
+rule Pin:
+  [ !PubId($B,$D,ikB,edpkB,mlpkB,bindB) ]
+  -->
+  [ !Pinned($B,$D,ikB,edpkB,mlpkB) ]
+
+/* ------------------------------- prekeys --------------------------------- */
+
+rule Publish:
+  let spkm   = <'pqxdh','x25519-signed','spk',~spk^'g',$U,$D>
+      pqopkm = <'pqxdh','mlkem768-one-time','pqopk',mkpk(~pqopk),$U,$D>
+      opkm   = <'pqxdh','x25519-one-time','opk',~opk^'g',$U,$D>
+  in
+  [ !Id($U,$D,ed,ml,dh), Fr(~spk), Fr(~pqopk), Fr(~opk) ]
+  --[ PrekeyPublish($U,$D) ]->
+  [ !Spk($U,$D,~spk,~spk^'g'),
+    Opk($U,$D,~opk,~opk^'g'),
+    PqOpk($U,$D,~pqopk,mkpk(~pqopk)),
+    Out(<'bundle',$U,$D,~spk^'g',mkpk(~pqopk),~opk^'g',
+         hvsig(spkm,ed,ml), hvsig(pqopkm,ed,ml), hvsig(opkm,ed,ml)>) ]
+
+/* ------------------------------- initiator ------------------------------- */
+
+rule Init:
+  let idfA  = <$A,$DA,~dha^'g',pk(~eda),mlpk(~mla)>
+      bindA = hvsig(idfA,~eda,~mla)
+      /* FIX D2: shared secrets are public ^ private */
+      dh1   = spkB^~dha
+      dh2   = ikB^~eka
+      dh3   = spkB^~eka
+      dh4   = opkB^~eka
+      ct    = kemct(pqB,~ss)
+      sk    = skdf(dh1,dh2,dh3,dh4,~ss)
+      body  = <'pqxdh-msg','pqxdh-v0',$A,$DA,~dha^'g',pk(~eda),mlpk(~mla),bindA,
+                            $B,$DB,spkB,~eka^'g',ct,'ratchet-first'>
+  in
+  [ !Id($A,$DA,~eda,~mla,~dha),
+    /* pinning: the signing keys are matched against their public forms */
+    !Pinned($B,$DB,ikB,pk(edB),mlpk(mlB)),
+    /* FIX D1: the three prekey signatures are checked STRUCTURALLY, and the
+       same premises bind pqB / criterion that the bundle is B's real bundle */
+    In(<'bundle',$B,$DB,spkB,pqB,opkB,
+        hvsig(<'pqxdh','x25519-signed','spk',spkB,$B,$DB>,edB,mlB),
+        hvsig(<'pqxdh','mlkem768-one-time','pqopk',pqB,$B,$DB>,edB,mlB),
+        hvsig(<'pqxdh','x25519-one-time','opk',opkB,$B,$DB>,edB,mlB)>),
+    Fr(~eka), Fr(~ss) ]
+  --[ InitSend($A,$DA,$B,$DB,sk),
+      SessionKey($A,$B,sk) ]->
+  [ Out(<'init',body,hvsig(body,~eda,~mla)>),
+    !InitSess($A,$DA,$B,$DB,sk,~eda,~mla,~dha,~eka,~ss) ]
+
+/* ------------------------------- responder ------------------------------- */
+
+rule Resp:
+  let dh1 = ikA^~spk           /* FIX D2 */
+      dh2 = ekA^~dhb
+      dh3 = ekA^~spk
+      dh4 = ekA^~opk
+      ss  = kemdec(~pqopk,ct)
+      sk  = skdf(dh1,dh2,dh3,dh4,ss)
+  in
+  [ !Id($U,$D,~edb,~mlb,~dhb),
+    /* `spkpub` is bound BOTH by the stored signed prekey and by the message, so
+       the two must unify: that is the signed-prekey binding, done structurally. */
+    !Spk($U,$D,~spk,spkpub),
+    Opk($U,$D,~opk,opkpub),
+    PqOpk($U,$D,~pqopk,pqpub),
+    /* pinning of the initiator */
+    !Pinned($A,$DA,ikA,pk(edA),mlpk(mlA)),
+    /* FIX D1: recipient binding, identity-binding signature and message
+       signature are all checked structurally. `bindA` is written out so the
+       message must carry a binding that verifies under the PINNED keys. */
+    In(<'init',
+        <'pqxdh-msg',ver,$A,$DA,ikA,pk(edA),mlpk(mlA),
+                     hvsig(<$A,$DA,ikA,pk(edA),mlpk(mlA)>,edA,mlA),
+                     $U,$D,spkpub,ekA,ct,'ratchet-first'>,
+        hvsig(<'pqxdh-msg',ver,$A,$DA,ikA,pk(edA),mlpk(mlA),
+                     hvsig(<$A,$DA,ikA,pk(edA),mlpk(mlA)>,edA,mlA),
+                     $U,$D,spkpub,ekA,ct,'ratchet-first'>,edA,mlA)>) ]
+  --[ RespAccept($A,$DA,$U,$D,sk,ver),
+      OpkUsed($U,$D,~opk),
+      SessionKey($A,$U,sk) ]->
+  [ !RespSess($A,$DA,$U,$D,sk),
+    !Enrolled($A,$DA,$U,$D,sk) ]
+
+/* --------------------- establishment -> enrolment ------------------------ */
+
+rule Enroll:
+  [ !Enrolled($A,$DA,$U,$D,sk) ]
+  --[ Enrolled($A,$DA,$U,$D,sk) ]->
+  [ ]
+
+/* INITIAL FORWARD SECRECY scenario.
+   Adds ONLY the post-establishment compromise of the initiator's long-term
+   identity material. Deliberately does not reveal ~eka/~ss: revealing the
+   ephemeral and the KEM secret would reveal sk by construction and no protocol
+   can prevent that, so such a lemma would be false for the wrong reason. */
+
+rule RevealAfter:
+  [ !InitSess($A,$DA,$B,$DB,sk,~eda,~mla,~dha,~eka,~ss) ]
+  --[ RevealAfter($A,$DA) ]->
+  [ Out(~eda), Out(~mla), Out(~dha) ]
+
+lemma forward_secrecy:
+  "not (Ex A DA B DB sk #i #j.
+        SessionKey(A,B,sk)@i & RevealAfter(A,DA)@j & j<i & KU(sk)@i)"
+
+end

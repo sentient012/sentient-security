@@ -1,0 +1,179 @@
+/*
+  DIAGNOSTIC LADDER v2 — same stages as ladder.spthy, but with the VALIDATED equality mechanism.
+
+  Change vs ladder.spthy: every verification check that was an `Eq(...)` PREMISE is now an `Eq(...)`
+  ACTION fact constrained by the restriction below. ladder.spthy proved that `Eq` in premise position
+  makes a rule permanently unfirable in Tamarin 1.12.0; eq-mechanism.spthy proved that action-Eq +
+  restriction is sound (positive control verified, negative control falsified).
+
+  If every stage below is verified, the protocol is executable and the corrected core model can be built.
+*/
+
+theory SentientPQXDHLadder2
+begin
+
+builtins: signing, diffie-hellman
+
+functions:
+  mkpk/1, kemct/2, kemdec/2,
+  mlpk/1, hvsig/3, hv/4,
+  skdf/5
+
+equations:
+  kemdec(sk, kemct(mkpk(sk), ss)) = ss,
+  hv(hvsig(m, ed, ml), m, pk(ed), mlpk(ml)) = true
+
+/* The documented equality constraint: an Eq action fact must denote an actual equality. */
+restriction EqConstraint:
+  "All x y #i. Eq(x, y)@i ==> x = y"
+
+/* ============================== identity ============================== */
+
+rule Register:
+  let idf  = <$U, $D, ~dh^'g', pk(~ed), mlpk(~ml)>
+      bind = hvsig(idf, ~ed, ~ml)
+  in
+  [ Fr(~ed), Fr(~ml), Fr(~dh) ]
+  --[ Reg($U,$D) ]->
+  [ !Id($U,$D,~ed,~ml,~dh), !PubId($U,$D,~dh^'g',pk(~ed),mlpk(~ml),bind) ]
+
+rule Pin:
+  [ !PubId($B,$D,ikB,edpkB,mlpkB,bindB) ]
+  --[ Pinned($B,$D) ]->
+  [ !Pinned($B,$D,ikB,edpkB,mlpkB) ]
+
+/* ============================== prekeys =============================== */
+
+rule Publish:
+  let spkm   = <'pqxdh','x25519-signed','spk',~spk^'g',$U,$D>
+      pqopkm = <'pqxdh','mlkem768-one-time','pqopk',mkpk(~pqopk),$U,$D>
+      opkm   = <'pqxdh','x25519-one-time','opk',~opk^'g',$U,$D>
+  in
+  [ !Id($U,$D,ed,ml,dh), Fr(~spk), Fr(~pqopk), Fr(~opk) ]
+  --[ Pub($U,$D) ]->
+  [ !Spk($U,$D,~spk), Opk($U,$D,~opk), PqOpk($U,$D,~pqopk),
+    Out(<'bundle',$U,$D,~spk^'g',mkpk(~pqopk),~opk^'g',
+         hvsig(spkm,ed,ml), hvsig(pqopkm,ed,ml), hvsig(opkm,ed,ml)>) ]
+
+/* ============================ initiator =============================== */
+
+/* L03: bundle readable, no checks at all */
+rule Init1:
+  [ !Id($A,$DA,~eda,~mla,~dha), !Pinned($B,$DB,ikB,edpkB,mlpkB),
+    In(<'bundle',$B,$DB,spkB,pqB,opkB,spksig,pqsig,opksig>) ]
+  --[ Init1($A,$DA,$B,$DB) ]->
+  [ ]
+
+/* L04: + signed-prekey check */
+rule Init2:
+  [ !Id($A,$DA,~eda,~mla,~dha), !Pinned($B,$DB,ikB,edpkB,mlpkB),
+    In(<'bundle',$B,$DB,spkB,pqB,opkB,spksig,pqsig,opksig>) ]
+  --[ Eq(hv(spksig, <'pqxdh','x25519-signed','spk',spkB,$B,$DB>, edpkB, mlpkB), true),
+      Init2($A,$DA,$B,$DB) ]->
+  [ ]
+
+/* L05: + PQ prekey check */
+rule Init3:
+  [ !Id($A,$DA,~eda,~mla,~dha), !Pinned($B,$DB,ikB,edpkB,mlpkB),
+    In(<'bundle',$B,$DB,spkB,pqB,opkB,spksig,pqsig,opksig>) ]
+  --[ Eq(hv(spksig, <'pqxdh','x25519-signed','spk',spkB,$B,$DB>, edpkB, mlpkB), true),
+      Eq(hv(pqsig,  <'pqxdh','mlkem768-one-time','pqopk',pqB,$B,$DB>, edpkB, mlpkB), true),
+      Init3($A,$DA,$B,$DB) ]->
+  [ ]
+
+/* L06: + OPK check */
+rule Init4:
+  [ !Id($A,$DA,~eda,~mla,~dha), !Pinned($B,$DB,ikB,edpkB,mlpkB),
+    In(<'bundle',$B,$DB,spkB,pqB,opkB,spksig,pqsig,opksig>) ]
+  --[ Eq(hv(spksig, <'pqxdh','x25519-signed','spk',spkB,$B,$DB>, edpkB, mlpkB), true),
+      Eq(hv(pqsig,  <'pqxdh','mlkem768-one-time','pqopk',pqB,$B,$DB>, edpkB, mlpkB), true),
+      Eq(hv(opksig, <'pqxdh','x25519-one-time','opk',opkB,$B,$DB>, edpkB, mlpkB), true),
+      Init4($A,$DA,$B,$DB) ]->
+  [ ]
+
+/* L07: full initiator — derives sk and emits the signed initial message */
+rule InitSendRule:
+  let idfA  = <$A,$DA,~dha^'g',pk(~eda),mlpk(~mla)>
+      bindA = hvsig(idfA,~eda,~mla)
+      dh1   = ~dha^spkB
+      dh2   = ~eka^ikB
+      dh3   = ~eka^spkB
+      dh4   = ~eka^opkB
+      ct    = kemct(pqB,~ss)
+      sk    = skdf(dh1,dh2,dh3,dh4,~ss)
+      body  = <'pqxdh-msg',$A,$DA,~dha^'g',pk(~eda),mlpk(~mla),bindA,
+                            $B,$DB,spkB,~eka^'g',ct,'ratchet-first'>
+  in
+  [ !Id($A,$DA,~eda,~mla,~dha), !Pinned($B,$DB,ikB,edpkB,mlpkB),
+    In(<'bundle',$B,$DB,spkB,pqB,opkB,spksig,pqsig,opksig>),
+    Fr(~eka), Fr(~ss)
+  ]
+  --[ Eq(hv(spksig, <'pqxdh','x25519-signed','spk',spkB,$B,$DB>, edpkB, mlpkB), true),
+      Eq(hv(pqsig,  <'pqxdh','mlkem768-one-time','pqopk',pqB,$B,$DB>, edpkB, mlpkB), true),
+      Eq(hv(opksig, <'pqxdh','x25519-one-time','opk',opkB,$B,$DB>, edpkB, mlpkB), true),
+      InitSend($A,$DA,$B,$DB,sk) ]->
+  [ Out(<'init',body,hvsig(body,~eda,~mla)>) ]
+
+/* ============================ responder =============================== */
+
+/* L08: pattern match only */
+rule Resp1:
+  [ !Id($U,$D,~edb,~mlb,~dhb), !Spk($U,$D,~spk), Opk($U,$D,~opk), PqOpk($U,$D,~pqopk),
+    !Pinned($A,$DA,ikA,edpkA,mlpkA),
+    In(<'init', <'pqxdh-msg',$A,$DA,ikA,edpkA,mlpkA,bindA,$U,$D,spkpub,ekA,ct,'ratchet-first'>, msig>) ]
+  --[ Resp1($A,$DA,$U,$D) ]->
+  [ ]
+
+/* L09: + spkpub binding */
+rule Resp2:
+  [ !Id($U,$D,~edb,~mlb,~dhb), !Spk($U,$D,~spk), Opk($U,$D,~opk), PqOpk($U,$D,~pqopk),
+    !Pinned($A,$DA,ikA,edpkA,mlpkA),
+    In(<'init', <'pqxdh-msg',$A,$DA,ikA,edpkA,mlpkA,bindA,$U,$D,spkpub,ekA,ct,'ratchet-first'>, msig>) ]
+  --[ Eq(spkpub, ~spk^'g'), Resp2($A,$DA,$U,$D) ]->
+  [ ]
+
+/* L10: + identity-binding check */
+rule Resp3:
+  [ !Id($U,$D,~edb,~mlb,~dhb), !Spk($U,$D,~spk), Opk($U,$D,~opk), PqOpk($U,$D,~pqopk),
+    !Pinned($A,$DA,ikA,edpkA,mlpkA),
+    In(<'init', <'pqxdh-msg',$A,$DA,ikA,edpkA,mlpkA,bindA,$U,$D,spkpub,ekA,ct,'ratchet-first'>, msig>) ]
+  --[ Eq(spkpub, ~spk^'g'),
+      Eq(hv(bindA, <$A,$DA,ikA,edpkA,mlpkA>, edpkA, mlpkA), true),
+      Resp3($A,$DA,$U,$D) ]->
+  [ ]
+
+/* L11/L12: full responder */
+rule RespFull:
+  let dh1 = ~spk^ikA
+      dh2 = ~dhb^ekA
+      dh3 = ~spk^ekA
+      dh4 = ~opk^ekA
+      ss  = kemdec(~pqopk,ct)
+      sk  = skdf(dh1,dh2,dh3,dh4,ss)
+  in
+  [ !Id($U,$D,~edb,~mlb,~dhb), !Spk($U,$D,~spk), Opk($U,$D,~opk), PqOpk($U,$D,~pqopk),
+    !Pinned($A,$DA,ikA,edpkA,mlpkA),
+    In(<'init', <'pqxdh-msg',$A,$DA,ikA,edpkA,mlpkA,bindA,$U,$D,spkpub,ekA,ct,'ratchet-first'>, msig>) ]
+  --[ Eq(spkpub, ~spk^'g'),
+      Eq(hv(bindA, <$A,$DA,ikA,edpkA,mlpkA>, edpkA, mlpkA), true),
+      Eq(hv(msig,  <'pqxdh-msg',$A,$DA,ikA,edpkA,mlpkA,bindA,$U,$D,spkpub,ekA,ct,'ratchet-first'>, edpkA, mlpkA), true),
+      RespAccept($A,$DA,$U,$D,sk) ]->
+  [ !RespSess($A,$DA,$U,$D,sk) ]
+
+/* ============================== lemmas ================================ */
+
+lemma L01_register: exists-trace "Ex U D #i. Reg(U,D)@i"
+lemma L02_publish:  exists-trace "Ex U D #i. Pub(U,D)@i"
+lemma L03_init_reads_bundle: exists-trace "Ex A DA B DB #i. Init1(A,DA,B,DB)@i"
+lemma L04_spk_sig: exists-trace "Ex A DA B DB #i. Init2(A,DA,B,DB)@i"
+lemma L05_pq_sig:  exists-trace "Ex A DA B DB #i. Init3(A,DA,B,DB)@i"
+lemma L06_opk_sig: exists-trace "Ex A DA B DB #i. Init4(A,DA,B,DB)@i"
+lemma L07_init_sends: exists-trace "Ex A DA B DB sk #i. InitSend(A,DA,B,DB,sk)@i"
+lemma L08_resp_pattern: exists-trace "Ex A DA U D #i. Resp1(A,DA,U,D)@i"
+lemma L09_resp_spkpub: exists-trace "Ex A DA U D #i. Resp2(A,DA,U,D)@i"
+lemma L10_resp_bind: exists-trace "Ex A DA U D #i. Resp3(A,DA,U,D)@i"
+lemma L11_resp_accepts: exists-trace "Ex A DA U D sk #i. RespAccept(A,DA,U,D,sk)@i"
+lemma L12_key_agreement:
+  exists-trace "Ex A DA B DB sk #i #j. InitSend(A,DA,B,DB,sk)@i & RespAccept(A,DA,B,DB,sk)@j"
+
+end

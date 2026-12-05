@@ -1,0 +1,15 @@
+
+/* INITIAL FORWARD SECRECY scenario.
+   Adds ONLY the post-establishment compromise of the initiator's long-term
+   identity material. Deliberately does not reveal ~eka/~ss: revealing the
+   ephemeral and the KEM secret would reveal sk by construction and no protocol
+   can prevent that, so such a lemma would be false for the wrong reason. */
+
+rule RevealAfter:
+  [ !InitSess($A,$DA,$B,$DB,sk,~eda,~mla,~dha,~eka,~ss) ]
+  --[ RevealAfter($A,$DA) ]->
+  [ Out(~eda), Out(~mla), Out(~dha) ]
+
+lemma forward_secrecy:
+  "not (Ex A DA B DB sk #i #j.
+        SessionKey(A,B,sk)@i & RevealAfter(A,DA)@j & j<i & KU(sk)@i)"

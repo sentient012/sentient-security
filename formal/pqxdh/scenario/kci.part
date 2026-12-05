@@ -1,0 +1,16 @@
+
+/* IMPERSONATION / KCI scenario.
+   Reveals the initiator device's signing keys. The lemma states the bound: an
+   accepted initiation implies the initiator really ran, OR its signing keys
+   were compromised before acceptance. */
+
+rule RevealEd:
+  [ !Id($U,$D,~ed,~ml,~dh) ] --[ RevealEd($U,$D) ]-> [ Out(~ed) ]
+rule RevealMl:
+  [ !Id($U,$D,~ed,~ml,~dh) ] --[ RevealMl($U,$D) ]-> [ Out(~ml) ]
+
+lemma impersonation_bound:
+  "All A DA B DB sk ver #i. RespAccept(A,DA,B,DB,sk,ver)@i
+     ==> ((Ex #j. InitSend(A,DA,B,DB,sk)@j & j<i)
+          | (Ex #k. RevealEd(A,DA)@k & k<i)
+          | (Ex #k. RevealMl(A,DA)@k & k<i))"
