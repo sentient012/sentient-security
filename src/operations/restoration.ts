@@ -15,6 +15,10 @@
 // Signing is never performed in this module. `restorationCheckpointBody` prepares the exact bytes an independent
 // operator signs offline; this module only verifies.
 
+import { bytesToHex } from "@noble/hashes/utils.js";
+import { sha256 } from "@noble/hashes/sha2.js";
+
+import { canonicalBytes } from "../encoding/index.js";
 import { verifyHybrid } from "../business/core.js";
 
 /** Only used to demonstrate that this module ignores key material: it never signs a checkpoint. */
@@ -74,6 +78,7 @@ export const RESTORATION_REASONS = Object.freeze({
   CHECKPOINT_INVALID: "independent_checkpoint_signature_invalid",
   CHECKPOINT_IDENTITY: "independent_checkpoint_identity_unknown",
   STATE_STALE: "restored_state_behind_independent_checkpoint",
+  STATE_AHEAD_UNVERIFIED: "restored_state_ahead_of_uncovered_checkpoint",
   STATE_IDENTITY: "restored_state_digest_does_not_match_checkpoint",
   FLOOR_LOWERED: "restored_freshness_floor_below_independent_floor",
   CREDENTIAL_RESURRECTED: "restored_state_resurrects_a_revoked_credential",
@@ -158,19 +163,32 @@ export function evaluateRestoration(params: {
     return refuses(RESTORATION_REASONS.CHECKPOINT_INVALID, "checkpoint does not verify under the pinned independent authority");
   }
 
-  // Identity first: a checkpoint for a different state says nothing about this one.
-  if (restored.stateDigest !== independent.stateDigest) {
-    return refuses(
-      RESTORATION_REASONS.STATE_IDENTITY,
-      "the restored security state is not the state the independent checkpoint authenticates",
-    );
-  }
-  // The decisive case: an authentic restored state behind the independently held position is a rollback.
+  // POSITION FIRST, and this order is the correction: comparing the digests first made the rollback branch
+  // unreachable for a REAL restore. A genuine backup taken at sequence 4 hashes the state at 4, while the
+  // checkpoint authenticates the state at 7, so every real rollback was reported as an identity mismatch and the
+  // security-relevant diagnosis (behind the independently held position) was never produced.
   if (restored.sequence < independent.sequence) {
     return refuses(
       RESTORATION_REASONS.STATE_STALE,
       `restored sequence ${restored.sequence} is behind independently held ${independent.sequence}`,
       "restoration to at least the independently held checkpoint, authorised by the founder",
+    );
+  }
+  // AHEAD of the checkpoint: the checkpoint covers a position and the state at it, and says nothing about a
+  // later one, so the restored sequence and digest are then unauthenticated claims. That is refused for being
+  // unauthenticated ahead of the checkpoint, NOT as an identity mismatch (which is what it used to be called).
+  if (restored.sequence > independent.sequence) {
+    return refuses(
+      RESTORATION_REASONS.STATE_AHEAD_UNVERIFIED,
+      `restored sequence ${restored.sequence} is ahead of independently held ${independent.sequence}; the checkpoint cannot authenticate a state it does not cover`,
+      "an independent checkpoint at the restored state's position, authorised by the founder",
+    );
+  }
+  // Same position: the digests must agree exactly. Two different states at one position is equivocation.
+  if (restored.stateDigest !== independent.stateDigest) {
+    return refuses(
+      RESTORATION_REASONS.STATE_IDENTITY,
+      "two different security states at the independently held position",
     );
   }
   for (const [scope, independentFloor] of Object.entries(params.independentFloors ?? {})) {
@@ -272,5 +290,223 @@ export function prepareCheckpointForSigning(
     note: authorityKeys === null
       ? "no key material is present: signing must happen on the independent operator's offline machine"
       : "verification keys passed as signing keys are ignored: this module never signs a checkpoint",
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Authenticated commitment acknowledgment ordering (Category F).
+//
+// PROBLEM (Category E, SMAX-009/SMAX-013): commitments were produced per transition, but nothing
+// ordered an operation's EXTERNAL effect against the independent authority's durable acknowledgment of
+// that commitment. A security-sensitive transition could complete and be externally observable, then the
+// independent authority falls over (or the restored database drops it), and the rollback protection
+// that the operation required never existed. Section 28 of the Category E report called the resulting
+// unprotected interval a substantive security limitation; it is.
+//
+// INVARIANT ENFORCED HERE: a transition whose policy requires independent durability is not released
+// until an AUTHENTICATED acknowledgment of exactly that commitment, at a sequence not below the
+// transition's own, has been verified. Nothing weaker releases it.
+//
+// WHY THIS ARCHITECTURE: (1) the acknowledgment is a hybrid Ed25519 + ML-DSA-65 signature by the
+// pinned independent authority over {v, commitmentId, sequence, acknowledgedAt}. That is the signature
+// primitive this package already uses for checkpoints; no new cryptographic primitive is introduced.
+// (2) The commitment id is DERIVED from the transition body (operation, subject, sequence, digest), so a
+// retry of the same transition reproduces the same id while a different digest or a different position
+// produces a different one. An acknowledgment therefore cannot be reused for another transition, and a
+// retried request cannot silently authorize a different state. (3) Acknowledged positions are monotone:
+// a lower position than one already acknowledged is refused, so an old acknowledgment cannot be replayed
+// to release a later operation.
+//
+// COSTS, STATED: a transition that requires immediate durability stalls while the authority is
+// unreachable. That is a deliberate fail-closed availability trade, not an oversight. A transition that
+// only needs bounded durability keeps the previous behaviour (release, commitment submitted alongside).
+//
+// LIMITS, STATED: this orders acknowledgment against release. It does not make the authority independent
+// of the operator (that is an organisational property, see Category E), and it does not protect a client
+// that skips this module and acts on the operation directly.
+
+export const COMMITMENT_PROTOCOL = "sentient-commitment-ordering-v1" as const;
+export const COMMITMENT_ACK_DOMAIN = "sentient-commitment-ordering-v1/ack" as const;
+
+/** Operations whose external effect requires independent durability before it may be observed. */
+export const IMMEDIATE_DURABILITY_REQUIRED: readonly string[] = Object.freeze([
+  "device_revocation",
+  "credential_revocation",
+  "witness_configuration",
+  "group_revocation",
+  "replay_epoch",
+]);
+
+export type SecurityCriticalTransition = {
+  /** What the transition does (a name from `IMMEDIATE_DURABILITY_REQUIRED` or a bounded operation). */
+  operation: string;
+  /** The state scope it changes, e.g. `session:acct-1`. */
+  subject: string;
+  /** The monotone position of the security state AFTER the transition. */
+  sequence: number;
+  /** Digest of the security state after the transition. */
+  digest: string;
+};
+
+export type Commitment = {
+  v: typeof COMMITMENT_PROTOCOL;
+  commitmentId: string;
+  transition: SecurityCriticalTransition;
+  /** True when the operation may not be released before the acknowledgment. */
+  requiresAcknowledgment: boolean;
+};
+
+export type CommitmentAck = {
+  v: typeof COMMITMENT_PROTOCOL;
+  commitmentId: string;
+  /** The position the acknowledgment covers (the transition's sequence). */
+  sequence: number;
+  acknowledgedAt: string;
+  signature: HybridSignature;
+};
+
+/** What a caller persists beside its security state: the highest acknowledged position. */
+export type CommitmentLedger = { highestAcknowledged: number };
+
+export type CommitmentAckDecision =
+  | { ok: true; released: true; ledger: CommitmentLedger; reason: string }
+  | { ok: false; released: false; ledger: CommitmentLedger; reason: string; detail: string };
+
+const OPERATIONS = /^[a-z][a-z0-9_]{2,63}$/;
+
+function checkTransition(t: SecurityCriticalTransition): void {
+  if (!t || !OPERATIONS.test(String(t.operation))) throw new Error("commitment_transition_operation");
+  if (typeof t.subject !== "string" || !t.subject) throw new Error("commitment_transition_subject");
+  if (!Number.isSafeInteger(t.sequence) || t.sequence < 1) throw new Error("commitment_transition_sequence");
+  if (typeof t.digest !== "string" || !t.digest) throw new Error("commitment_transition_digest");
+}
+
+/**
+ * The commitment id: a digest of the transition itself, so the id is the transition's identity. Two
+ * callers that retry the same transition derive the same id; a changed digest or position does not.
+ */
+export function commitmentIdOf(transition: SecurityCriticalTransition): string {
+  checkTransition(transition);
+  return bytesToHex(sha256(canonicalBytes({
+    v: COMMITMENT_PROTOCOL,
+    operation: transition.operation,
+    subject: transition.subject,
+    sequence: transition.sequence,
+    digest: transition.digest,
+  })));
+}
+
+/** The exact body the independent authority signs for an acknowledgment. No signature, no secrets. */
+export function commitmentAckBody(ack: Omit<CommitmentAck, "signature">): Record<string, unknown> {
+  return { v: COMMITMENT_PROTOCOL, commitmentId: ack.commitmentId, sequence: ack.sequence, acknowledgedAt: ack.acknowledgedAt };
+}
+
+/**
+ * Submit a transition. Returns the commitment that must be acknowledged and whether this operation may
+ * be released now (bounded durability) or only after the acknowledgment (independent durability).
+ */
+export function beginCommitment(params: {
+  transition: SecurityCriticalTransition;
+  ledger?: CommitmentLedger;
+}): { commitment: Commitment; release: "now" | "after_acknowledgment"; resubmitIdempotently: true } {
+  checkTransition(params.transition);
+  const commitment: Commitment = {
+    v: COMMITMENT_PROTOCOL,
+    commitmentId: commitmentIdOf(params.transition),
+    transition: params.transition,
+    requiresAcknowledgment: IMMEDIATE_DURABILITY_REQUIRED.includes(params.transition.operation),
+  };
+  return {
+    commitment,
+    release: commitment.requiresAcknowledgment ? "after_acknowledgment" : "now",
+    resubmitIdempotently: true,
+  };
+}
+
+/**
+ * Verify an acknowledgment and decide whether the transition may be released.
+ *
+ * Never releases on: a malformed acknowledgment, an acknowledgment of another commitment, a position
+ * that does not equal the transition's own, a position already acknowledged (rollback), a missing pinned
+ * authority, or a signature that does not verify. Replaying the SAME acknowledgment is idempotent and
+ * releases the same transition again; it does not release anything else.
+ */
+export function applyAcknowledgment(params: {
+  ledger: CommitmentLedger;
+  commitment: Commitment;
+  ack: CommitmentAck | null;
+  authority: IndependentAuthority | null;
+  now?: Date;
+}): CommitmentAckDecision {
+  const ledger = { highestAcknowledged: params.ledger?.highestAcknowledged ?? 0 };
+  const refuse = (reason: string, detail: string): CommitmentAckDecision => ({ ok: false, released: false, ledger, reason, detail });
+  const { commitment, ack } = params;
+  if (!commitment || commitment.v !== COMMITMENT_PROTOCOL || typeof commitment.commitmentId !== "string") {
+    return refuse("commitment_malformed", "the commitment is not a commitment of this protocol");
+  }
+  if (!ack) return refuse("commitment_ack_missing", "no acknowledgment has been verified");
+  if (ack.v !== COMMITMENT_PROTOCOL || typeof ack.commitmentId !== "string" || !Number.isSafeInteger(ack.sequence)) {
+    return refuse("commitment_ack_malformed", "the acknowledgment is not an acknowledgment of this protocol");
+  }
+  if (!Number.isFinite(Date.parse(ack.acknowledgedAt))) {
+    return refuse("commitment_ack_malformed", "the acknowledgment carries no timestamp");
+  }
+  if (ack.commitmentId !== commitment.commitmentId) {
+    return refuse(
+      "commitment_ack_wrong_commitment",
+      "the acknowledgment covers a different commitment: a retry of another transition, or another digest",
+    );
+  }
+  if (ack.sequence !== commitment.transition.sequence) {
+    return refuse(
+      "commitment_ack_sequence_mismatch",
+      `the acknowledgment covers position ${ack.sequence}, not the transition's ${commitment.transition.sequence}`,
+    );
+  }
+  if (ack.sequence < ledger.highestAcknowledged) {
+    return refuse(
+      "commitment_ack_rollback",
+      `position ${ack.sequence} is below the highest acknowledged position ${ledger.highestAcknowledged}`,
+    );
+  }
+  if (!params.authority) return refuse("commitment_authority_missing", "no pinned independent authority is configured");
+  if (!ack.signature?.ed25519 || !ack.signature?.mlDsa) {
+    return refuse("commitment_ack_malformed", "the acknowledgment carries no hybrid signature");
+  }
+  const verified = verifyHybrid(
+    COMMITMENT_ACK_DOMAIN,
+    commitmentAckBody(ack),
+    ack.signature,
+    { ed25519_public_key: params.authority.ed25519_public_key, ml_dsa_public_key: params.authority.ml_dsa_public_key },
+  );
+  if (!verified?.both) {
+    return refuse("commitment_ack_invalid", "the acknowledgment does not verify under the pinned independent authority");
+  }
+  const highestAcknowledged = Math.max(ledger.highestAcknowledged, ack.sequence);
+  return {
+    ok: true,
+    released: true,
+    ledger: { highestAcknowledged },
+    reason: "commitment_independently_acknowledged",
+  };
+}
+
+/**
+ * Recover after an interruption: with a verified acknowledgment the transition is released, otherwise the
+ * SAME commitment id is resubmitted (a fresh submission of the same transition is idempotent, so a retry
+ * can never authorize a different one).
+ */
+export function reconcileCommitment(params: {
+  ledger: CommitmentLedger;
+  commitment: Commitment;
+  ack: CommitmentAck | null;
+}): { action: "release" | "resubmit"; commitmentId: string; sequence: number } {
+  const committed = params.ack && params.ack.commitmentId === params.commitment.commitmentId
+    && params.ack.sequence === params.commitment.transition.sequence
+    && params.ack.sequence >= (params.ledger?.highestAcknowledged ?? 0);
+  return {
+    action: committed ? "release" : "resubmit",
+    commitmentId: params.commitment.commitmentId,
+    sequence: params.commitment.transition.sequence,
   };
 }
