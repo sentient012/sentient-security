@@ -54,7 +54,22 @@
     "docs/operations/incident-response.md",
     "docs/release-trust-transition.md",
     "docs/release-custody-policy.md",
-    "docs/release-trust-config.json"
+    "docs/release-trust-config.json",
+    "docs/operators/operator-trust-model.md",
+    "docs/operators/role-matrix.json",
+    "docs/operators/deployment-requirements.json",
+    "docs/operators/alert-routing.json",
+    "docs/operators/incident-runbooks.md",
+    "tools/operator-onboarding.mjs",
+    "tools/witness-deployment-set.mjs",
+    "tools/witness-network-rehearsal.mjs",
+    "tools/relay-gateway-package.mjs",
+    "tools/relay-network-rehearsal.mjs",
+    "tools/restoration-authority-service.mjs",
+    "tools/operator-alerting.mjs",
+    "tools/operator-backup-restore.mjs",
+    "tools/category-e-gate.mjs",
+    "tools/category-e-rehearsal.mjs"
   ],
   "exports": {
     "./package.json": "./package.json",

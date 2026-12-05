@@ -107,6 +107,12 @@ export function evaluateRestoration(params: {
   authority: IndependentAuthority | null;
   /** Independent freshness floors, retained outside the backup, per scope. */
   independentFloors?: Record<string, number>;
+  /**
+   * Credential ids the independent authority retains as REVOKED. When supplied, a restored state that no longer
+   * records one of them is a resurrection and is refused. Category E added this: before it, a restored state could
+   * drop a revocation and the only guard was the coarser "cannot compare without an independent list" refusal.
+   */
+  independentRevokedCredentials?: string[];
   now?: Date;
 }): RestorationDecision {
   const { restored, independent, authority } = params;
@@ -177,7 +183,20 @@ export function evaluateRestoration(params: {
       );
     }
   }
-  if (restored.revokedCredentials.length > 0 && params.independentFloors === undefined) {
+  if (params.independentRevokedCredentials !== undefined) {
+    // An exact comparison against the independently retained revocation list: a restored state that dropped a
+    // revocation is a resurrection, whichever mechanism removed it.
+    const restoredRevoked = new Set(restored.revokedCredentials);
+    for (const id of params.independentRevokedCredentials) {
+      if (!restoredRevoked.has(id)) {
+        return refuses(
+          RESTORATION_REASONS.CREDENTIAL_RESURRECTED,
+          `the restored state no longer records revoked credential ${id}, which the independent authority retains as revoked`,
+          "re-application of the revocation from the independent record",
+        );
+      }
+    }
+  } else if (restored.revokedCredentials.length > 0 && params.independentFloors === undefined) {
     // Revocations inside a restored state are only meaningful when compared with an independently held list;
     // without one, the module refuses to treat the restored revocation state as current rather than guessing.
     return refuses(

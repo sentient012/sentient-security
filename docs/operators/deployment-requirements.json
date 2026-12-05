@@ -1,0 +1,78 @@
+{
+  "v": "sentient-operator-deployment-requirements-v1",
+  "measuredAt": "2026-12-05",
+  "measurementHost": "single Windows development host, loopback only; no container, no cloud",
+  "measurements": [
+    { "id": "m1", "what": "witness state directory after the 15-scenario rehearsal", "value": 44300, "unit": "bytes", "files": 7 },
+    { "id": "m2", "what": "witness heads.jsonl after 8 accepted heads (one line per accepted head)", "value": 29118, "unit": "bytes", "files": 1 },
+    { "id": "m3", "what": "witness checkpoint.json (last accepted head + proof material)", "value": 4761, "unit": "bytes", "files": 1 },
+    { "id": "m4", "what": "witness cosignature.json", "value": 4795, "unit": "bytes", "files": 1 },
+    { "id": "m5", "what": "whole witness deployment package (14 files)", "value": 60337, "unit": "bytes", "files": 14 },
+    { "id": "m6", "what": "relay deployment package", "value": 8102, "unit": "bytes", "files": 7 },
+    { "id": "m7", "what": "gateway deployment package including synthetic records", "value": 75810, "unit": "bytes", "files": 9 },
+    { "id": "m8", "what": "restoration authority state after three committed positions", "value": 6662, "unit": "bytes", "files": 2 },
+    { "id": "m9", "what": "encapsulated lookup request (REQUEST_PAD 2048)", "value": 2103, "unit": "bytes", "files": 0 },
+    { "id": "m10", "what": "encapsulated lookup response (RESPONSE_PAD 65536)", "value": 65584, "unit": "bytes", "files": 0 }
+  ],
+  "derivedProjections": [
+    { "id": "p1", "from": "m2", "what": "witness state growth per accepted head", "value": 3639, "unit": "bytes/head" },
+    { "id": "p2", "from": "m2", "what": "witness state growth at the minimum 15 s interval (5760 heads/day)", "value": 20960640, "unit": "bytes/day", "note": "cube grows by roughly 21 MB/day per witness; a 30-day retention of heads.jsonl is about 630 MB" },
+    { "id": "p3", "from": "m8", "what": "authority state growth per committed position", "value": 2220, "unit": "bytes/position", "note": "dominated by the retained digest history and the signed checkpoint" }
+  ],
+  "operators": [
+    {
+      "id": "transparency-witness",
+      "count": 4,
+      "basis": "measured for storage; projected for CPU and memory",
+      "cpu": { "value": 1, "unit": "vCPU", "note": "each accepted head performs one hybrid signature verification; the 15 s cadence is the load driver" },
+      "memory": { "value": 256, "unit": "MB", "note": "projected from the Node process footprint; not measured under sustained load" },
+      "storage": { "value": 1, "unit": "GB", "note": "measured 44 KB of state after 8 heads; 1 GB covers about 46 days at the 15 s cadence once logs are rotated" },
+      "network": { "value": 1, "unit": "Mbps", "note": "one head fetch and one cosignature submission per interval" },
+      "backupCadenceHoursMax": 24,
+      "monitoring": ["witness unavailable", "witness equivocation", "quorum insufficient", "credential revoked use"],
+      "exposure": "outbound HTTPS to the log; inbound loopback or a private listener for its own health endpoint only"
+    },
+    {
+      "id": "oblivious-relay",
+      "count": 1,
+      "basis": "measured for request and response size; projected for CPU and memory",
+      "cpu": { "value": 1, "unit": "vCPU" },
+      "memory": { "value": 256, "unit": "MB" },
+      "storage": { "value": 1, "unit": "GB", "note": "logs only; no lookup is persisted" },
+      "network": { "value": "lookups/s * 68 KB", "unit": "B/s", "note": "measured 2103 byte request + 65584 byte response per lookup, padded on purpose" },
+      "backupCadenceHoursMax": 24,
+      "monitoring": ["relay unavailable", "relay authentication failure"],
+      "exposure": "public HTTPS on the operator's TLS edge; forwards only to its configured gateway"
+    },
+    {
+      "id": "directory-gateway",
+      "count": 1,
+      "basis": "measured for package size; projected for CPU and memory",
+      "cpu": { "value": 1, "unit": "vCPU" },
+      "memory": { "value": 256, "unit": "MB" },
+      "storage": { "value": 1, "unit": "GB" },
+      "network": { "value": 1, "unit": "Mbps" },
+      "backupCadenceHoursMax": 24,
+      "monitoring": ["relay authentication failure", "credential revoked use"],
+      "exposure": "reachable only from the relay; never published directly"
+    },
+    {
+      "id": "restoration-authority",
+      "count": 1,
+      "basis": "measured for state size; projected for CPU and memory",
+      "cpu": { "value": 1, "unit": "vCPU" },
+      "memory": { "value": 256, "unit": "MB" },
+      "storage": { "value": 1, "unit": "GB", "note": "measured 6.7 KB after three positions" },
+      "network": { "value": 1, "unit": "Mbps" },
+      "backupCadenceHoursMax": 24,
+      "monitoring": ["restoration checkpoint stale", "restoration authority unavailable", "freshness rollback refused"],
+      "exposure": "reachable only from the platform's submission path; no public listener"
+    }
+  ],
+  "notMeasured": [
+    "sustained CPU under production lookup volume",
+    "memory under 30 days of continuous witness operation",
+    "PostgreSQL growth attributable to the operational registry",
+    "TLS edge throughput"
+  ]
+}

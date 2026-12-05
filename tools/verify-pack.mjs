@@ -14,6 +14,10 @@ const allowed = [
   /^src\/(?!testing\/.*vector)[a-z0-9_-]+(\/[a-z0-9_-]+)*\.(js|ts)$/,
   // Vendored BSD-3-Clause code: its license, provenance note and upstream checksums ship with it.
   /^src\/third_party\/bbs-signatures\/(LICENSE|README\.md|UPSTREAM-SHA256SUMS)$/,
+  // Category E operator tooling: deployable operator packages, the on-boarding, alerting, backup and readiness
+  // tooling, and the operator documentation that ships with them.
+  /^docs\/operators\/[a-z0-9-]+\.(md|json)$/,
+  /^tools\/(operator-onboarding|operator-alerting|operator-backup-restore|witness-deployment-set|witness-network-rehearsal|relay-gateway-package|relay-network-rehearsal|restoration-authority-service|category-e-gate|category-e-rehearsal|kt-witness-operator-package|kt-witness-package-verify)\.mjs$/,
   /^(LICENSE|NOTICE|README\.md|SECURITY\.md|THREAT_MODEL\.md|PROTOCOLS\.md|CHANGELOG\.md|THIRD_PARTY_NOTICES\.md|RESEARCHERS\.md|ROADMAP\.md|docs\/session-protocols\.md|docs\/witness-operators\.md|docs\/witness-operator-onboarding\.md|docs\/backup-anchor-operators\.md|docs\/ratchet-specialist-review-brief\.md|docs\/triple-ratchet-v1\.md|docs\/ratchet-state-versioning\.md|docs\/key-vault\.md|docs\/directory-privacy\.md|docs\/legacy-hybrid-v1-retirement\.md|docs\/franking-operations\.md|tools\/kt-witness-node\.mjs|tools\/directory-operator\.mjs|tools\/oblivious-relay-worker\.mjs|docs\/directory-operators\.md|docs\/secret-host\.md|docs\/operations\/least-privilege-roles\.md|docs\/operations\/credential-inventory\.md|docs\/operations\/monitoring\.md|docs\/operations\/incident-response\.md|docs\/release-trust-transition\.md|docs\/release-custody-policy\.md|docs\/release-trust-config\.json|package\.json)$/,
 ];
 const bad = files.filter((f) => !allowed.some((re) => re.test(f)));

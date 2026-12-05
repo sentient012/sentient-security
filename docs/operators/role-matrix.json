@@ -1,0 +1,100 @@
+{
+  "v": "sentient-operator-role-matrix-v1",
+  "generatedFor": "Category E independent operator infrastructure",
+  "basis": "technical separation only; organizational independence is NOT established by this file",
+  "combinationsThatAreLegitimate": [
+    { "roles": ["platform-operator", "franking-issuer"], "why": "the issuer signs privacy tokens for the platform's own clients; the role ceiling still forbids opening evidence" },
+    { "roles": ["franking-stamper", "franking-issuer"], "why": "stamping is a client-side operation on an envelope the issuer already handles; neither gains opener authority" },
+    { "roles": ["directory-gateway", "franking-opener"], "why": "different protocols, no shared key; both are read-mostly roles that must not be able to change the registry" }
+  ],
+  "combinationsThatUndermineTheModel": [
+    { "roles": ["platform-operator", "transparency-witness"], "why": "the platform could cosign its own split view; the witness quorum would no longer be independent of the party it constrains" },
+    { "roles": ["platform-operator", "restoration-authority"], "why": "the authority exists to be outside the database being restored; one administrator makes the signature an oracle" },
+    { "roles": ["oblivious-relay", "directory-gateway"], "why": "one operator would see the client address AND the lookup, which is exactly the link the split is meant to break" },
+    { "roles": ["franking-issuer", "franking-opener"], "why": "issuing and opening authority in one credential is the SMAX-010 collapse" },
+    { "roles": ["operational-administrator", "franking-opener"], "why": "the administrator who can rotate credentials must not be able to open evidence" },
+    { "roles": ["auditor", "operational-administrator"], "why": "an auditor that can change state is not an auditor" }
+  ],
+  "roles": [
+    {
+      "id": "platform-operator",
+      "description": "Operates the Sentient application, the directory root and the restore submission path.",
+      "holdsPrivateMaterial": ["directory root signing key", "restoration submission key"],
+      "observes": ["application data", "pseudonymous account identifiers", "timestamps"],
+      "mustBeSeparateFrom": ["transparency-witness", "restoration-authority", "oblivious-relay", "directory-gateway"],
+      "reason": "any of these roles gives the platform a way to satisfy its own constraint"
+    },
+    {
+      "id": "transparency-log",
+      "description": "Publishes the key-transparency log.",
+      "holdsPrivateMaterial": ["log signing key"],
+      "observes": ["published entries", "published heads"],
+      "mustBeSeparateFrom": ["transparency-witness"],
+      "reason": "the witness verifies the log; the same administrator makes verification ceremonial"
+    },
+    {
+      "id": "transparency-witness",
+      "description": "One of four witnesses; cosigns heads it has verified.",
+      "holdsPrivateMaterial": ["its own witness signing key"],
+      "observes": ["log heads", "consistency and inclusion proofs"],
+      "mustBeSeparateFrom": ["platform-operator", "transparency-log", "other-witnesses"],
+      "reason": "a witness that shares an administrator with the log or the platform cannot detect their equivocation; witnesses sharing an administrator are one witness"
+    },
+    {
+      "id": "oblivious-relay",
+      "description": "Forwards encrypted lookups without the ability to decrypt them.",
+      "holdsPrivateMaterial": ["relay credential"],
+      "observes": ["client network address", "request timing", "ciphertext size"],
+      "mustBeSeparateFrom": ["directory-gateway"],
+      "reason": "the split is the privacy boundary; one administrator reunites address and lookup"
+    },
+    {
+      "id": "directory-gateway",
+      "description": "Answers authenticated lookups inside the encrypted envelope.",
+      "holdsPrivateMaterial": ["gateway decryption key"],
+      "observes": ["the lookup it answers", "the relay identity that carried it"],
+      "mustBeSeparateFrom": ["oblivious-relay"],
+      "reason": "same as above; the gateway must not receive client addresses"
+    },
+    {
+      "id": "restoration-authority",
+      "description": "Maintains the authenticated monotonic position outside the restored database.",
+      "holdsPrivateMaterial": ["authority signing key", "rotation key"],
+      "observes": ["security-state digests", "freshness floors", "revocation identifiers", "witness head"],
+      "mustBeSeparateFrom": ["platform-operator"],
+      "reason": "the authority's value is that it is outside the database and its administrator"
+    },
+    {
+      "id": "franking-issuer",
+      "description": "Issues franking privacy tokens.",
+      "holdsPrivateMaterial": ["issuer signing key"],
+      "observes": ["token requests"],
+      "mustBeSeparateFrom": ["franking-opener"],
+      "reason": "issuing and opening authority in one credential is the role collapse SMAX-010 names"
+    },
+    {
+      "id": "franking-opener",
+      "description": "Opens sealed evidence with the report key.",
+      "holdsPrivateMaterial": ["opener report key"],
+      "observes": ["sealed evidence"],
+      "mustBeSeparateFrom": ["franking-issuer", "operational-administrator"],
+      "reason": "the party that can open evidence must not also be the party that can mint or rotate credentials"
+    },
+    {
+      "id": "operational-administrator",
+      "description": "Rotates and revokes operational credentials in the registry.",
+      "holdsPrivateMaterial": [],
+      "observes": ["credential registry"],
+      "mustBeSeparateFrom": ["franking-opener"],
+      "reason": "an administrator that can read evidence can exfiltrate what it is supposed to protect"
+    },
+    {
+      "id": "auditor",
+      "description": "Read-only review of registry state and report summaries.",
+      "holdsPrivateMaterial": [],
+      "observes": ["registry state", "report summaries"],
+      "mustBeSeparateFrom": ["operational-administrator"],
+      "reason": "an auditor that can change state cannot audit it"
+    }
+  ]
+}

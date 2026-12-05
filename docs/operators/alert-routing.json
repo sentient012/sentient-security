@@ -1,0 +1,324 @@
+{
+  "v": "sentient-operator-alert-plan-v1",
+  "environment": "development",
+  "synthetic": true,
+  "generatedAt": "2026-12-05T02:11:28.444Z",
+  "delivery": "local-file-sink only; no email, pager or webhook is configured",
+  "operators": [
+    "witness-alpha",
+    "witness-beta",
+    "witness-gamma",
+    "witness-delta",
+    "relay-alpha",
+    "gateway-beta",
+    "restoration-authority",
+    "platform"
+  ],
+  "auditRotas": [
+    "rota-audit-alpha",
+    "rota-audit-beta",
+    "rota-audit-gamma"
+  ],
+  "rules": [
+    {
+      "id": "operator-freshness-rollback_refused",
+      "kind": "freshness.rollback_refused",
+      "severity": "high",
+      "owner": "rota-audit-alpha",
+      "runbook": "docs/operators/incident-runbooks.md",
+      "mode": "threshold",
+      "threshold": 1,
+      "dedupeWindowMs": 300000,
+      "watches": [
+        "platform",
+        "restoration-authority"
+      ],
+      "silenceableBy": [
+        "rota-audit-beta"
+      ]
+    },
+    {
+      "id": "operator-freshness-service_failure",
+      "kind": "freshness.service_failure",
+      "severity": "medium",
+      "owner": "rota-audit-beta",
+      "runbook": "docs/operators/incident-runbooks.md",
+      "mode": "threshold",
+      "threshold": 1,
+      "dedupeWindowMs": 300000,
+      "watches": [
+        "platform"
+      ],
+      "silenceableBy": [
+        "rota-audit-alpha"
+      ]
+    },
+    {
+      "id": "operator-freshness-inconsistent_state",
+      "kind": "freshness.inconsistent_state",
+      "severity": "high",
+      "owner": "rota-audit-gamma",
+      "runbook": "docs/operators/incident-runbooks.md",
+      "mode": "threshold",
+      "threshold": 1,
+      "dedupeWindowMs": 300000,
+      "watches": [
+        "platform"
+      ],
+      "silenceableBy": [
+        "rota-audit-alpha"
+      ]
+    },
+    {
+      "id": "operator-witness-equivocation",
+      "kind": "witness.equivocation",
+      "severity": "critical",
+      "owner": "rota-audit-alpha",
+      "runbook": "docs/operators/incident-runbooks.md",
+      "mode": "threshold",
+      "threshold": 1,
+      "dedupeWindowMs": 300000,
+      "watches": [
+        "witness-alpha",
+        "witness-beta",
+        "witness-gamma",
+        "witness-delta"
+      ],
+      "silenceableBy": [
+        "rota-audit-beta"
+      ]
+    },
+    {
+      "id": "operator-witness-quorum_failure",
+      "kind": "witness.quorum_failure",
+      "severity": "high",
+      "owner": "rota-audit-beta",
+      "runbook": "docs/operators/incident-runbooks.md",
+      "mode": "threshold",
+      "threshold": 1,
+      "dedupeWindowMs": 300000,
+      "watches": [
+        "witness-alpha",
+        "witness-beta",
+        "witness-gamma",
+        "witness-delta"
+      ],
+      "silenceableBy": [
+        "rota-audit-alpha"
+      ]
+    },
+    {
+      "id": "operator-witness-invalid_checkpoint",
+      "kind": "witness.invalid_checkpoint",
+      "severity": "high",
+      "owner": "rota-audit-gamma",
+      "runbook": "docs/operators/incident-runbooks.md",
+      "mode": "threshold",
+      "threshold": 1,
+      "dedupeWindowMs": 300000,
+      "watches": [
+        "witness-alpha",
+        "witness-beta",
+        "witness-gamma",
+        "witness-delta"
+      ],
+      "silenceableBy": [
+        "rota-audit-alpha"
+      ]
+    },
+    {
+      "id": "operator-configuration-unauthorized_rollback",
+      "kind": "configuration.unauthorized_rollback",
+      "severity": "critical",
+      "owner": "rota-audit-alpha",
+      "runbook": "docs/operators/incident-runbooks.md",
+      "mode": "threshold",
+      "threshold": 1,
+      "dedupeWindowMs": 300000,
+      "watches": [
+        "restoration-authority",
+        "platform"
+      ],
+      "silenceableBy": [
+        "rota-audit-beta"
+      ]
+    },
+    {
+      "id": "operator-relay-authentication_failure",
+      "kind": "relay.authentication_failure",
+      "severity": "medium",
+      "owner": "rota-audit-beta",
+      "runbook": "docs/operators/incident-runbooks.md",
+      "mode": "threshold",
+      "threshold": 1,
+      "dedupeWindowMs": 300000,
+      "watches": [
+        "relay-alpha",
+        "gateway-beta"
+      ],
+      "silenceableBy": [
+        "rota-audit-alpha"
+      ]
+    },
+    {
+      "id": "operator-relay-unavailable",
+      "kind": "relay.unavailable",
+      "severity": "medium",
+      "owner": "rota-audit-gamma",
+      "runbook": "docs/operators/incident-runbooks.md",
+      "mode": "threshold",
+      "threshold": 1,
+      "dedupeWindowMs": 300000,
+      "watches": [
+        "relay-alpha"
+      ],
+      "silenceableBy": [
+        "rota-audit-alpha"
+      ]
+    },
+    {
+      "id": "operator-retention-job_failure",
+      "kind": "retention.job_failure",
+      "severity": "medium",
+      "owner": "rota-audit-alpha",
+      "runbook": "docs/operators/incident-runbooks.md",
+      "mode": "threshold",
+      "threshold": 1,
+      "dedupeWindowMs": 300000,
+      "watches": [
+        "platform"
+      ],
+      "silenceableBy": [
+        "rota-audit-beta"
+      ]
+    },
+    {
+      "id": "operator-retention-overdue_deletion",
+      "kind": "retention.overdue_deletion",
+      "severity": "medium",
+      "owner": "rota-audit-beta",
+      "runbook": "docs/operators/incident-runbooks.md",
+      "mode": "threshold",
+      "threshold": 1,
+      "dedupeWindowMs": 300000,
+      "watches": [
+        "platform"
+      ],
+      "silenceableBy": [
+        "rota-audit-alpha"
+      ]
+    },
+    {
+      "id": "operator-credential-revoked_use",
+      "kind": "credential.revoked_use",
+      "severity": "critical",
+      "owner": "rota-audit-gamma",
+      "runbook": "docs/operators/incident-runbooks.md",
+      "mode": "threshold",
+      "threshold": 1,
+      "dedupeWindowMs": 300000,
+      "watches": [
+        "witness-alpha",
+        "witness-beta",
+        "witness-gamma",
+        "witness-delta",
+        "relay-alpha",
+        "gateway-beta",
+        "restoration-authority",
+        "platform"
+      ],
+      "silenceableBy": [
+        "rota-audit-alpha"
+      ]
+    },
+    {
+      "id": "operator-credential-unexpected_rotation",
+      "kind": "credential.unexpected_rotation",
+      "severity": "medium",
+      "owner": "rota-audit-alpha",
+      "runbook": "docs/operators/incident-runbooks.md",
+      "mode": "deviation",
+      "deviation": "rotation_principal",
+      "dedupeWindowMs": 300000,
+      "watches": [
+        "relay-alpha",
+        "gateway-beta",
+        "restoration-authority"
+      ],
+      "silenceableBy": [
+        "rota-audit-beta"
+      ]
+    },
+    {
+      "id": "operator-operation-unauthorized_role_request",
+      "kind": "operation.unauthorized_role_request",
+      "severity": "high",
+      "owner": "rota-audit-beta",
+      "runbook": "docs/operators/incident-runbooks.md",
+      "mode": "threshold",
+      "threshold": 1,
+      "dedupeWindowMs": 300000,
+      "watches": [
+        "witness-alpha",
+        "witness-beta",
+        "witness-gamma",
+        "witness-delta",
+        "relay-alpha",
+        "gateway-beta",
+        "restoration-authority",
+        "platform"
+      ],
+      "silenceableBy": [
+        "rota-audit-alpha"
+      ]
+    },
+    {
+      "id": "operator-privilege-unexpected_change",
+      "kind": "privilege.unexpected_change",
+      "severity": "high",
+      "owner": "rota-audit-gamma",
+      "runbook": "docs/operators/incident-runbooks.md",
+      "mode": "threshold",
+      "threshold": 1,
+      "dedupeWindowMs": 300000,
+      "watches": [
+        "platform"
+      ],
+      "silenceableBy": [
+        "rota-audit-alpha"
+      ]
+    },
+    {
+      "id": "operator-release-integrity_failure",
+      "kind": "release.integrity_failure",
+      "severity": "critical",
+      "owner": "rota-audit-alpha",
+      "runbook": "docs/operators/incident-runbooks.md",
+      "mode": "threshold",
+      "threshold": 1,
+      "dedupeWindowMs": 300000,
+      "watches": [
+        "platform"
+      ],
+      "silenceableBy": [
+        "rota-audit-beta"
+      ]
+    },
+    {
+      "id": "operator-admin-security_event",
+      "kind": "admin.security_event",
+      "severity": "low",
+      "owner": "rota-audit-beta",
+      "runbook": "docs/operators/incident-runbooks.md",
+      "mode": "threshold",
+      "threshold": 1,
+      "dedupeWindowMs": 300000,
+      "watches": [
+        "platform"
+      ],
+      "silenceableBy": [
+        "rota-audit-alpha"
+      ]
+    }
+  ]
+}

@@ -148,4 +148,7 @@ if (cmd === "monitor") {
   if (problems.length) { console.log(JSON.stringify({ ok: false, problems }, null, 2)); process.exit(3); }
   if (verdict.status !== "rejected") writeAtomic(view, next);
   console.log(JSON.stringify({ ok: true, size: next.size, root: next.root, status: verdict.status }));
+  // Exit explicitly: a monitoring pass is a one-shot command, and an open keep-alive socket would otherwise hold the
+  // process open until the runtime times it out, which gives a scheduler no exit status to act on.
+  process.exit(0);
 }
