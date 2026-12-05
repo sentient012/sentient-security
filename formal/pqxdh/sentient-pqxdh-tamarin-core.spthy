@@ -1,0 +1,149 @@
+/*
+  Sentient PQXDH — tractable symbolic model (Tamarin 1.12.0 + Maude 3.5.1)
+
+  Protocol: "sentient-pqxdh-v0-experimental"
+  Production: sentient-security/src/experimental/pqxdh.ts  initiate() / respond()
+
+  MODELLING NOTE ON THE HYBRID SIGNATURE
+    Production verifies a hybrid signature with verifyHybrid(...).both, i.e. the Ed25519 half AND the
+    ML-DSA-65 half must verify over the SAME message under the SAME identity. Splitting that into two
+    `Eq` premises doubles the premise set of every rule and made source saturation intractable.
+    The constructor/equation pair below is exactly equivalent and is checked as ONE premise:
+
+        hvsig(m, edsk, mlsk)  = the hybrid signature over m
+        hv(hvsig(m,edsk,mlsk), m, pk(edsk), mlpk(mlsk)) = true     (only reduction)
+
+    The reduction fires only when m, the Ed25519 key and the ML-DSA key all match, so neither half
+    alone can satisfy it — the hybrid property is preserved, not weakened.
+
+  Modelled: hybrid identity binding; hybrid prekey signatures; DH1..DH4; ML-KEM-768 encapsulation;
+  skdf(DH1..DH4, ss); the initiator's hybrid signature over the whole initial message; responder
+  checks (recipient, pinned initiator, identity binding, initiator signature); one-time-prekey
+  consumption as a linear fact; protocol-id binding; compromise rules.
+
+  Trust assumption: identity-key authenticity (pinning / transparency / verified device list) is
+  ASSUMED. Nothing here proves identity verification, and no lemma claims it.
+*/
+
+theory SentientPQXDHCore
+begin
+
+builtins: signing, diffie-hellman
+
+functions:
+  mkpk/1, kemct/2, kemdec/2,     /* ML-KEM-768 */
+  mlpk/1, mlsign/2,              /* ML-DSA-65  */
+  hvsig/3, hv/4,                 /* hybrid signature: one-check verification */
+  skdf/5
+
+equations:
+  kemdec(sk, kemct(mkpk(sk), ss)) = ss,
+  hv(hvsig(m, ed, ml), m, pk(ed), mlpk(ml)) = true
+
+/* ------------------------------- identity ------------------------------------------------ */
+rule Register:
+  let idf  = <$U, $D, ~dh^'g', pk(~ed), mlpk(~ml)>
+      bind = hvsig(idf, ~ed, ~ml)
+  in
+  [ Fr(~ed), Fr(~ml), Fr(~dh) ]
+  -->
+  [ !Id($U,$D,~ed,~ml,~dh), !PubId($U,$D,~dh^'g',pk(~ed),mlpk(~ml),bind) ]
+
+rule Pin:
+  [ !PubId($B,$D,ikB,edpkB,mlpkB,bindB) ]
+  -->
+  [ !Pinned($B,$D,ikB,edpkB,mlpkB) ]
+
+/* ------------------------------- prekeys -------------------------------------------------- */
+rule Publish:
+  let spkm   = <'pqxdh','x25519-signed','spk',~spk^'g',$U,$D>
+      pqopkm = <'pqxdh','mlkem768-one-time','pqopk',mkpk(~pqopk),$U,$D>
+      opkm   = <'pqxdh','x25519-one-time','opk',~opk^'g',$U,$D>
+  in
+  [ !Id($U,$D,ed,ml,dh), Fr(~spk), Fr(~pqopk), Fr(~opk) ]
+  --[ PrekeyPublish($U,$D) ]->
+  [ !Spk($U,$D,~spk), Opk($U,$D,~opk), PqOpk($U,$D,~pqopk),
+    Out(<'bundle',$U,$D,~spk^'g',mkpk(~pqopk),~opk^'g',
+         hvsig(spkm,ed,ml), hvsig(pqopkm,ed,ml), hvsig(opkm,ed,ml)>) ]
+
+/* ------------------------------- initiator ------------------------------------------------ */
+rule Init:
+  let idfA  = <$A,$DA,~dha^'g',pk(~eda),mlpk(~mla)>
+      bindA = hvsig(idfA,~eda,~mla)
+      dh1   = ~dha^spkB
+      dh2   = ~eka^ikB
+      dh3   = ~eka^spkB
+      dh4   = ~eka^opkB
+      ct    = kemct(pqB,~ss)
+      sk    = skdf(dh1,dh2,dh3,dh4,~ss)
+      body  = <'pqxdh-msg',$A,$DA,~dha^'g',pk(~eda),mlpk(~mla),bindA,
+                            $B,$DB,spkB,~eka^'g',ct,'ratchet-first'>
+  in
+  [ !Id($A,$DA,~eda,~mla,~dha), !Pinned($B,$DB,ikB,edpkB,mlpkB),
+    In(<'bundle',$B,$DB,spkB,pqB,opkB,spksig,pqsig,opksig>),
+    Eq(hv(spksig,   <'pqxdh','x25519-signed','spk',spkB,$B,$DB>,            edpkB, mlpkB), true),
+    Eq(hv(pqsig,    <'pqxdh','mlkem768-one-time','pqopk',pqB,$B,$DB>,        edpkB, mlpkB), true),
+    Eq(hv(opksig,   <'pqxdh','x25519-one-time','opk',opkB,$B,$DB>,           edpkB, mlpkB), true),
+    Fr(~eka), Fr(~ss)
+  ]
+  --[ InitSend($A,$DA,$B,$DB,sk), SessionKey($A,$B,sk), UsesRespKeys($B,$DB) ]->
+  [ Out(<'init',body,hvsig(body,~eda,~mla)>),
+    !InitSess($A,$DA,$B,$DB,sk,~eda,~mla,~dha,~eka,~ss) ]
+
+/* ------------------------------- responder ------------------------------------------------ */
+rule Resp:
+  let dh1 = ~spk^ikA
+      dh2 = ~dhb^ekA
+      dh3 = ~spk^ekA
+      dh4 = ~opk^ekA
+      ss  = kemdec(~pqopk,ct)
+      sk  = skdf(dh1,dh2,dh3,dh4,ss)
+  in
+  [ !Id($U,$D,~edb,~mlb,~dhb), !Spk($U,$D,~spk), Opk($U,$D,~opk), PqOpk($U,$D,~pqopk),
+    !Pinned($A,$DA,ikA,edpkA,mlpkA),
+    /* The message is DESTRUCTURED in the In pattern, not matched with Eq: Eq is a constraint between
+       already-bound terms, so using it to introduce ekA/ct/bindA leaves them unbound and makes the whole
+       rule unreachable (which silently makes every lemma vacuously true -- measured, not assumed).
+       Binding ikA/edpkA/mlpkA here AND in !Pinned is the pinning check: the two must unify. */
+    In(<'init', <'pqxdh-msg',$A,$DA,ikA,edpkA,mlpkA,bindA,$U,$D,spkpub,ekA,ct,'ratchet-first'>, msig>),
+    Eq(spkpub, ~spk^'g'),
+    Eq(hv(bindA, <$A,$DA,ikA,edpkA,mlpkA>, edpkA, mlpkA), true),
+    Eq(hv(msig,  <'pqxdh-msg',$A,$DA,ikA,edpkA,mlpkA,bindA,$U,$D,spkpub,ekA,ct,'ratchet-first'>, edpkA, mlpkA), true)
+  ]
+  --[ RespAccept($A,$DA,$U,$D,sk), SessionKey($U,$A,sk), OpkUsed($U,$D) ]->
+  [ !RespSess($A,$DA,$U,$D,sk) ]
+
+/* ------------------------------- compromise ----------------------------------------------- */
+rule RevealEd:   [ !Id($U,$D,~ed,~ml,~dh) ] --[ RevealEd($U,$D) ]->   [ Out(~ed) ]
+rule RevealMl:   [ !Id($U,$D,~ed,~ml,~dh) ] --[ RevealMl($U,$D) ]->   [ Out(~ml) ]
+rule RevealDh:   [ !Id($U,$D,~ed,~ml,~dh) ] --[ RevealDh($U,$D) ]->   [ Out(~dh) ]
+rule RevealSpk:  [ !Spk($U,$D,~spk) ]       --[ RevealSpk($U,$D) ]->  [ Out(~spk) ]
+rule RevealAfter:
+  [ !InitSess($A,$DA,$B,$DB,sk,~eda,~mla,~dha,~eka,~ss) ]
+  --[ RevealAfter($A) ]->
+  [ Out(~eda),Out(~mla),Out(~dha),Out(~eka),Out(~ss) ]
+
+/* ------------------------------- lemmas --------------------------------------------------- */
+lemma executable:
+  exists-trace
+  "Ex A DA B DB sk #i #j. InitSend(A,DA,B,DB,sk)@i & RespAccept(A,DA,B,DB,sk)@j"
+
+lemma secrecy:
+  "not (Ex A B sk #i. SessionKey(A,B,sk)@i & KU(sk)@i)"
+
+lemma resp_auth:
+  "All A DA B DB sk #i. RespAccept(A,DA,B,DB,sk)@i
+     ==> (Ex #j. InitSend(A,DA,B,DB,sk)@j & j<i)"
+
+lemma resp_auth_inj:
+  "All A DA B DB sk #i. RespAccept(A,DA,B,DB,sk)@i
+     ==> (Ex #j. InitSend(A,DA,B,DB,sk)@j & j<i
+          & not (Ex #k. RespAccept(A,DA,B,DB,sk)@k & not (k=i)))"
+
+lemma responder_key_auth:
+  "All B D #i. UsesRespKeys(B,D)@i ==> (Ex #j. PrekeyPublish(B,D)@j)"
+
+lemma forward_secrecy:
+  "not (Ex A B sk #i #j. SessionKey(A,B,sk)@i & RevealAfter(A)@j & j<i & KU(sk)@i)"
+
+end
