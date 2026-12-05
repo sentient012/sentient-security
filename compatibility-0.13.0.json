@@ -1,11 +1,11 @@
 {
   "schema": "sentient-compatibility-v1",
   "release": "0.13.0",
-  "generatedAt": "2026-12-05T04:17:39.519Z",
+  "generatedAt": "2026-12-05T13:06:54.704Z",
   "security": {
     "repo": "D:/Sentient/sentient-security",
     "branch": "main",
-    "commit": "c6d48227289a02ebf96dac7f30f7a4efacbe8a0e",
+    "commit": "ab30b385ec59185ef920298eba001f2f7713b6e4",
     "candidate": {
       "path": "D:/Sentient/npm-release/candidate-0.13.0-category-f/sentient012-security-0.13.0.tgz",
       "sha256": "e680ad2a4d9586c57d20360642dce8664f94b226750d8162ec42274567a01ba8",
@@ -17,14 +17,14 @@
     "app": {
       "repo": "D:/Sentient/sentient-app",
       "branch": "master",
-      "commit": "fb9ee46ee311e3bc47ea33bec42f897eaa816797",
+      "commit": "9f22ab7144c4b6a642eb7f130e21dea7ba44050c",
       "declared": "0.12.0",
       "directoryTrustMode": "pinned-log"
     },
     "website": {
       "repo": "D:/Sentient/sentient-website",
       "branch": "main",
-      "commit": "4f3f6c2815b35799b9c48b533d71b110a4e92da5",
+      "commit": "27d973e6c154bbb3def068dfe6410afdc6a1cb30",
       "declared": "0.12.0"
     }
   },
@@ -128,7 +128,7 @@
   "verificationStates": {
     "publishedBaseline": "0.12.0",
     "unreleasedCandidate": "0.13.0",
-    "stagedConsumers": "evidence-0.13.0-category-g2/receipts/staged-app-matrix.json (G2: five suites, TypeScript 0 diagnostics, invariants 10/10)",
+    "stagedConsumers": "see evidence-0.13.0-final-signal-parity-implementation/staged-swap-receipt.txt",
     "registryAdoption": "NOT STARTED (publication is a separate, authorized gate)",
     "productionDeployment": "NOT STARTED"
   }
