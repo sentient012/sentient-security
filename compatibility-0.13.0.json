@@ -1,16 +1,16 @@
 {
   "schema": "sentient-compatibility-v1",
   "release": "0.13.0",
-  "generatedAt": "2026-12-05T01:02:59.728Z",
+  "generatedAt": "2026-12-05T02:28:37.776Z",
   "security": {
     "repo": "D:/Sentient/sentient-security",
     "branch": "main",
-    "commit": "d597e0e0c17c0dd67a27f766f2c5e842f2cee40f",
+    "commit": "44d6dcf31f6fe4c40331e47c00eb41ae9adfa0f1",
     "candidate": {
-      "path": "D:/Sentient/npm-release/candidate-0.13.0-category-d3-3/sentient012-security-0.13.0.tgz",
-      "sha256": "5728739f932410b23de5da6576862aa6f5c17504ec3b90c97bcfa59a9a9ede15",
-      "sha512": "2fa3ded7b6aee2f39252498d850f12f3d3fc978f6cc2438fb5260cb0f7ed8093ae9777fdb96a13ac2273b7e83b07ecb18d2e03db80d6bb85206e4ec74c2deeae",
-      "size": 757457
+      "path": "D:/Sentient/npm-release/candidate-0.13.0-category-e/sentient012-security-0.13.0.tgz",
+      "sha256": "ec9f435c259593c00eddb7410d39b6d2dca6511e05d3f6b422f76e2fe3240014",
+      "sha512": "b5eab47b666f72d083c76239b5d29547da7f7766a89165c62052d27d1f09bf6e32ea24818518d5b57a9d67c3b5442564577b7eca78149706aae96b4d8fb2b838",
+      "size": 826291
     }
   },
   "consumers": {
@@ -24,14 +24,14 @@
     "website": {
       "repo": "D:/Sentient/sentient-website",
       "branch": "main",
-      "commit": "10265bb3aeb1987bcf14caaa372c82e6737656f3",
+      "commit": "e44432eccdee4934ba90c77d45a6101fb7bc4c0c",
       "declared": "0.12.0"
     }
   },
   "vendor": {
     "path": "supabase/functions/_vendor/security-0.13.0",
     "files": 70,
-    "manifestSha256": "6fa1bdb19d0d6e3b85ffe07a2e50df9c8748651afe6081befb717dc2262051c1",
+    "manifestSha256": "79c30fca445653bb16e6a63249d8c61fbca532bfb31932d1df30763710cc1462",
     "listed": [
       "4cac7ff0678e71403015aff90bd5835bc330daf643860b836f551c324cb2879d  business/core.d.ts",
       "0fb9d3cdcca118b33c06ed7683fa55e1d8430686f6e5c8b90f7ebd159686e733  business/core.js",
@@ -66,8 +66,8 @@
       "a09ffbe03851e7d76b64cdc773b8a7ac504063bf775de9c5c98820abb9e4bfdf  experimental/witness.js",
       "9a5f4784b09dbeb849cad62df0cee0ed6adaed948d6234ae869c79a1ef8da305  kem/index.d.ts",
       "ea355f990011a672ac3873b3f10691c92a2ecdeb053e7153aa44daf4665d8e77  kem/index.js",
-      "7d905fa339454e8c5a7fa97615b1e08e5bbc4e1a9c93c6fe3e8f5c0aee15d93e  operations/restoration.d.ts",
-      "bd3214507f4804549a73926346d37bcd9d03d63c3abad75f774b347bfaeda9d7  operations/restoration.js",
+      "647e59018e87e39c08209047d76cfb3aefb262cec072fc2cffb5679b17c7a507  operations/restoration.d.ts",
+      "4bf2f7234b4b7ed782bfc7c2509c027aaf4f5f66fed749e88d7902620a6ca7e5  operations/restoration.js",
       "2a5efbe4921ce1517f5a476839717548c766eabe3ea81b479959de3ac67d4826  operations/security-events.d.ts",
       "1252ae44af4e7c18580bef31129de6eae2c65a476f17f3ec3a4f8592668c1cdf  operations/security-events.js",
       "76e17e52c4bc2b97e9b66697009cb8196202ffbb144df78706eb7f2ecd9718ff  README.md",
