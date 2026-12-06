@@ -1,0 +1,64 @@
+(*************************************************************
+ * Category I4 - I4-MSISO-01 - MULTI-SESSION ISOLATION
+ * Ledger 12.7 item 1: "multi-session isolation lemma (currently only
+ * structurally excluded by session-id binding)".
+ *
+ * WHAT IS PROVED HERE, AND WHAT IS NOT
+ * This is NOT a claim that two sessions can never share state - no symbolic
+ * model can discover that about the production code. It is the conditional
+ * statement the ledger asked for:
+ *
+ *   GIVEN that each session's chain material is drawn independently, a complete
+ *   compromise of one session's chain key does not yield another session's
+ *   message key - in unboundedly many sessions, with the adversary holding every
+ *   ciphertext.
+ *
+ * The two gauges make the statement attributable:
+ *   pA : session A is compromised and disclosed -> MUST leak (oracle is real)
+ *   pB : session B is untouched               -> MUST stay secret
+ *
+ * CTRL (pv-i4-msiso-control.pv): a root shared by every session, which is the
+ * failure mode the per-session randomness is there to prevent. pB leaks there,
+ * so the baseline's pB verdict is attributable to per-session independence.
+ *
+ * NOT MODELLED: persistence atomicity (I7), state rollback (I7), the transition
+ * MAC, and the session-id domain separation that binds a ciphertext to the
+ * session that produced it. That binding is a construction property of the wire
+ * format; what it is FOR - no cross-session key use - is what this file tests.
+ *
+ * EXPECTED: not attacker(pA) FALSE (leaks), not attacker(pB) TRUE (secret).
+ *************************************************************)
+
+free c: channel.
+
+free pA: bitstring [private].
+free pB: bitstring [private].
+
+free l_a: bitstring.
+free l_b: bitstring.
+free l_mk: bitstring.
+
+fun h(bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+query attacker(pA).
+query attacker(pB).
+
+process
+  (* Session A: independent chain key, one message, then full state disclosure.
+     The session id is on the wire in production (it is a message header), so it is
+     public here and is NOT what the security claim rests on. *)
+  !( new ckA: bitstring;
+     new sidA: bitstring;
+     let mkA = h((ckA, sidA, l_mk)) in
+     ( out(c, sidA);
+       out(c, senc(pA, mkA));
+       out(c, ckA) ) )
+  |
+  (* Session B: independent chain key, never disclosed; only its header is. *)
+  !( new ckB: bitstring;
+     new sidB: bitstring;
+     let mkB = h((ckB, sidB, l_mk)) in
+     ( out(c, sidB);
+       out(c, senc(pB, mkB)) ) )

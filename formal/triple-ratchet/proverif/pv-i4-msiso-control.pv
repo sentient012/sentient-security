@@ -1,0 +1,43 @@
+(*************************************************************
+ * Category I4 - CTRL-I4-MSISO-01 - sensitivity control for I4-MSISO-01
+ *
+ * Identical to pv-i4-msiso.pv except that every session derives its chain key
+ * from ONE root, and session A discloses that root. This is the shared-state
+ * failure mode that per-session randomness and per-session sid binding exist to
+ * prevent, and it is the only difference between the two files.
+ *
+ * REQUIRED OUTCOME: not attacker(pB) FALSE (session B leaks). If this control
+ * also reported pB secret, the baseline's verdict would be an artefact of fresh
+ * names rather than evidence about isolation.
+ *************************************************************)
+
+free c: channel.
+
+free pA: bitstring [private].
+free pB: bitstring [private].
+
+free l_a: bitstring.
+free l_b: bitstring.
+free l_mk: bitstring.
+
+(* THE REMOVED GUARANTEE: one root for every session. *)
+free sharedRoot: bitstring [private].
+
+fun h(bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+query attacker(pA).
+query attacker(pB).
+
+process
+  !( new sidA: bitstring;
+     let mkA = h((sharedRoot, sidA, l_mk)) in
+     ( out(c, sidA);
+       out(c, senc(pA, mkA));
+       out(c, sharedRoot) ) )
+  |
+  !( new sidB: bitstring;
+     let mkB = h((sharedRoot, sidB, l_mk)) in
+     ( out(c, sidB);
+       out(c, senc(pB, mkB)) ) )

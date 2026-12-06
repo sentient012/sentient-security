@@ -1,0 +1,58 @@
+(*************************************************************
+ * Category I4 - CTRL-I4-FS-EPOCHS-08 - sensitivity control
+ *
+ * Identical to pv-i4-epochs-8.pv except that `advance()` does not overwrite the
+ * root: every epoch derives from root1 and every published "next root" IS root1.
+ * This is the root-overwrite-removal mutation from ledger 12.7 item 5.
+ *
+ * REQUIRED OUTCOME: not attacker(p1) FALSE (the epoch-1 payload leaks). If this
+ * control also reported p1 secret, depth alone would be carrying the baseline's
+ * verdict instead of the root replacement.
+ *************************************************************)
+
+free c: channel.
+
+free p1: bitstring [private].
+free p2: bitstring [private].
+free p3: bitstring [private].
+free p4: bitstring [private].
+free p5: bitstring [private].
+free p6: bitstring [private].
+free p7: bitstring [private].
+free p8: bitstring [private].
+
+free l_ck: bitstring.
+
+fun h(bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+query attacker(p1).
+query attacker(p2).
+
+process
+  new root1: bitstring;
+  let ck1 = h((root1, l_ck)) in
+  let ck2 = h((root1, l_ck)) in
+  let ck3 = h((root1, l_ck)) in
+  let ck4 = h((root1, l_ck)) in
+  let ck5 = h((root1, l_ck)) in
+  let ck6 = h((root1, l_ck)) in
+  let ck7 = h((root1, l_ck)) in
+  let ck8 = h((root1, l_ck)) in
+  ( out(c, senc(p1, ck1));
+    out(c, root1);
+    out(c, senc(p2, ck2));
+    out(c, root1);
+    out(c, senc(p3, ck3));
+    out(c, root1);
+    out(c, senc(p4, ck4));
+    out(c, root1);
+    out(c, senc(p5, ck5));
+    out(c, root1);
+    out(c, senc(p6, ck6));
+    out(c, root1);
+    out(c, senc(p7, ck7));
+    out(c, root1);
+    out(c, senc(p8, ck8));
+    out(c, root1) )

@@ -1,0 +1,86 @@
+(*************************************************************
+ * Category I4 - I4-FS-EPOCHS-08 - FORWARD SECRECY ACROSS EIGHT EPOCHS
+ * Ledger 12.7 item 6: "unbounded epoch counts via a recursive ProVerif process".
+ *
+ * MEASURED CONSTRAINT: this ProVerif build (2.05, the shipped Windows binary)
+ * rejects BOTH `let rec P(...)` and `letrec P(...)` as syntax errors, so a
+ * recursive process is not expressible here and the claim cannot be made
+ * literally unbounded. What this file provides instead is a STRAIGHT-LINE CHAIN
+ * OF EIGHT EPOCHS - deeper than the three-epoch retention window - with the same
+ * disclosure oracle at every step.
+ *
+ * The property: a message key of epoch 1 is not derivable from the state
+ * published after any later epoch has advanced, because each advance replaces the
+ * root with h(root, fresh ss) and the epoch-1 root is never published.
+ *
+ * TWO GAUGES, so the verdict is attributable:
+ *   p1 : epoch-1 payload, its root never published   -> MUST stay secret
+ *   p2 : epoch-2 payload, its root IS published next -> MUST leak
+ * If p2 did not leak, the disclosure oracle would be ineffective and p1's secrecy
+ * would prove nothing.
+ *
+ * EXPECTED: not attacker(p1) TRUE, not attacker(p2) FALSE.
+ *************************************************************)
+
+free c: channel.
+
+free p1: bitstring [private].
+free p2: bitstring [private].
+free p3: bitstring [private].
+free p4: bitstring [private].
+free p5: bitstring [private].
+free p6: bitstring [private].
+free p7: bitstring [private].
+free p8: bitstring [private].
+
+free l_ck: bitstring.
+
+fun h(bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+query attacker(p1).
+query attacker(p2).
+
+process
+  new root1: bitstring;
+  new ss1: bitstring;
+  new ss2: bitstring;
+  new ss3: bitstring;
+  new ss4: bitstring;
+  new ss5: bitstring;
+  new ss6: bitstring;
+  new ss7: bitstring;
+  new ss8: bitstring;
+  let ck1 = h((root1, l_ck)) in
+  let root2 = h((root1, ss1)) in
+  let ck2 = h((root2, l_ck)) in
+  let root3 = h((root2, ss2)) in
+  let ck3 = h((root3, l_ck)) in
+  let root4 = h((root3, ss3)) in
+  let ck4 = h((root4, l_ck)) in
+  let root5 = h((root4, ss4)) in
+  let ck5 = h((root5, l_ck)) in
+  let root6 = h((root5, ss5)) in
+  let ck6 = h((root6, l_ck)) in
+  let root7 = h((root6, ss6)) in
+  let ck7 = h((root7, l_ck)) in
+  let root8 = h((root7, ss7)) in
+  let ck8 = h((root8, l_ck)) in
+  let root9 = h((root8, ss8)) in
+  ( out(c, senc(p1, ck1));
+    out(c, root2);
+    out(c, senc(p2, ck2));
+    out(c, root3);
+    out(c, senc(p3, ck3));
+    out(c, root4);
+    out(c, senc(p4, ck4));
+    out(c, root5);
+    out(c, senc(p5, ck5));
+    out(c, root6);
+    out(c, senc(p6, ck6));
+    out(c, root7);
+    out(c, senc(p7, ck7));
+    out(c, root8);
+    out(c, senc(p8, ck8));
+    out(c, root9) )
