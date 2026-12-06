@@ -28,6 +28,15 @@ OVERRIDES = {
                       "P2-ec": "false-expected-control", "P2-pq": "false-expected-control"},
     "both-break-ot": {"P1-ec": "false-expected-control", "P1-pq": "false-expected-control",
                       "P2-ec": "false-expected-control", "P2-pq": "false-expected-control"},
+    # amendment 2: with BOTH signature families broken the prekey signatures are forgeable (control)
+    "bb-focus-ot-p6": {"P6-spk": "false-expected-control", "P6-opk": "false-expected-control"},
+    "bb-focus-lr-p6": {"P6-spk": "false-expected-control", "P6-pqspk": "false-expected-control"},
+    "bb-authcore-p6": {"P6-spk": "false-expected-control", "P6-pqspk": "false-expected-control",
+                       "P6-opk": "false-expected-control"},
+    "bb-authcore-p3t": {"P3-t": "false-expected-control"},
+    "bb-authcore-p6b": {"P6-opk1": "false-expected-control", "P6-pqopk": "false-expected-control"},
+    "fscore-ot-bothrev": {"P8-ot-init-ec": "false-expected-control", "P8-ot-init-pq": "false-expected-control"},
+    "bb-authcore-p6s": {"P6-spk": "false-expected-control", "P6-pqspk": "false-expected-control"},
 }
 
 

@@ -140,6 +140,159 @@
      "  event InitSend(LR, A, DA, B, DB, skEc, skPq, ad, spkB, body);\n  out(c, PROTO);\n"
     ]
    ]
+  },
+  {
+   "id": "pvM7b-opk-not-consumed-focus",
+   "base": "generated/focus-ot-p4inj.pv",
+   "target": "P4-id-inj",
+   "purpose": "negative",
+   "removes": "respond(): delete store.opks[m.opkId] - the responder instance owning one OPK is replicated (same edit as pvM7, applied to the focused P4-id-inj baseline, amendment 2)",
+   "edits": [
+    [
+     "        Respond(U, D, spk, spkId, opk, opkId, pqopk, pqopkId) )",
+     "        ! Respond(U, D, spk, spkId, opk, opkId, pqopk, pqopkId) )"
+    ]
+   ],
+   "status": "NOT RUN - its base (a whole-template focus-* model) has no established baseline; superseded by the authcore mutants below"
+  },
+  {
+   "id": "pvM8-no-spk-signature",
+   "base": "generated/focus-lr-p6.pv",
+   "target": "P6-spk",
+   "purpose": "negative",
+   "removes": "initiate(): verifyPrekey(b.identity, b.spk, 'x25519-signed')",
+   "edits": [
+    [
+     "  if hverify(CTX_PK, (PROTO, K_SPK, spkId, spkB, B, DB), spkSig, edB, mlB) then  (* spk_signature *)\n",
+     ""
+    ]
+   ],
+   "status": "NOT RUN - its base (a whole-template focus-* model) has no established baseline; superseded by the authcore mutants below"
+  },
+  {
+   "id": "pvM8b-no-opk-signature",
+   "base": "generated/focus-ot-p6.pv",
+   "target": "P6-opk",
+   "purpose": "negative",
+   "removes": "initiate(): verifyPrekey(b.identity, b.opk, 'x25519-one-time')",
+   "edits": [
+    [
+     "  if hverify(CTX_PK, (PROTO, K_OPK, opkId, opkB, B, DB), opkSig, edB, mlB) then  (* opk_signature *)\n",
+     ""
+    ]
+   ],
+   "status": "NOT RUN - its base (a whole-template focus-* model) has no established baseline; superseded by the authcore mutants below"
+  },
+  {
+   "id": "pvM8c-no-pqspk-signature-p6",
+   "base": "generated/focus-lr-p6.pv",
+   "target": "P6-pqspk",
+   "purpose": "negative",
+   "removes": "initiate(): verifyPrekey(b.identity, b.pqspk, 'mlkem768-signed')",
+   "edits": [
+    [
+     "  if hverify(CTX_PK, (PROTO, K_PQSPK, pqspkId, pqspkB, B, DB), pqspkSig, edB, mlB) then (* pqspk_signature *)\n",
+     ""
+    ]
+   ],
+   "status": "NOT RUN - its base (a whole-template focus-* model) has no established baseline; superseded by the authcore mutants below"
+  },
+  {
+   "id": "pvM9-no-initiator-signature-p3t",
+   "base": "generated/focus-lr-p3t.pv",
+   "target": "P3-t",
+   "purpose": "negative",
+   "removes": "respond(): verifyHybrid(INIT_CONTEXT, unsigned, signature, m.initiator).both (focused model: no first-message decryption, so the DH1 implicit authenticator that masked pvM1 is absent)",
+   "edits": [
+    [
+     "  if hverify(CTX_INIT, body, sig, edA, mlA) then\n",
+     ""
+    ]
+   ],
+   "status": "NOT RUN - its base (a whole-template focus-* model) has no established baseline; superseded by the authcore mutants below"
+  },
+  {
+   "id": "pvM10-opk-pqopk-not-deleted",
+   "base": "generated/fs-focus-ot-init.pv",
+   "target": "P8-ot-init-ec",
+   "purpose": "negative",
+   "removes": "respond(): delete store.opks[id] / store.pqopks[id] - both one-time prekey secrets survive and are revealed with the retained keys in phase 1",
+   "edits": [
+    [
+     "        0 )\n",
+     "        phase 1; out(c, (opk, pqopk)) )\n"
+    ]
+   ],
+   "status": "NOT RUN - its base (a whole-template focus-* model) has no established baseline; superseded by the authcore mutants below"
+  },
+  {
+   "id": "pvM7c-opk-not-consumed-authcore",
+   "base": "focused/generated/authcore-p4inj2.pv",
+   "target": "P4-id-inj",
+   "purpose": "negative",
+   "removes": "respond(): delete store.opks[m.opkId] - the responder instance owning one OPK is replicated (pvM7's edit, on the established P4-id-inj baseline)",
+   "edits": [
+    [
+     "        RespondOT(U, D, spk, opk, pqopk) )",
+     "        ! RespondOT(U, D, spk, opk, pqopk) )"
+    ]
+   ]
+  },
+  {
+   "id": "pvC3-extra-public-output-p4inj",
+   "base": "focused/generated/authcore-p4inj2.pv",
+   "target": "P4-id-inj",
+   "purpose": "non-sensitivity",
+   "removes": "nothing: the device additionally publishes a public constant (control: must stay true)",
+   "edits": [
+    [
+     "        event OpkPub(U, D, pub(opk));\n",
+     "        event OpkPub(U, D, pub(opk));\n        out(c, K_OPK);\n"
+    ]
+   ]
+  },
+  {
+   "id": "pvM8d-no-opk-signature-authcore",
+   "base": "focused/generated/prior2/authcore-p6b.pv",
+   "target": "P6-opk1",
+   "purpose": "negative",
+   "removes": "initiate(): verifyPrekey(b.identity, b.opk, 'x25519-one-time')",
+   "edits": [
+    [
+     "    if hverify(CTX_PK, (PROTO, K_OPK, opkId, opkB, B, DB), opkSig, edB, mlB) then     (* opk_signature *)\n",
+     ""
+    ]
+   ]
+  },
+  {
+   "id": "pvM8e-no-pqopk-signature-authcore",
+   "base": "focused/generated/prior2/authcore-p6b.pv",
+   "target": "P6-pqopk",
+   "purpose": "negative",
+   "removes": "initiate(): verifyPrekey(b.identity, b.pqopk, 'mlkem768-one-time')",
+   "edits": [
+    [
+     "    if hverify(CTX_PK, (PROTO, K_PQOPK, pqopkId, pqopkB, B, DB), pqopkSig, edB, mlB) then (* pqopk_signature *)\n",
+     ""
+    ]
+   ]
+  },
+  {
+   "id": "pvM8f-no-spk-signature-authcore",
+   "base": "focused/generated/prior1/authcore-p6.pv",
+   "target": "P6-spk",
+   "purpose": "negative",
+   "removes": "initiate(): verifyPrekey(b.identity, b.spk, 'x25519-signed') - on BOTH branches (the exact model that proved P6-spk)",
+   "edits": [
+    [
+     "    let pqopkId = kid(pqopkB) in\n    if hverify(CTX_PK, (PROTO, K_SPK, spkId, spkB, B, DB), spkSig, edB, mlB) then     (* spk_signature *)\n",
+     "    let pqopkId = kid(pqopkB) in\n"
+    ],
+    [
+     "    let pqspkId = kid(pqspkB) in\n    if hverify(CTX_PK, (PROTO, K_SPK, spkId, spkB, B, DB), spkSig, edB, mlB) then     (* spk_signature *)\n",
+     "    let pqspkId = kid(pqspkB) in\n"
+    ]
+   ]
   }
  ]
 }

@@ -1,0 +1,344 @@
+(* =============================================================================
+   Sentient PQXDH ("sentient-pqxdh-v0-experimental") — whole-protocol ProVerif model
+   Category I3, Claude Code completion session, 2026-12-05.
+
+   Production source of truth: sentient-security/src/experimental/pqxdh.ts
+     initiate()  : lines ~369-420     respond() : lines ~428-493
+     deriveSk()  : HKDF-SHA256(0^32, 0xFF^32 || DH1||DH2||DH3[||DH4] || ss, KDF_INFO, 64) -> skEc || skPq
+     sessionAd() : canonical {v, initiator:strip(5 fields), responder:strip(5 fields)}
+
+   This file is a TEMPLATE. `gen.py` expands the conditional IF/ENDIF comment blocks into one concrete
+   model per scenario (base, fs, classical-break, pq-break, both-break). Every scenario shares the
+   protocol processes byte-for-byte; scenarios only ADD adversary capability.
+
+   Input language: typed ProVerif (.pv, default parser).
+
+   ABSTRACTIONS (each one stated; see the I3 specification §11 for what each could conceal)
+   * X25519            : equational DH  dh(pub(x),y) = dh(pub(y),x)  (one-level; see the X25519 block)
+   * Ed25519, ML-DSA-65: ideal signatures; verification is a destructor that only succeeds on a
+                         genuine signature under the matching public key.
+   * Hybrid signature  : PAIR (Ed25519 sig, ML-DSA sig) over (context, fields); BOTH must verify
+                         (production verifyHybrid(...).both).
+   * ML-KEM-768        : ideal KEM  kemdec(k, kemct(kempk(k), ss)) = ss ; ss is fresh per encapsulation.
+                         Implicit rejection is abstracted as failure.
+   * HKDF              : two uninterpreted functions kdf4 (OPK branch) / kdf3 (last-resort branch),
+                         projections skEcOf / skPqOf. The 0xFF^32 prefix, zero salt and KDF_INFO are
+                         constants and therefore not represented.
+   * Canonical JSON    : tuples (parser/serialisation confusion is covered by correspondence tests).
+   * First ratchet msg : AEAD under kfirst(skEc, skPq) with the session AD; the ratchet internals are I4.
+   * Prekey ids        : fresh names, signed with the prekey, carried in the initial message.
+   * Identity keys     : private functions of (user, device). Identity-key authenticity (key
+                         transparency / verified device list / pinning) is modelled by letting each party's
+                         expectation for (U,D) be EITHER the genuine keys OR adversary-chosen keys (a
+                         transparency failure or an adversary-run device); the latter emits Dishonest(U,D),
+                         and every guarantee is stated relative to "no Dishonest/compromise event for the
+                         party whose authenticity it depends on".
+   * REDUNDANT CHECKS (flag full_checks): the initiator's identity-binding and capabilities checks, the
+     OT-branch PQSPK signature check, and the responder's identity-binding check are compiled in only
+     when full_checks is set. Each is implied by pinning of all five identity fields plus the hybrid
+     signatures that remain. Removing a check can only ADD traces, so every property proved WITHOUT
+     them holds a fortiori for the code, which performs them. Non-vacuity is unaffected (honest runs
+     pass every check).
+   ============================================================================= *)
+
+free c: channel.
+
+type user.
+type device.
+type exponent.
+type G.
+type skey.
+type pkey.
+type mlsk.
+type mlpub.
+type ksk.
+type kpk.
+type key.
+
+(* ---- protocol constants (string labels in production) ---- *)
+const PROTO: bitstring.          (* "sentient-pqxdh-v0-experimental" *)
+const CTX_ID: bitstring.         (* ".../identity-binding" *)
+const CTX_PK: bitstring.         (* ".../prekey" *)
+const CTX_CAP: bitstring.        (* ".../capabilities" *)
+const CTX_INIT: bitstring.       (* ".../initial-message" *)
+const K_SPK: bitstring.          (* "x25519-signed" *)
+const K_PQSPK: bitstring.        (* "mlkem768-signed" *)
+const K_OPK: bitstring.          (* "x25519-one-time" *)
+const K_PQOPK: bitstring.        (* "mlkem768-one-time" *)
+const NO_OPK: bitstring.         (* opkId absent (last-resort path) *)
+const OT: bitstring.             (* branch tag: one-time prekeys present *)
+const LR: bitstring.             (* branch tag: last-resort (signed prekeys only) *)
+
+(* ---- X25519 ----
+   pub(x) is the public key x*G; dh(P, y) is the shared secret y*P. The equation is ProVerif's DH idiom
+   restricted to one level: shared secrets have their own type S and are never used as a base, exactly
+   as in production (a DH output only ever enters HKDF). The unrestricted generator form
+   dh(dh(g,x),y) = dh(dh(g,y),x) was measured NOT to saturate on this protocol (see RESULTS.md). *)
+type S.
+fun pub(exponent): G.
+fun dh(G, exponent): S.
+equation forall x: exponent, y: exponent; dh(pub(x), y) = dh(pub(y), x).
+
+(* ---- prekey ids ----
+   Production ids are random strings chosen by the owner and signed with the key. They are modelled as an
+   injective public function of the key they name, so an id cannot name two keys (production: ids are keys
+   of a map in the owner's store). This removes id/key mixing from the search; it is an abstraction. *)
+fun xid(G): bitstring [data].
+fun kid(kpk): bitstring [data].
+
+(* ---- Ed25519 ---- *)
+fun edpk(skey): pkey.
+fun edsign(bitstring, skey): bitstring.
+reduc forall m: bitstring, k: skey; edver(edsign(m, k), m, edpk(k)) = true.
+
+(* ---- ML-DSA-65 ---- *)
+fun mlpk(mlsk): mlpub.
+fun mlsign(bitstring, mlsk): bitstring.
+reduc forall m: bitstring, k: mlsk; mlver(mlsign(m, k), m, mlpk(k)) = true.
+
+(* ---- hybrid signature = both halves ---- *)
+fun hs(bitstring, bitstring): bitstring [data].
+letfun hsign(ctx: bitstring, m: bitstring, e: skey, l: mlsk) =
+  hs(edsign((ctx, m), e), mlsign((ctx, m), l)).
+(* hybrid verification is ONE destructor: it succeeds only on an Ed25519 half AND an ML-DSA-65 half that
+   are both genuine signatures over the same (context, fields) under the expected key pair. *)
+reduc forall m: bitstring, e: skey, l: mlsk;
+  hver(hs(edsign(m, e), mlsign(m, l)), m, edpk(e), mlpk(l)) = true.
+letfun hverify(ctx: bitstring, m: bitstring, s: bitstring, e: pkey, l: mlpub) =
+  hver(s, (ctx, m), e, l).
+
+(* ---- ML-KEM-768 ---- *)
+fun kempk(ksk): kpk.
+fun kemct(kpk, bitstring): bitstring.
+reduc forall k: ksk, s: bitstring; kemdec(k, kemct(kempk(k), s)) = s.
+
+(* ---- HKDF and the 64-byte split ---- *)
+fun kdf4(S, S, S, S, bitstring): bitstring.
+fun kdf3(S, S, S, bitstring): bitstring.
+fun skEcOf(bitstring): key.
+fun skPqOf(bitstring): key.
+
+(* ---- first ratchet message (abstract AEAD; ratchet internals are I4) ---- *)
+fun kfirst(key, key): key.
+fun aenc(key, bitstring, bitstring): bitstring.
+reduc forall k: key, ad: bitstring, m: bitstring; adec(k, ad, aenc(k, ad, m)) = m.
+
+(* ---- long-term device identity (private: only the device and explicit compromise reveal it) ---- *)
+fun ikOf(user, device): exponent [private].
+fun edskOf(user, device): skey [private].
+fun mlskOf(user, device): mlsk [private].
+
+
+
+(* ---- events ---- *)
+event Dishonest(user, device).
+event CompromiseLT(user, device).
+event SpkPublish(user, device, bitstring, G).
+(* InitSend(branch, A, DA, B, DB, skEc, skPq, ad, ratchetPub, transcript) *)
+event InitSend(bitstring, user, device, user, device, key, key, bitstring, G, bitstring).
+event RespAccept(bitstring, user, device, user, device, key, key, bitstring, G, bitstring).
+event OpkUsed(user, device, bitstring).
+event Enrolled(bitstring, user, device, user, device, key, key).
+(* light-weight companions emitted at the same points (used only by the *_light queries) *)
+event InitId(bitstring, user, device, user, device, G).
+event RespId(bitstring, user, device, user, device, G).
+event InitT(bitstring, user, device, user, device, bitstring).
+event RespT(bitstring, user, device, user, device, bitstring).
+event EnrolledId(bitstring, user, device, user, device, G).
+(* FOCUSED-MODEL events (Category I3 amendment 2, 2026-12-06). Emitted at the same program points as the light
+   events; they only ADD observation points, so the protocol behaviour is unchanged.
+   InitIdO/RespIdO carry the one-time prekey public key o = OPK_B of the session: o is a fresh name of the ONE
+   responder instance that owns that OPK, which is what makes injectivity checkable.
+   InitPk/InitPqspk/InitOpk record the prekeys the initiator ACCEPTED (after signature verification);
+   SpkPublish/PqspkPublish/OpkPublish record the prekeys an honest device generated and signed.
+   InitKey/RespKey carry the derived skEc / skPq for the forward-secrecy queries. *)
+event InitIdO(bitstring, user, device, user, device, G, G).
+event RespIdO(bitstring, user, device, user, device, G, G).
+event InitPk(bitstring, user, device, user, device, G).
+event InitPqspk(user, device, user, device, kpk).
+event InitOpk(user, device, user, device, G, kpk).
+event PqspkPublish(user, device, kpk).
+event OpkPublish(user, device, G, kpk).
+event InitKey(bitstring, user, device, key, key).
+event RespKey(bitstring, user, device, key, key).
+
+(* ============================== queries =====================================
+   ALL queries form ONE query group (one declaration, `;`-separated) so ProVerif saturates once per model.
+   The group ends with a trivially-true sentinel so that conditional blocks can each end with `;`. *)
+query br: bitstring, br2: bitstring, a: user, da: device, b: user, db: device, a2: user, da2: device,
+      b2: user, db2: device, e: key, p: key, p2: key, ad: bitstring, ad2: bitstring, r: G, r2: G,
+      q: kpk,
+      t: bitstring, t2: bitstring, i: bitstring, x: G;
+
+(* ---------- non-vacuity: legitimate execution witnesses (EXPECTED: false, with a trace) ----------
+   Each witness has the form "the event happens only if some involved party is dishonest/compromised".
+   A FALSE result with a reconstructed trace is a concrete execution in which the event happens
+   between HONEST, UNCOMPROMISED parties - i.e. legitimate execution of the whole modelled protocol. *)
+
+
+(* ---------- security properties (EXPECTED: true unless the scenario says otherwise) ---------- *)
+
+
+
+
+
+
+(* W-I  legitimate initiator execution towards an honest, uncompromised responder device (non-vacuity of every
+   initiator-premise query in this model). EXPECTED false with a trace. *)
+  (*@Q W-I expect=false *)
+  event(InitId(br, a, da, b, db, x)) ==>
+    event(Dishonest(a, da)) || event(Dishonest(b, db)) || event(CompromiseLT(a, da)) || event(CompromiseLT(b, db));
+(* W-P6  the initiator accepts a signed prekey that an honest device really published (matched premise of P6). *)
+  (*@Q W-P6 expect=false *)
+  event(InitPk(br, a, da, b, db, r)) && event(SpkPublish(b, db, PROTO, r)) ==>
+    event(Dishonest(a, da)) || event(Dishonest(b, db)) || event(CompromiseLT(a, da)) || event(CompromiseLT(b, db));
+(* P6  signed-prekey authenticity for the initiator: a signed prekey A accepted for (B,DB) was generated and signed by
+   B's device DB itself, unless (B,DB)'s identity resolution failed or (B,DB)'s long-term keys were compromised. *)
+  (*@Q P6-spk expect=true *)
+  event(InitPk(br, a, da, b, db, r)) ==>
+    event(SpkPublish(b, db, PROTO, r)) || event(Dishonest(b, db)) || event(CompromiseLT(b, db));
+  (*@Q P6-opk expect=true *)
+  event(InitOpk(a, da, b, db, r, q)) ==>
+    event(OpkPublish(b, db, r, q)) || event(Dishonest(b, db)) || event(CompromiseLT(b, db));
+  (*@Q SENTINEL expect=true *)
+  (* sentinel *) event(Dishonest(a, da)) ==> event(Dishonest(a, da)).
+
+(* ============================== processes =================================== *)
+
+(* Expected-identity resolution ("pinning").  For (B,DB) the caller's expectation is EITHER the genuine
+   identity of that device, OR — if key transparency / the verified device list / first-seen policy
+   accepted an adversarial key — arbitrary adversary-chosen keys, in which case Dishonest(B,DB) is
+   emitted first. *)
+
+(* Initiator core: initiate() after expectedResponder is fixed. *)
+let InitCore(A: user, DA: device, B: user, DB: device, ikB: G, edB: pkey, mlB: mlpub,
+             ek: exponent, ss: bitstring, m1: bitstring) =
+  (* Without full_checks the OT initiator never reads bindB, capSig, pqspkB, pqspkSig: they are not
+     input at all (an unused input variable changes no behaviour; removing it only shrinks the search). *)
+  in(c, (=PROTO, spkB: G, spkSig: bitstring,
+         opkB: G, opkSig: bitstring,
+         pqopkB: kpk, pqopkSig: bitstring));
+  let spkId = xid(spkB) in
+  let opkId = xid(opkB) in
+  let pqopkId = kid(pqopkB) in
+  if hverify(CTX_PK, (PROTO, K_SPK, spkId, spkB, B, DB), spkSig, edB, mlB) then  (* spk_signature *)
+  if hverify(CTX_PK, (PROTO, K_OPK, opkId, opkB, B, DB), opkSig, edB, mlB) then  (* opk_signature *)
+  if hverify(CTX_PK, (PROTO, K_PQOPK, pqopkId, pqopkB, B, DB), pqopkSig, edB, mlB) then (* pqopk_signature *)
+  let ikA = ikOf(A, DA) in
+  let dh1 = dh(spkB, ikA) in
+  let dh2 = dh(ikB, ek) in
+  let dh3 = dh(spkB, ek) in
+  let dh4 = dh(opkB, ek) in
+  let ct = kemct(pqopkB, ss) in
+  let k = kdf4(dh1, dh2, dh3, dh4, ss) in
+  let skEc = skEcOf(k) in
+  let skPq = skPqOf(k) in
+  let idA = (A, DA, pub(ikA), edpk(edskOf(A, DA)), mlpk(mlskOf(A, DA))) in
+  let bindA = hsign(CTX_ID, idA, edskOf(A, DA), mlskOf(A, DA)) in
+  let ad = (PROTO, idA, (B, DB, ikB, edB, mlB)) in                       (* sessionAd(me, b.identity) *)
+  let first = aenc(kfirst(skEc, skPq), ad, m1) in
+  let body = (PROTO, (idA, bindA), (B, DB, ikB), pub(ek), spkId, opkId, pqopkId, K_PQOPK, ct, first) in
+  event InitSend(OT, A, DA, B, DB, skEc, skPq, ad, spkB, body);
+  event InitId(OT, A, DA, B, DB, pub(ek));
+  event InitT(OT, A, DA, B, DB, body);
+  event InitIdO(OT, A, DA, B, DB, pub(ek), opkB);
+  event InitPk(OT, A, DA, B, DB, spkB);
+  event InitOpk(A, DA, B, DB, opkB, pqopkB);
+  event InitKey(OT, B, DB, skEc, skPq);
+  out(c, (body, hsign(CTX_INIT, body, edskOf(A, DA), mlskOf(A, DA)))).
+
+(* Fresh values are drawn BEFORE any input, so ProVerif indexes them by session only (drawing them after
+   the inputs, as the code does, is equivalent but made saturation diverge — see RESULTS.md). *)
+let Initiator(A: user, DA: device) =
+  new ek: exponent; new ss: bitstring; new m1: bitstring;
+  in(c, (B: user, DB: device, genuine: bool));
+  if genuine then
+    InitCore(A, DA, B, DB, pub(ikOf(B, DB)), edpk(edskOf(B, DB)), mlpk(mlskOf(B, DB)), ek, ss, m1)
+  else
+    ( in(c, (ikB: G, edB: pkey, mlB: mlpub)); event Dishonest(B, DB); InitCore(A, DA, B, DB, ikB, edB, mlB, ek, ss, m1) ).
+
+(* Responder core: respond() steps 4-12, after the message's initiator was matched to the expected one. *)
+let RespCore(U: user, D: device, spk: exponent, spkId: bitstring, opk: exponent, opkId: bitstring,
+             pqopk: ksk, pqopkId: bitstring,
+             ver: bitstring, idA: bitstring, A: user, DA: device, ikA: G, edA: pkey, mlA: mlpub, bindA: bitstring,
+             ekA: G, ct: bitstring, first: bitstring, sig: bitstring) =
+  let ikU = pub(ikOf(U, D)) in
+  let body = (ver, (idA, bindA), (U, D, ikU), ekA, spkId, opkId, pqopkId, K_PQOPK, ct, first) in
+  if hverify(CTX_INIT, body, sig, edA, mlA) then                         (* initiator_signature *)
+  let dh1 = dh(ikA, spk) in
+  let dh2 = dh(ekA, ikOf(U, D)) in
+  let dh3 = dh(ekA, spk) in
+  let dh4 = dh(ekA, opk) in
+  let ss = kemdec(pqopk, ct) in
+  let k = kdf4(dh1, dh2, dh3, dh4, ss) in
+  let skEc = skEcOf(k) in
+  let skPq = skPqOf(k) in
+  let ad = (PROTO, idA, (U, D, ikU, edpk(edskOf(U, D)), mlpk(mlskOf(U, D)))) in  (* sessionAd(m.initiator, me) *)
+  let m1 = adec(kfirst(skEc, skPq), ad, first) in                         (* first message decrypts *)
+  event OpkUsed(U, D, opkId);
+  event RespAccept(OT, A, DA, U, D, skEc, skPq, ad, pub(spk), body);
+  event RespId(OT, A, DA, U, D, ekA);
+  event RespT(OT, A, DA, U, D, body);
+  event Enrolled(OT, A, DA, U, D, skEc, skPq);
+  event EnrolledId(OT, A, DA, U, D, ekA);
+  event RespIdO(OT, A, DA, U, D, ekA, pub(opk));
+  event RespKey(OT, A, DA, skEc, skPq);
+  0.
+
+let Respond(U: user, D: device, spk: exponent, spkId: bitstring, opk: exponent, opkId: bitstring,
+            pqopk: ksk, pqopkId: bitstring) =
+  let ikU = pub(ikOf(U, D)) in
+  in(c, ((ver: bitstring, (idA: bitstring, bindA: bitstring), (=U, =D, =ikU), ekA: G, =spkId, =opkId, =pqopkId,
+          =K_PQOPK, ct: bitstring, first: bitstring), sig: bitstring));
+  if ver = PROTO then                                                    (* message_version *)
+  let (A: user, DA: device, ikA: G, edA: pkey, mlA: mlpub) = idA in
+  if ikA = pub(ikOf(A, DA)) && edA = edpk(edskOf(A, DA)) && mlA = mlpk(mlskOf(A, DA)) then
+    RespCore(U, D, spk, spkId, opk, opkId, pqopk, pqopkId, ver, idA, A, DA, ikA, edA, mlA, bindA, ekA, ct, first, sig)
+  else
+    ( event Dishonest(A, DA);                                             (* expectedInitiator is adversarial *)
+      RespCore(U, D, spk, spkId, opk, opkId, pqopk, pqopkId, ver, idA, A, DA, ikA, edA, mlA, bindA, ekA, ct, first, sig) ).
+
+(* An honest device: one signed-prekey generation per Device instance (unboundedly many instances =
+   rotation). OT model: unboundedly many one-time prekeys, each consumed by EXACTLY ONE responder
+   instance (the model of `delete store.opks[id]`). LR model: unboundedly many acceptances against the
+   signed prekeys (the seenInitial replay cache is NOT modelled here; see stateful/). *)
+let Device(U: user, D: device) =
+  let ed = edskOf(U, D) in
+  let ml = mlskOf(U, D) in
+  let idU = (U, D, pub(ikOf(U, D)), edpk(ed), mlpk(ml)) in
+  let bindU = hsign(CTX_ID, idU, ed, ml) in
+  let capSig = hsign(CTX_CAP, (PROTO, U, D), ed, ml) in
+  new spk: exponent; new pqspk: ksk;
+  let spkId = xid(pub(spk)) in
+  let pqspkId = kid(kempk(pqspk)) in
+  let spkSig = hsign(CTX_PK, (PROTO, K_SPK, spkId, pub(spk), U, D), ed, ml) in
+  let pqspkSig = hsign(CTX_PK, (PROTO, K_PQSPK, pqspkId, kempk(pqspk), U, D), ed, ml) in
+  event SpkPublish(U, D, PROTO, pub(spk));
+  event PqspkPublish(U, D, kempk(pqspk));
+  out(c, (PROTO, bindU, capSig, pub(spk), spkSig, kempk(pqspk), pqspkSig));
+  (
+    ( ! new opk: exponent; new pqopk: ksk;
+        let opkId = xid(pub(opk)) in
+        let pqopkId = kid(kempk(pqopk)) in
+        event OpkPublish(U, D, pub(opk), kempk(pqopk));
+        (* the bundle as the reduced initiator reads it; identity binding, capabilities and the PQSPK part
+           were already published by this Device instance above, so the attacker's knowledge is unchanged *)
+        out(c, (PROTO, pub(spk), spkSig,
+                pub(opk), hsign(CTX_PK, (PROTO, K_OPK, opkId, pub(opk), U, D), ed, ml),
+                kempk(pqopk), hsign(CTX_PK, (PROTO, K_PQOPK, pqopkId, kempk(pqopk), U, D), ed, ml)));
+        (* FOCUSED (no_responder): Respond never outputs anything, so for properties whose premise is an INITIATOR
+           event and whose conclusion is an initiator/publication event or attacker knowledge, deleting it changes
+           neither the attacker's knowledge nor any premise/conclusion event: an exact reduction for those queries. *)
+        0 )
+  ).
+
+(* Long-term key compromise of any device at any time in phase 0 (KCI and partner compromise). *)
+let CompromiseDevice =
+  ! in(c, (U: user, D: device));
+  event CompromiseLT(U, D);
+  out(c, (ikOf(U, D), edskOf(U, D), mlskOf(U, D))).
+
+
+process
+  ( ! in(c, (U: user, D: device)); ( ( ! Device(U, D) ) | ( ! Initiator(U, D) ) ) )
+  | CompromiseDevice

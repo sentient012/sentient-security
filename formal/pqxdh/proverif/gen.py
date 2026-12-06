@@ -44,10 +44,30 @@ SCENARIOS = {
     # superseded single-group forms (did not saturate in 40 min); kept generable for the record
     "base-ot":            {"dishonest_ids", "lt_compromise", "ot", "reduced_ot_input", "secrecy_queries", "auth_queries", "inj_queries"},
     "base-lr":            {"dishonest_ids", "lt_compromise", "lr", "secrecy_queries", "auth_queries"},
+    # ---- amendment 2 (2026-12-06): FOCUSED models, one property family per run ----
+    # resp_nokdf  : responder key derivation / AEAD check removed (only ever rejects) - responder-premise auth only
+    # no_responder: responder deleted (it never outputs)                              - initiator-premise queries only
+    "focus-ot-p4inj":     {"dishonest_ids", "lt_compromise", "ot", "reduced_ot_input", "focus", "resp_nokdf", "q_witness_resp", "q_p4inj"},
+    "focus-ot-p4o":       {"dishonest_ids", "lt_compromise", "ot", "reduced_ot_input", "focus", "resp_nokdf", "q_witness_resp", "q_p4o"},
+    "focus-ot-p3t":       {"dishonest_ids", "lt_compromise", "ot", "reduced_ot_input", "focus", "resp_nokdf", "q_witness_resp", "q_p3t"},
+    "focus-lr-p3t":       {"dishonest_ids", "lt_compromise", "lr", "focus", "resp_nokdf", "q_witness_resp", "q_p3t"},
+    "focus-ot-p6":        {"dishonest_ids", "lt_compromise", "ot", "reduced_ot_input", "focus", "no_responder", "q_witness_init", "q_witness_p6", "q_p6"},
+    "focus-lr-p6":        {"dishonest_ids", "lt_compromise", "lr", "focus", "no_responder", "q_witness_init", "q_witness_p6", "q_p6"},
+    "cb-focus-ot-p6":     {"dishonest_ids", "lt_compromise", "ot", "reduced_ot_input", "classical_break", "focus", "no_responder", "q_witness_init", "q_witness_p6", "q_p6"},
+    "pqb-focus-ot-p6":    {"dishonest_ids", "lt_compromise", "ot", "reduced_ot_input", "pq_break", "focus", "no_responder", "q_witness_init", "q_witness_p6", "q_p6"},
+    "bb-focus-ot-p6":     {"dishonest_ids", "lt_compromise", "ot", "reduced_ot_input", "classical_break", "pq_break", "focus", "no_responder", "q_witness_init", "q_witness_p6", "q_p6"},
+    "cb-focus-lr-p6":     {"dishonest_ids", "lt_compromise", "lr", "classical_break", "focus", "no_responder", "q_witness_init", "q_witness_p6", "q_p6"},
+    "pqb-focus-lr-p6":    {"dishonest_ids", "lt_compromise", "lr", "pq_break", "focus", "no_responder", "q_witness_init", "q_witness_p6", "q_p6"},
+    "bb-focus-lr-p6":     {"dishonest_ids", "lt_compromise", "lr", "classical_break", "pq_break", "focus", "no_responder", "q_witness_init", "q_witness_p6", "q_p6"},
+    "cb-focus-ot-p3t":    {"dishonest_ids", "lt_compromise", "ot", "reduced_ot_input", "classical_break", "focus", "resp_nokdf", "q_witness_resp", "q_p3t"},
+    "pqb-focus-ot-p3t":   {"dishonest_ids", "lt_compromise", "ot", "reduced_ot_input", "pq_break", "focus", "resp_nokdf", "q_witness_resp", "q_p3t"},
+    "fs-focus-ot-init":   {"dishonest_ids", "lt_compromise", "ot", "reduced_ot_input", "fs", "focus", "no_responder", "q_witness_key", "q_p8init"},
+    "fs-focus-ot-init-ssin": {"dishonest_ids", "lt_compromise", "ot", "reduced_ot_input", "fs", "focus", "no_responder", "q_witness_key", "q_p8init", "ss_after_input"},
+    "fs-focus-ot-resp":   {"dishonest_ids", "lt_compromise", "ot", "reduced_ot_input", "fs", "focus", "q_witness_resp", "q_witness_rkey", "q_p8resp"},
     # fidelity variant: every production check compiled in (not part of the default run set)
     "base-ot-full":       {"dishonest_ids", "lt_compromise", "ot", "full_checks", "secrecy_queries", "auth_queries"},
 }
-IF = re.compile(r"^\(\*#IF ([a-z_]+)\*\)$")
+IF = re.compile(r"^\(\*#IF(NOT)? ([a-z0-9_]+)\*\)$")
 ENDIF = "(*#ENDIF*)"
 
 
@@ -56,7 +76,7 @@ def expand(text, flags):
     for line in text.split("\n"):
         m = IF.match(line.strip())
         if m:
-            stack.append(m.group(1) in flags)
+            stack.append((m.group(2) in flags) != bool(m.group(1)))   # IFNOT negates
             continue
         if line.startswith(ENDIF):
             if not stack:
@@ -78,7 +98,7 @@ def main():
     if "\r" in text:
         sys.exit("template contains CR characters")
     known = {f for fl in SCENARIOS.values() for f in fl}
-    used = set(re.findall(r"\(\*#IF ([a-z_]+)\*\)", text))
+    used = set(re.findall(r"\(\*#IF(?:NOT)? ([a-z0-9_]+)\*\)", text))
     if used - known:
         sys.exit(f"unknown flags in template: {sorted(used - known)}")
     out = HERE / "generated"
