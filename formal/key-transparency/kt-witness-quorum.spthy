@@ -1,0 +1,122 @@
+/*
+ * Category I6 - key-transparency witness quorum (split-view consistency)
+ *
+ * Property group: I6-WIT-01 .. I6-WIT-03
+ *
+ * THREAT MODEL (the one the architecture actually claims).
+ *   * The LOG OPERATOR IS MALICIOUS. It holds the log signing key and signs
+ *     whatever it likes, including two different tree heads of the same size
+ *     for two different clients. That is the split view witnesses exist for.
+ *   * WITNESSES ARE HONEST, APPEND-ONLY. A witness that has cosigned a head at
+ *     a size extends it: it cosigns only `S(m0)` after holding `m0`, so it
+ *     never cosigns two different roots at one size. Its state is linear in
+ *     this model, which is exactly `witnessCosign`'s rule (`next.size <
+ *     last.size` -> evidence; equal size and different root -> evidence).
+ *   * A CLIENT accepts a head only when a quorum of DISTINCT configured
+ *     witnesses cosigned exactly that head (`verifyCosignedHeadWithConfig`).
+ *     Quorum 3 of 4 is modelled as four rules, one per 3-subset, because a
+ *     configuration names concrete witness ids and pins concrete keys.
+ *   * UP TO ONE WITNESS MAY BE MALICIOUS. In this file w4 has an unrestricted
+ *     cosign rule. By symmetry of the witness set, "one named witness is
+ *     faulty" is the same question as "at most one arbitrary witness is
+ *     faulty"; the two control files discharge the boundary from both sides.
+ *
+ * RESULTS.
+ *   I6-WIT-01 no_split_view (all-traces): two clients that accept heads of the
+ *     SAME SIZE accept the same root. This is the property SG2-007 asks for
+ *     and that `analyzeQuorumPolicy` asserts arithmetically (2q - n > f).
+ *   I6-WIT-02 executable_cosigned: a legitimate head is cosigned and accepted
+ *     - non-vacuity for I6-WIT-01.
+ *   I6-WIT-03 executable_conflict: the malicious log CAN produce two roots at
+ *     one size. The model therefore does not make a split view unreachable,
+ *     only an ACCEPTED split view. Without this, a "no split view" verdict
+ *     could come from the log being unable to sign a conflict at all.
+ *
+ * NOT CLAIMED. Refusal of a lower size (client checkpoint, implementation);
+ * detection of a rejected-but-shown branch (equivocation evidence, executable);
+ * organisational independence (an operational attestation, not a cryptographic
+ * property); anything about a witness whose persisted state is rolled back (I7).
+ */
+
+theory KtWitnessQuorum
+begin
+
+builtins: hashing, signing
+
+rule Setup:
+  [ Fr(~lk), Fr(~k1), Fr(~k2), Fr(~k3), Fr(~k4) ]
+  --[ ]->
+  [ !LogKey(~lk)
+  , !WitKey('w1', ~k1), !WitKey('w2', ~k2), !WitKey('w3', ~k3), !WitKey('w4', ~k4)
+  , Witness('w1', 'z'), Witness('w2', 'z'), Witness('w3', 'z'), Witness('w4', 'z') ]
+
+/* The log is malicious: the adversary chooses which head it signs. */
+rule LogSign:
+  [ !LogKey(lk), In(<m, r>) ]
+  --[ ]->
+  [ Out(sign(<'head', m, r>, lk)) ]
+
+/* An honest, append-only witness: cosigns the next size only. */
+rule Cosign_Next:
+  [ Witness(w, m0), !WitKey(w, k), !LogKey(lk), In(sign(<'head', S(m0), r>, lk)) ]
+  --[ Cosigned(w, S(m0), r), LogSigned(S(m0), r) ]->
+  [ Witness(w, S(m0)), Out(sign(<'cosign', 'log1', S(m0), r>, k)) ]
+
+/* w4 is the single malicious witness: it cosigns anything. */
+rule Corrupt_Cosign:
+  [ !WitKey('w4', k4), In(<m, r>) ]
+  --[ Cosigned('w4', m, r) ]->
+  [ Out(sign(<'cosign', 'log1', m, r>, k4)) ]
+
+/* One client policy per 3-subset: quorum 3, four configured witnesses. */
+rule Client_123:
+  [ !WitKey('w1', k1), !WitKey('w2', k2), !WitKey('w3', k3)
+  , In(sign(<'cosign', 'log1', m, r>, k1))
+  , In(sign(<'cosign', 'log1', m, r>, k2))
+  , In(sign(<'cosign', 'log1', m, r>, k3)) ]
+  --[ Accepted('c1', m, r) ]->
+  [ ]
+
+rule Client_124:
+  [ !WitKey('w1', k1), !WitKey('w2', k2), !WitKey('w4', k4)
+  , In(sign(<'cosign', 'log1', m, r>, k1))
+  , In(sign(<'cosign', 'log1', m, r>, k2))
+  , In(sign(<'cosign', 'log1', m, r>, k4)) ]
+  --[ Accepted('c2', m, r) ]->
+  [ ]
+
+rule Client_134:
+  [ !WitKey('w1', k1), !WitKey('w3', k3), !WitKey('w4', k4)
+  , In(sign(<'cosign', 'log1', m, r>, k1))
+  , In(sign(<'cosign', 'log1', m, r>, k3))
+  , In(sign(<'cosign', 'log1', m, r>, k4)) ]
+  --[ Accepted('c3', m, r) ]->
+  [ ]
+
+rule Client_234:
+  [ !WitKey('w2', k2), !WitKey('w3', k3), !WitKey('w4', k4)
+  , In(sign(<'cosign', 'log1', m, r>, k2))
+  , In(sign(<'cosign', 'log1', m, r>, k3))
+  , In(sign(<'cosign', 'log1', m, r>, k4)) ]
+  --[ Accepted('c4', m, r) ]->
+  [ ]
+
+/* ---------------- lemmas ---------------- */
+
+/* I6-WIT-01: under a 3-of-4 quorum and at most one malicious witness, two
+ * accepted heads of the same size carry the same root. */
+lemma no_split_view:
+  "∀ c1 c2 m r1 r2 #i #j.
+     Accepted(c1, m, r1)@i ∧ Accepted(c2, m, r2)@j ⇒ r1 = r2"
+
+/* I6-WIT-02: a legitimate cosigned head is reachable. */
+lemma executable_cosigned:
+  exists-trace
+  "∃ c m r #i. Accepted(c, m, r)@i"
+
+/* I6-WIT-03: the malicious log CAN produce two distinct roots at one size. */
+lemma executable_conflict:
+  exists-trace
+  "∃ m r1 r2 #i #j. LogSigned(m, r1)@i ∧ LogSigned(m, r2)@j ∧ r1 ≠ r2"
+
+end

@@ -1,0 +1,96 @@
+/*
+ * Category I6 - CONTROL 2: the corruption boundary of a 3-of-4 quorum.
+ *
+ * Identical to kt-witness-quorum.spthy with ONE change, applied exactly once:
+ * TWO witnesses (w3 and w4) are malicious instead of one.
+ *
+ * Quorums of three out of four always intersect in at least two witnesses, so
+ * a split view requires BOTH members of the intersection to be malicious.
+ * Clients c3 (quorum {w1,w3,w4}) and c4 (quorum {w2,w3,w4}) intersect in
+ * {w3,w4}, so with two corrupt witnesses those two clients can be shown
+ * conflicting roots at one size. Expected: no_split_view FALSIFIED.
+ *
+ * This is the other half of the sensitivity argument: 3-of-4 tolerates
+ * EXACTLY one malicious witness. It is also why the implementation's
+ * `analyzeWitnessConfig` treats every non-independent witness as corruption
+ * exposure - two witnesses under one operator are two chances to collide.
+ */
+
+theory KtWitnessQuorumTwoCorrupt
+begin
+
+builtins: hashing, signing
+
+rule Setup:
+  [ Fr(~lk), Fr(~k1), Fr(~k2), Fr(~k3), Fr(~k4) ]
+  --[ ]->
+  [ !LogKey(~lk)
+  , !WitKey('w1', ~k1), !WitKey('w2', ~k2), !WitKey('w3', ~k3), !WitKey('w4', ~k4)
+  , Witness('w1', 'z'), Witness('w2', 'z'), Witness('w3', 'z'), Witness('w4', 'z') ]
+
+rule LogSign:
+  [ !LogKey(lk), In(<m, r>) ]
+  --[ ]->
+  [ Out(sign(<'head', m, r>, lk)) ]
+
+rule Cosign_Next:
+  [ Witness(w, m0), !WitKey(w, k), !LogKey(lk), In(sign(<'head', S(m0), r>, lk)) ]
+  --[ Cosigned(w, S(m0), r), LogSigned(S(m0), r) ]->
+  [ Witness(w, S(m0)), Out(sign(<'cosign', 'log1', S(m0), r>, k)) ]
+
+/* MUTATION: two malicious witnesses instead of one. */
+rule Corrupt_Cosign_w3:
+  [ !WitKey('w3', k3), In(<m, r>) ]
+  --[ Cosigned('w3', m, r) ]->
+  [ Out(sign(<'cosign', 'log1', m, r>, k3)) ]
+
+rule Corrupt_Cosign_w4:
+  [ !WitKey('w4', k4), In(<m, r>) ]
+  --[ Cosigned('w4', m, r) ]->
+  [ Out(sign(<'cosign', 'log1', m, r>, k4)) ]
+
+rule Client_123:
+  [ !WitKey('w1', k1), !WitKey('w2', k2), !WitKey('w3', k3)
+  , In(sign(<'cosign', 'log1', m, r>, k1))
+  , In(sign(<'cosign', 'log1', m, r>, k2))
+  , In(sign(<'cosign', 'log1', m, r>, k3)) ]
+  --[ Accepted('c1', m, r) ]->
+  [ ]
+
+rule Client_124:
+  [ !WitKey('w1', k1), !WitKey('w2', k2), !WitKey('w4', k4)
+  , In(sign(<'cosign', 'log1', m, r>, k1))
+  , In(sign(<'cosign', 'log1', m, r>, k2))
+  , In(sign(<'cosign', 'log1', m, r>, k4)) ]
+  --[ Accepted('c2', m, r) ]->
+  [ ]
+
+rule Client_134:
+  [ !WitKey('w1', k1), !WitKey('w3', k3), !WitKey('w4', k4)
+  , In(sign(<'cosign', 'log1', m, r>, k1))
+  , In(sign(<'cosign', 'log1', m, r>, k3))
+  , In(sign(<'cosign', 'log1', m, r>, k4)) ]
+  --[ Accepted('c3', m, r) ]->
+  [ ]
+
+rule Client_234:
+  [ !WitKey('w2', k2), !WitKey('w3', k3), !WitKey('w4', k4)
+  , In(sign(<'cosign', 'log1', m, r>, k2))
+  , In(sign(<'cosign', 'log1', m, r>, k3))
+  , In(sign(<'cosign', 'log1', m, r>, k4)) ]
+  --[ Accepted('c4', m, r) ]->
+  [ ]
+
+lemma no_split_view:
+  "∀ c1 c2 m r1 r2 #i #j.
+     Accepted(c1, m, r1)@i ∧ Accepted(c2, m, r2)@j ⇒ r1 = r2"
+
+lemma executable_cosigned:
+  exists-trace
+  "∃ c m r #i. Accepted(c, m, r)@i"
+
+lemma executable_conflict:
+  exists-trace
+  "∃ m r1 r2 #i #j. LogSigned(m, r1)@i ∧ LogSigned(m, r2)@j ∧ r1 ≠ r2"
+
+end

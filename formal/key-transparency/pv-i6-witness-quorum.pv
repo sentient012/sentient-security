@@ -1,0 +1,168 @@
+(*************************************************************
+ * Category I6 - key-transparency witness quorum (split-view consistency)
+ * Properties I6-WIT-01 (no split view), I6-WIT-02 (non-vacuity),
+ * I6-WIT-03 (the malicious log CAN offer conflicting heads to witnesses)
+ *
+ * TOOL NOTE. The same property was first written as a Tamarin state machine
+ * (formal/key-transparency/kt-witness-quorum.spthy). Tamarin runs killed the
+ * WSL VM during source saturation in this environment ("Catastrophic failure /
+ * Wsl/Service/E_UNEXPECTED", three attempts, one distro restart), so that model
+ * is retained as an artifact with NO verdict and the property is verified here
+ * instead in ProVerif 2.05 on the Windows host - the toolchain that has been
+ * stable across I4 and I5. A toolchain failure is not a security result and is
+ * not counted as one.
+ *
+ * THE THREAT MODEL, exactly as the architecture claims it.
+ *   * THE LOG OPERATOR IS MALICIOUS: it chooses which head each witness and
+ *     each client sees.
+ *   * WITNESSES ARE HONEST AND APPEND-ONLY. Each witness process is a
+ *     straight-line state chain: it cosigns one root at size s1, then one root
+ *     at size s2, so it cosigns AT MOST ONE ROOT PER SIZE - exactly
+ *     `witnessCosign`, where a second root at one size yields signed
+ *     equivocation evidence instead of a cosignature. Each honest witness
+ *     exists ONCE (`W1 | W2 | W3`, not `!W1`): replication would give it an
+ *     independent state chain per instance, which is not the protocol.
+ *   * A CLIENT accepts a head only when THREE DISTINCT configured witnesses
+ *     cosigned exactly that head (`verifyCosignedHeadWithConfig`, quorum 3).
+ *     The four 3-subsets of {w1,w2,w3,w4} are the four policies a configuration
+ *     can name. A cosignature is accepted only if its KEY IDENTIFIER equals the
+ *     pinned witness key, so a cosignature by another party cannot count.
+ *   * ONE WITNESS MAY BE MALICIOUS: w4 cosigns anything (`W4Corrupt`),
+ *     including two roots at one size. By symmetry of the witness set, "w4 is
+ *     faulty" and "one arbitrary witness is faulty" are the same question; the
+ *     control file moves that boundary.
+ *
+ * HOW THE PROPERTY IS STATED. ACCEPTED heads travel on a reserved private
+ * channel (`ca`) so the monitor sees what clients actually accepted, not heads
+ * the adversary builds for itself. The monitor releases a private `SPLIT` name
+ * when two accepted heads have the SAME SIZE and DIFFERENT ROOTS.
+ * `not attacker(SPLIT)` true means no pair of accepted heads is a split view.
+ *
+ * GAUGES
+ *   (A) 3-of-4            -> SPLIT must NOT be derivable
+ *   (B) 2-of-4 (control)  -> SPLIT MUST be derivable: with q = 2 the guaranteed
+ *       intersection is 0, so disjoint quorums {w1,w2} and {w3,w4} accept
+ *       conflicting roots with NO corrupt witness at all.
+ *   (C) reachability      -> a legitimate accepted head exists, so (A) is not a
+ *       statement about an empty trace set.
+ *
+ * NOT CLAIMED: rollback refusal at a lower size (client checkpoint, separate
+ * implementation), equivocation detection, organisational independence,
+ * witness state rollback (I7), anything computational.
+ *************************************************************)
+
+free c: channel.
+free ca: channel [private].
+
+(* A cosignature is a KEYED HASH over the head: the attacker can observe it
+   but cannot extract the witness key, and cannot produce one for a new head
+   without that key. (A public 2-ary constructor would expose its arguments to
+   the attacker's projections - measured in this session - which would model a
+   witness that publishes its own key.) *)
+fun hh(bitstring): bitstring.
+fun head(bitstring, bitstring): bitstring [data].
+
+free s1: bitstring.
+free s2: bitstring.
+free okmark: bitstring.
+free splitmark: bitstring.
+(* Two DISTINCT candidate roots at one size. A split view needs two different
+   roots at the same size, so naming them as two distinct constants is WLOG and
+   keeps the property positive (ProVerif's inequality test is not decidable in
+   this setting: it reports "cannot be proved" rather than a verdict). *)
+free rootA: bitstring.
+free rootB: bitstring.
+
+free k1: bitstring [private].
+free k2: bitstring [private].
+free k3: bitstring [private].
+free k4: bitstring [private].
+
+free SPLIT: bitstring [private].
+
+event Accepted(bitstring).
+event SplitSeen(bitstring).
+
+query attacker(SPLIT).
+query event(SplitSeen(splitmark)).
+query event(Accepted(okmark)).
+
+process
+  (
+    (* W1: one root at size s1, then one root at size s2. *)
+    in(c, head(szA, qA: bitstring));
+    if szA = s1 then (
+      out(c, hh((head(szA, qA), k1)));
+      in(c, head(szB, qB: bitstring));
+      if szB = s2 then out(c, hh((head(szB, qB), k1)))
+    )
+  )
+  |
+  (
+    (* W2 *)
+    in(c, head(szA, qA: bitstring));
+    if szA = s1 then (
+      out(c, hh((head(szA, qA), k2)));
+      in(c, head(szB, qB: bitstring));
+      if szB = s2 then out(c, hh((head(szB, qB), k2)))
+    )
+  )
+  |
+  (
+    (* W3 *)
+    in(c, head(szA, qA: bitstring));
+    if szA = s1 then (
+      out(c, hh((head(szA, qA), k3)));
+      in(c, head(szB, qB: bitstring));
+      if szB = s2 then out(c, hh((head(szB, qB), k3)))
+    )
+  )
+  |
+  (* W4: the single malicious witness; any head, any size, any number. *)
+  !(in(c, hd: bitstring); out(c, hh((hd, k4))))
+  |
+  (* C123: quorum {w1,w2,w3}. *)
+  !(in(c, hd: bitstring);
+    in(c, sgA: bitstring); if sgA = hh((hd, k1)) then (
+    in(c, sgB: bitstring); if sgB = hh((hd, k2)) then (
+    in(c, sgC: bitstring); if sgC = hh((hd, k3)) then (
+      event Accepted(okmark);
+      out(ca, hd)
+    ))))
+  |
+  (* C124: quorum {w1,w2,w4}. *)
+  !(in(c, hd: bitstring);
+    in(c, sgA: bitstring); if sgA = hh((hd, k1)) then (
+    in(c, sgB: bitstring); if sgB = hh((hd, k2)) then (
+    in(c, sgD: bitstring); if sgD = hh((hd, k4)) then (
+      event Accepted(okmark);
+      out(ca, hd)
+    ))))
+  |
+  (* C134: quorum {w1,w3,w4}. *)
+  !(in(c, hd: bitstring);
+    in(c, sgA: bitstring); if sgA = hh((hd, k1)) then (
+    in(c, sgC: bitstring); if sgC = hh((hd, k3)) then (
+    in(c, sgD: bitstring); if sgD = hh((hd, k4)) then (
+      event Accepted(okmark);
+      out(ca, hd)
+    ))))
+  |
+  (* C234: quorum {w2,w3,w4}. *)
+  !(in(c, hd: bitstring);
+    in(c, sgB: bitstring); if sgB = hh((hd, k2)) then (
+    in(c, sgC: bitstring); if sgC = hh((hd, k3)) then (
+    in(c, sgD: bitstring); if sgD = hh((hd, k4)) then (
+      event Accepted(okmark);
+      out(ca, hd)
+    ))))
+  |
+  (* A monitor any party can run, over ACCEPTED heads only. *)
+  (in(ca, head(mA, rA: bitstring));
+    in(ca, head(mB, rB: bitstring));
+    if rA = rootA then (
+    if rB = rootB then (
+    if mA = mB then (
+      event SplitSeen(splitmark);
+      out(c, SPLIT)
+    ))))
