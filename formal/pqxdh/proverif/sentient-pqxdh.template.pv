@@ -149,13 +149,19 @@ event InitSend(bitstring, user, device, user, device, key, key, bitstring, G, bi
 event RespAccept(bitstring, user, device, user, device, key, key, bitstring, G, bitstring).
 event OpkUsed(user, device, bitstring).
 event Enrolled(bitstring, user, device, user, device, key, key).
+(* light-weight companions emitted at the same points (used only by the *_light queries) *)
+event InitId(bitstring, user, device, user, device, G).
+event RespId(bitstring, user, device, user, device, G).
+event InitT(bitstring, user, device, user, device, bitstring).
+event RespT(bitstring, user, device, user, device, bitstring).
+event EnrolledId(bitstring, user, device, user, device, G).
 
 (* ============================== queries =====================================
    ALL queries form ONE query group (one declaration, `;`-separated) so ProVerif saturates once per model.
    The group ends with a trivially-true sentinel so that conditional blocks can each end with `;`. *)
 query br: bitstring, br2: bitstring, a: user, da: device, b: user, db: device, a2: user, da2: device,
       b2: user, db2: device, e: key, p: key, p2: key, ad: bitstring, ad2: bitstring, r: G, r2: G,
-      t: bitstring, t2: bitstring, i: bitstring;
+      t: bitstring, t2: bitstring, i: bitstring, x: G;
 
 (* ---------- non-vacuity: legitimate execution witnesses (EXPECTED: false, with a trace) ----------
    Each witness has the form "the event happens only if some involved party is dishonest/compromised".
@@ -222,19 +228,17 @@ query br: bitstring, br2: bitstring, a: user, da: device, b: user, db: device, a
   (*@Q P3 expect=true *)
   event(RespAccept(br, a, da, b, db, e, p, ad, r, t)) ==>
     event(InitSend(br, a, da, b, db, e, p, ad, r, t)) || event(Dishonest(a, da)) || event(CompromiseLT(a, da));
-(*#IF ot*)
-(* P4 injective form for the one-time-prekey branch: each acceptance matches a DISTINCT initiator run
-   (no replay). The last-resort branch is deliberately excluded here: its replay defence is the
-   stateful seenInitial cache, verified in Tamarin (stateful/). *)
-  (*@Q P4-inj expect=true *)
-  inj-event(RespAccept(OT, a, da, b, db, e, p, ad, r, t)) ==>
-    inj-event(InitSend(OT, a, da, b, db, e, p, ad, r, t)) || event(Dishonest(a, da)) || event(CompromiseLT(a, da));
-(*#ENDIF*)
 (* P5 unknown-key-share resistance / identity+device agreement on a shared key, from either side's view.
-   No honesty condition at all: if an initiator run and a responder run share skEc, they agree on who. *)
+   No honesty condition at all: if an initiator run and a responder run share skEc, they agree on who
+   (users AND devices), on skPq, on the AD (hence the protocol version) and on the ratchet key.
+   CORRECTION (2026-12-05, Claude): the first formulation also required transcript equality (t = t2) with
+   no honesty condition. ProVerif refuted it with a genuine trace (lr-auth-P5, evidence pvrun7): with the
+   initiator's long-term keys compromised, the attacker re-signs A's real message with a different
+   identity-binding signature, so B accepts the SAME keys under a DIFFERENT transcript. Transcript
+   agreement therefore needs the initiator to be uncompromised; it is P3, which states exactly that. *)
   (*@Q P5 expect=true *)
   event(InitSend(br, a, da, b, db, e, p, ad, r, t)) && event(RespAccept(br2, a2, da2, b2, db2, e, p2, ad2, r2, t2)) ==>
-    a = a2 && da = da2 && b = b2 && db = db2 && p = p2 && ad = ad2 && r = r2 && t = t2;
+    a = a2 && da = da2 && b = b2 && db = db2 && p = p2 && ad = ad2 && r = r2;
 (* P6 prekey authenticity for the initiator: the signed prekey A uses was published by B's device. *)
   (*@Q P6 expect=true *)
   event(InitSend(br, a, da, b, db, e, p, ad, r, t)) ==>
@@ -245,11 +249,55 @@ query br: bitstring, br2: bitstring, a: user, da: device, b: user, db: device, a
   (*@Q P7 expect=true *)
   event(Enrolled(br, a, da, b, db, e, p)) ==>
     event(InitSend(br, a, da, b, db, e, p, ad, r, t)) || event(Dishonest(a, da)) || event(CompromiseLT(a, da));
-(*#IF ot*)
+(*#ENDIF*)
+
+(*#IF auth_light_queries*)
+(* P5-pin  UKS / agreement on a shared key, unless key transparency failed for one of the two parties
+   (Dishonest). Unconditional P5 is reported separately (ProVerif: cannot be proved; derivation needs a
+   mixed genuine/adversary pinned identity for B). No compromise condition at all. *)
+  (*@Q P5-pin expect=true *)
+  event(InitSend(br, a, da, b, db, e, p, ad, r, t)) && event(RespAccept(br2, a2, da2, b2, db2, e, p2, ad2, r2, t2)) ==>
+    (a = a2 && da = da2 && b = b2 && db = db2 && p = p2 && ad = ad2 && r = r2) ||
+    event(Dishonest(a, da)) || event(Dishonest(b, db)) || event(Dishonest(a2, da2)) || event(Dishonest(b2, db2));
+(* P3-id  explicit entity authentication of the initiator, matched to ITS session (ek is that session's
+   ephemeral public key): B accepting (A,DA) as initiator for (B,DB) with ephemeral key x implies A's device
+   DA ran the initiator towards (B,DB) with that same ek. KCI: B's compromise is not excluded. *)
+  (*@Q P3-id expect=true *)
+  event(RespId(br, a, da, b, db, x)) ==>
+    event(InitId(br, a, da, b, db, x)) || event(Dishonest(a, da)) || event(CompromiseLT(a, da));
+(* P3-t  transcript agreement: the responder accepted exactly the transcript the initiator signed. *)
+  (*@Q P3-t expect=true *)
+  event(RespT(br, a, da, b, db, t)) ==>
+    event(InitT(br, a, da, b, db, t)) || event(Dishonest(a, da)) || event(CompromiseLT(a, da));
+(* P7-id  establishment -> enrolment: an enrolment is anchored to the initiator's session (same ek). *)
+  (*@Q P7-id expect=true *)
+  event(EnrolledId(br, a, da, b, db, x)) ==>
+    event(InitId(br, a, da, b, db, x)) || event(Dishonest(a, da)) || event(CompromiseLT(a, da));
+(*#ENDIF*)
+
+(*#IF inj_light_queries*)
+(* P4-id  injective explicit authentication on the one-time branch: every acceptance corresponds to a
+   DISTINCT initiator session (replay resistance of the one-time path). *)
+  (*@Q P4-id-inj expect=true *)
+  inj-event(RespId(OT, a, da, b, db, x)) ==>
+    inj-event(InitId(OT, a, da, b, db, x)) || event(Dishonest(a, da)) || event(CompromiseLT(a, da));
+(* P7-id-inj  each one-time-branch enrolment is anchored to a DISTINCT initiator session. *)
+  (*@Q P7-id-inj expect=true *)
+  inj-event(EnrolledId(OT, a, da, b, db, x)) ==>
+    inj-event(InitId(OT, a, da, b, db, x)) || event(Dishonest(a, da)) || event(CompromiseLT(a, da));
+(*#ENDIF*)
+
+(*#IF inj_queries*)
+(* P4 injective form for the one-time-prekey branch: each acceptance matches a DISTINCT initiator run
+   (no replay). The last-resort branch is deliberately excluded here: its replay defence is the
+   stateful seenInitial cache, verified in Tamarin (stateful/). *)
+  (*@Q P4-inj expect=true *)
+  inj-event(RespAccept(OT, a, da, b, db, e, p, ad, r, t)) ==>
+    inj-event(InitSend(OT, a, da, b, db, e, p, ad, r, t)) || event(Dishonest(a, da)) || event(CompromiseLT(a, da));
+(* P7-inj: on the one-time branch each enrolment is anchored to a DISTINCT initiator run. *)
   (*@Q P7-inj expect=true *)
   inj-event(Enrolled(OT, a, da, b, db, e, p)) ==>
     inj-event(InitSend(OT, a, da, b, db, e, p, ad, r, t)) || event(Dishonest(a, da)) || event(CompromiseLT(a, da));
-(*#ENDIF*)
 (*#ENDIF*)
 
 (*#IF fs_queries*)
@@ -286,11 +334,20 @@ query br: bitstring, br2: bitstring, a: user, da: device, b: user, db: device, a
 let InitCore(A: user, DA: device, B: user, DB: device, ikB: G, edB: pkey, mlB: mlpub,
              ek: exponent, ss: bitstring, m1: bitstring) =
 (*#IF ot*)
+(*#IF full_checks*)
   in(c, (=PROTO, bindB: bitstring, capSig: bitstring,
          spkB: G, spkSig: bitstring,
          pqspkB: kpk, pqspkSig: bitstring,
          opkB: G, opkSig: bitstring,
          pqopkB: kpk, pqopkSig: bitstring));
+(*#ENDIF*)
+(*#IF reduced_ot_input*)
+  (* Without full_checks the OT initiator never reads bindB, capSig, pqspkB, pqspkSig: they are not
+     input at all (an unused input variable changes no behaviour; removing it only shrinks the search). *)
+  in(c, (=PROTO, spkB: G, spkSig: bitstring,
+         opkB: G, opkSig: bitstring,
+         pqopkB: kpk, pqopkSig: bitstring));
+(*#ENDIF*)
 (*#ENDIF*)
 (*#IF lr*)
   in(c, (=PROTO, bindB: bitstring, capSig: bitstring,
@@ -298,7 +355,9 @@ let InitCore(A: user, DA: device, B: user, DB: device, ikB: G, edB: pkey, mlB: m
          pqspkB: kpk, pqspkSig: bitstring));
 (*#ENDIF*)
   let spkId = xid(spkB) in
+(*#IF lr*)
   let pqspkId = kid(pqspkB) in
+(*#ENDIF*)
 (*#IF ot*)
   let opkId = xid(opkB) in
   let pqopkId = kid(pqopkB) in
@@ -312,6 +371,7 @@ let InitCore(A: user, DA: device, B: user, DB: device, ikB: G, edB: pkey, mlB: m
 (*#ENDIF*)
 (*#IF ot*)
 (*#IF full_checks*)
+  let pqspkId = kid(pqspkB) in
   if hverify(CTX_PK, (PROTO, K_PQSPK, pqspkId, pqspkB, B, DB), pqspkSig, edB, mlB) then (* pqspk_signature *)
 (*#ENDIF*)
 (*#ENDIF*)
@@ -321,6 +381,11 @@ let InitCore(A: user, DA: device, B: user, DB: device, ikB: G, edB: pkey, mlB: m
 (*#IF ot*)
   if hverify(CTX_PK, (PROTO, K_OPK, opkId, opkB, B, DB), opkSig, edB, mlB) then  (* opk_signature *)
   if hverify(CTX_PK, (PROTO, K_PQOPK, pqopkId, pqopkB, B, DB), pqopkSig, edB, mlB) then (* pqopk_signature *)
+(*#ENDIF*)
+(*#IF ss_after_input*)
+  (* the KEM secret is drawn AFTER the bundle input, as in initiate(); ProVerif then indexes it by that
+     input, removing the abstraction slack of drawing it up front (needed where ss is the only secret) *)
+  new ss: bitstring;
 (*#ENDIF*)
   let ikA = ikOf(A, DA) in
   let dh1 = dh(spkB, ikA) in
@@ -344,10 +409,14 @@ let InitCore(A: user, DA: device, B: user, DB: device, ikB: G, edB: pkey, mlB: m
 (*#IF ot*)
   let body = (PROTO, (idA, bindA), (B, DB, ikB), pub(ek), spkId, opkId, pqopkId, K_PQOPK, ct, first) in
   event InitSend(OT, A, DA, B, DB, skEc, skPq, ad, spkB, body);
+  event InitId(OT, A, DA, B, DB, pub(ek));
+  event InitT(OT, A, DA, B, DB, body);
 (*#ENDIF*)
 (*#IF lr*)
   let body = (PROTO, (idA, bindA), (B, DB, ikB), pub(ek), spkId, NO_OPK, pqspkId, K_PQSPK, ct, first) in
   event InitSend(LR, A, DA, B, DB, skEc, skPq, ad, spkB, body);
+  event InitId(LR, A, DA, B, DB, pub(ek));
+  event InitT(LR, A, DA, B, DB, body);
 (*#ENDIF*)
   out(c, (body, hsign(CTX_INIT, body, edskOf(A, DA), mlskOf(A, DA)))).
 
@@ -359,7 +428,12 @@ let Initiator(A: user, DA: device) =
   if genuine then
     InitCore(A, DA, B, DB, pub(ikOf(B, DB)), edpk(edskOf(B, DB)), mlpk(mlskOf(B, DB)), ek, ss, m1)
   else
+(*#IF dishonest_ids*)
     ( in(c, (ikB: G, edB: pkey, mlB: mlpub)); event Dishonest(B, DB); InitCore(A, DA, B, DB, ikB, edB, mlB, ek, ss, m1) ).
+(*#ENDIF*)
+(*#IF no_dishonest_ids*)
+    0.
+(*#ENDIF*)
 
 (* Responder core: respond() steps 4-12, after the message's initiator was matched to the expected one. *)
 (*#IF ot*)
@@ -385,7 +459,10 @@ let RespCore(U: user, D: device, spk: exponent, spkId: bitstring, opk: exponent,
   let m1 = adec(kfirst(skEc, skPq), ad, first) in                         (* first message decrypts *)
   event OpkUsed(U, D, opkId);
   event RespAccept(OT, A, DA, U, D, skEc, skPq, ad, pub(spk), body);
+  event RespId(OT, A, DA, U, D, ekA);
+  event RespT(OT, A, DA, U, D, body);
   event Enrolled(OT, A, DA, U, D, skEc, skPq);
+  event EnrolledId(OT, A, DA, U, D, ekA);
   0.
 
 let Respond(U: user, D: device, spk: exponent, spkId: bitstring, opk: exponent, opkId: bitstring,
@@ -398,8 +475,13 @@ let Respond(U: user, D: device, spk: exponent, spkId: bitstring, opk: exponent, 
   if ikA = pub(ikOf(A, DA)) && edA = edpk(edskOf(A, DA)) && mlA = mlpk(mlskOf(A, DA)) then
     RespCore(U, D, spk, spkId, opk, opkId, pqopk, pqopkId, ver, idA, A, DA, ikA, edA, mlA, bindA, ekA, ct, first, sig)
   else
+(*#IF dishonest_ids*)
     ( event Dishonest(A, DA);                                             (* expectedInitiator is adversarial *)
       RespCore(U, D, spk, spkId, opk, opkId, pqopk, pqopkId, ver, idA, A, DA, ikA, edA, mlA, bindA, ekA, ct, first, sig) ).
+(*#ENDIF*)
+(*#IF no_dishonest_ids*)
+    0.
+(*#ENDIF*)
 (*#ENDIF*)
 (*#IF lr*)
 let RespCore(U: user, D: device, spk: exponent, spkId: bitstring, pqspk: ksk, pqspkId: bitstring,
@@ -421,7 +503,10 @@ let RespCore(U: user, D: device, spk: exponent, spkId: bitstring, pqspk: ksk, pq
   let ad = (PROTO, idA, (U, D, ikU, edpk(edskOf(U, D)), mlpk(mlskOf(U, D)))) in
   let m1 = adec(kfirst(skEc, skPq), ad, first) in
   event RespAccept(LR, A, DA, U, D, skEc, skPq, ad, pub(spk), body);
+  event RespId(LR, A, DA, U, D, ekA);
+  event RespT(LR, A, DA, U, D, body);
   event Enrolled(LR, A, DA, U, D, skEc, skPq);
+  event EnrolledId(LR, A, DA, U, D, ekA);
   0.
 
 let Respond(U: user, D: device, spk: exponent, spkId: bitstring, pqspk: ksk, pqspkId: bitstring) =
@@ -433,8 +518,13 @@ let Respond(U: user, D: device, spk: exponent, spkId: bitstring, pqspk: ksk, pqs
   if ikA = pub(ikOf(A, DA)) && edA = edpk(edskOf(A, DA)) && mlA = mlpk(mlskOf(A, DA)) then
     RespCore(U, D, spk, spkId, pqspk, pqspkId, ver, idA, A, DA, ikA, edA, mlA, bindA, ekA, ct, first, sig)
   else
+(*#IF dishonest_ids*)
     ( event Dishonest(A, DA);
       RespCore(U, D, spk, spkId, pqspk, pqspkId, ver, idA, A, DA, ikA, edA, mlA, bindA, ekA, ct, first, sig) ).
+(*#ENDIF*)
+(*#IF no_dishonest_ids*)
+    0.
+(*#ENDIF*)
 (*#ENDIF*)
 
 (* An honest device: one signed-prekey generation per Device instance (unboundedly many instances =
@@ -459,9 +549,18 @@ let Device(U: user, D: device) =
     ( ! new opk: exponent; new pqopk: ksk;
         let opkId = xid(pub(opk)) in
         let pqopkId = kid(kempk(pqopk)) in
+(*#IF full_checks*)
         out(c, (PROTO, bindU, capSig, pub(spk), spkSig, kempk(pqspk), pqspkSig,
                 pub(opk), hsign(CTX_PK, (PROTO, K_OPK, opkId, pub(opk), U, D), ed, ml),
                 kempk(pqopk), hsign(CTX_PK, (PROTO, K_PQOPK, pqopkId, kempk(pqopk), U, D), ed, ml)));
+(*#ENDIF*)
+(*#IF reduced_ot_input*)
+        (* the bundle as the reduced initiator reads it; identity binding, capabilities and the PQSPK part
+           were already published by this Device instance above, so the attacker's knowledge is unchanged *)
+        out(c, (PROTO, pub(spk), spkSig,
+                pub(opk), hsign(CTX_PK, (PROTO, K_OPK, opkId, pub(opk), U, D), ed, ml),
+                kempk(pqopk), hsign(CTX_PK, (PROTO, K_PQOPK, pqopkId, kempk(pqopk), U, D), ed, ml)));
+(*#ENDIF*)
         Respond(U, D, spk, spkId, opk, opkId, pqopk, pqopkId) )
 (*#ENDIF*)
 (*#IF lr*)
@@ -486,7 +585,9 @@ let LateReveal =
 
 process
   ( ! in(c, (U: user, D: device)); ( ( ! Device(U, D) ) | ( ! Initiator(U, D) ) ) )
+(*#IF lt_compromise*)
   | CompromiseDevice
+(*#ENDIF*)
 (*#IF fs*)
   | LateReveal
 (*#ENDIF*)

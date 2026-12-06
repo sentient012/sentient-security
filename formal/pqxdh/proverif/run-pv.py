@@ -24,6 +24,8 @@ import time
 PROVERIF = r"D:\Sentient\tools\proverif\proverif2.05\proverif.exe"
 # scenario-level expectation overrides (the model is deliberately weakened: a FALSE is the correct answer)
 OVERRIDES = {
+    "both-break-lr": {"P1-ec": "false-expected-control", "P1-pq": "false-expected-control",
+                      "P2-ec": "false-expected-control", "P2-pq": "false-expected-control"},
     "both-break-ot": {"P1-ec": "false-expected-control", "P1-pq": "false-expected-control",
                       "P2-ec": "false-expected-control", "P2-pq": "false-expected-control"},
 }
@@ -31,6 +33,61 @@ OVERRIDES = {
 
 def now():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def classify(name, labels, rc, body, model_text=""):
+    """Map the per-query RESULT lines (declaration order) to the @Q markers. A `false` counts as a witness or
+    detection only if the line immediately before its RESULT line is ProVerif's "A trace has been found."."""
+    queries = []
+    lines = body.split("\n")
+    if rc != 0 or "Verification summary:" not in body:
+        return "INCONCLUSIVE", [dict(label=l, expected=e, result="NO_RESULT", verdict="INCONCLUSIVE") for l, e in labels]
+    res = []
+    for i, ln in enumerate(lines):
+        m = re.match(r"^RESULT (.*) (is true|is false|cannot be proved)\.?$", ln)
+        if m:
+            prev = next((lines[j] for j in range(i - 1, -1, -1) if lines[j].strip()), "")
+            res.append((m.group(1), m.group(2), prev.strip() == "A trace has been found."))
+    status = "COMPLETED" if len(res) == len(labels) else "MISMATCH"
+    for idx, (lab, exp) in enumerate(labels):
+        exp = OVERRIDES.get(name, {}).get(lab, exp)
+        if lab == "N3" and (re.search(r"(^|-)lr(-|$)", name) or (model_text and "  event OpkUsed(" not in model_text)):
+            exp = "n/a-no-opk-on-last-resort-path"
+        if idx >= len(res):
+            queries.append(dict(label=lab, expected=exp, result="NO_RESULT", verdict="INCONCLUSIVE")); continue
+        q, r, trace = res[idx]
+        r = {"is true": "true", "is false": "false", "cannot be proved": "cannot-be-proved"}[r]
+        if exp.startswith("n/a"):
+            v = "NOT_APPLICABLE"
+        elif r == "cannot-be-proved":
+            v = "INCONCLUSIVE"
+        elif exp.startswith("false"):
+            v = ("PASS" if trace else "INCONCLUSIVE(no-trace)") if r == "false" else "FAIL"
+        else:
+            v = "PASS" if r == "true" else "FAIL"
+        queries.append(dict(label=lab, expected=exp, result=r, trace_found=trace if r == "false" else None, verdict=v, query=q))
+    return status, queries
+
+
+def reclassify(meta_path):
+    meta = json.loads(pathlib.Path(meta_path).read_text())
+    model = pathlib.Path(meta["model"]); name = model.stem
+    if not model.exists() or hashlib.sha256(model.read_bytes()).hexdigest() != meta["model_sha256"]:
+        # the exact model that ran may have been archived (generated/prior/); accept it only by hash
+        runs = pathlib.Path(__file__).resolve().parent / "runs"
+        alts = [d / model.name for d in sorted(model.parent.glob("prior*")) if (d / model.name).exists()]
+        alts += sorted(runs.glob(f"{meta['model_sha256'][:16]}-*.pv"))
+        alt = next((a for a in alts if hashlib.sha256(a.read_bytes()).hexdigest() == meta["model_sha256"]), None)
+        if alt is not None:
+            model = alt
+            meta["model_archived_at"] = str(alt)
+        else:
+            raise SystemExit(f"{name}: no model with the run's sha256; refusing to reclassify")
+    labels = re.findall(r"\(\*@Q (\S+) expect=(\S+) \*\)", model.read_text(encoding="utf-8"))
+    body = (pathlib.Path(meta_path).parent / f"{name}.log").read_text(encoding="utf-8")
+    meta["status"], meta["queries"] = classify(name, labels, meta["rc"], body, model.read_text(encoding="utf-8"))
+    pathlib.Path(meta_path).write_text(json.dumps(meta, indent=1) + "\n", encoding="utf-8", newline="\n")
+    return meta
 
 
 def run(model, outdir, timeout):
@@ -54,44 +111,20 @@ def run(model, outdir, timeout):
             rc = "TIMEOUT"
         fh.write(out.decode("utf-8", "replace").replace("\r\n", "\n"))
     meta.update(end=now(), seconds=round(time.time() - t0, 1), rc=rc)
-    body = log.read_text(encoding="utf-8")
-    summ = body.split("Verification summary:")
-    queries = []
-    if rc != 0 or len(summ) < 2:
-        status = "INCONCLUSIVE"
-        for lab, exp in labels:
-            queries.append(dict(label=lab, expected=exp, result="NO_RESULT", verdict="INCONCLUSIVE"))
-    else:
-        status = "COMPLETED"
-        res = re.findall(r"^Query (.*?) (is true|is false|cannot be proved)\.?$", summ[-1], re.M)
-        if len(res) != len(labels):
-            status = "MISMATCH"
-        # witnesses: did ProVerif reconstruct a trace for each false query? (per-query section)
-        sections = re.split(r"^-- Query ", body, flags=re.M)[1:]
-        for idx, (lab, exp) in enumerate(labels):
-            exp = OVERRIDES.get(name, {}).get(lab, exp)
-            if idx >= len(res):
-                queries.append(dict(label=lab, expected=exp, result="NO_RESULT", verdict="INCONCLUSIVE"))
-                continue
-            q, r = res[idx]
-            r = {"is true": "true", "is false": "false", "cannot be proved": "cannot-be-proved"}[r]
-            trace = None
-            if r == "false":
-                sec = next((s for s in sections if s.startswith(q[:60])), "")
-                trace = ("A trace has been found." in sec) or ("trace has been found" in sec)
-            if r == "cannot-be-proved":
-                v = "INCONCLUSIVE"
-            elif exp.startswith("false"):
-                v = ("PASS" if trace else "INCONCLUSIVE(no-trace)") if r == "false" else "FAIL"
-            else:
-                v = "PASS" if r == "true" else "FAIL"
-            queries.append(dict(label=lab, expected=exp, result=r, trace_found=trace, verdict=v, query=q))
+    status, queries = classify(name, labels, rc, log.read_text(encoding="utf-8"), text)
     meta.update(status=status, queries=queries)
     (outdir / f"{name}.meta.json").write_text(json.dumps(meta, indent=1) + "\n", encoding="utf-8", newline="\n")
     return meta
 
 
 def main():
+    if sys.argv[1] == "--reclassify":
+        for mp in sys.argv[2:]:
+            m = reclassify(mp)
+            print(pathlib.Path(m["model"]).stem, m["status"])
+            for q in m["queries"]:
+                print(f"   {q['label']:12} expect={q['expected']:32} result={q['result']:16} {q['verdict']}")
+        return
     outdir = pathlib.Path(sys.argv[1]).resolve()
     outdir.mkdir(parents=True, exist_ok=True)
     timeout, jobs, models = int(sys.argv[2]), int(sys.argv[3]), sys.argv[4:]

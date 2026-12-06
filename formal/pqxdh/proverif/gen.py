@@ -13,16 +13,39 @@ import sys
 HERE = pathlib.Path(__file__).resolve().parent
 TEMPLATE = HERE / "sentient-pqxdh.template.pv"
 SCENARIOS = {
-    # name: enabled flags
-    "base-ot":            {"ot", "secrecy_queries", "auth_queries"},
-    "base-lr":            {"lr", "secrecy_queries", "auth_queries"},
-    "fs-ot":              {"ot", "fs", "fs_queries"},
-    "fs-lr":              {"lr", "fs", "fs_queries"},
-    "classical-break-ot": {"ot", "classical_break", "secrecy_queries", "auth_queries"},
-    "pq-break-ot":        {"ot", "pq_break", "secrecy_queries", "auth_queries"},
-    "both-break-ot":      {"ot", "classical_break", "pq_break", "secrecy_queries"},
+    # name: enabled flags. Query groups are split per model run (witnesses are in every run): a single
+    # group with every query was measured NOT to saturate within 40 min (base-ot, base-lr, 2026-12-05).
+    "base-ot-sec":        {"dishonest_ids", "lt_compromise", "ot", "reduced_ot_input", "secrecy_queries"},
+    "base-ot-auth":       {"dishonest_ids", "lt_compromise", "ot", "reduced_ot_input", "auth_queries"},
+    "base-ot-inj":        {"dishonest_ids", "lt_compromise", "ot", "reduced_ot_input", "inj_queries"},
+    "base-lr-sec":        {"dishonest_ids", "lt_compromise", "lr", "secrecy_queries"},
+    "base-lr-auth":       {"dishonest_ids", "lt_compromise", "lr", "auth_queries"},
+    "fs-ot":              {"dishonest_ids", "lt_compromise", "ot", "reduced_ot_input", "fs", "fs_queries"},
+    "fs-lr":              {"dishonest_ids", "lt_compromise", "lr", "fs", "fs_queries"},
+    "classical-break-ot-sec":  {"dishonest_ids", "lt_compromise", "ot", "reduced_ot_input", "classical_break", "secrecy_queries"},
+    "classical-break-ot-auth": {"dishonest_ids", "lt_compromise", "ot", "reduced_ot_input", "classical_break", "auth_queries"},
+    "pq-break-ot-sec":    {"dishonest_ids", "lt_compromise", "ot", "reduced_ot_input", "pq_break", "secrecy_queries"},
+    "pq-break-ot-auth":   {"dishonest_ids", "lt_compromise", "ot", "reduced_ot_input", "pq_break", "auth_queries"},
+    "both-break-ot":      {"dishonest_ids", "lt_compromise", "ot", "reduced_ot_input", "classical_break", "pq_break", "secrecy_queries"},
+    "base-lr-authlight":  {"dishonest_ids", "lt_compromise", "lr", "auth_light_queries"},
+    "base-ot-authlight":  {"dishonest_ids", "lt_compromise", "ot", "reduced_ot_input", "auth_light_queries"},
+    "base-ot-injlight":   {"dishonest_ids", "lt_compromise", "ot", "reduced_ot_input", "inj_light_queries"},
+    "classical-break-lr-sec":       {"dishonest_ids", "lt_compromise", "lr", "classical_break", "secrecy_queries"},
+    "pq-break-lr-sec":              {"dishonest_ids", "lt_compromise", "lr", "pq_break", "secrecy_queries"},
+    "both-break-lr":                {"dishonest_ids", "lt_compromise", "lr", "classical_break", "pq_break", "secrecy_queries"},
+    "classical-break-lr-authlight": {"dishonest_ids", "lt_compromise", "lr", "classical_break", "auth_light_queries"},
+    "pq-break-lr-authlight":        {"dishonest_ids", "lt_compromise", "lr", "pq_break", "auth_light_queries"},
+    "classical-break-lr-sec-ssin":  {"dishonest_ids", "lt_compromise", "lr", "classical_break", "secrecy_queries", "ss_after_input"},
+    "classical-break-lr-authlight-ssin": {"dishonest_ids", "lt_compromise", "lr", "classical_break", "auth_light_queries", "ss_after_input"},
+    # attacker-capability split for the auth group (measured: the combined auth group does not saturate)
+    "base-ot-auth-dis":   {"no_dishonest_ids", "lt_compromise", "ot", "reduced_ot_input", "auth_queries"},
+    "base-ot-auth-nocomp":{"dishonest_ids", "ot", "reduced_ot_input", "auth_queries"},
+    "base-ot-inj-nocomp": {"dishonest_ids", "ot", "reduced_ot_input", "inj_queries"},
+    # superseded single-group forms (did not saturate in 40 min); kept generable for the record
+    "base-ot":            {"dishonest_ids", "lt_compromise", "ot", "reduced_ot_input", "secrecy_queries", "auth_queries", "inj_queries"},
+    "base-lr":            {"dishonest_ids", "lt_compromise", "lr", "secrecy_queries", "auth_queries"},
     # fidelity variant: every production check compiled in (not part of the default run set)
-    "base-ot-full":       {"ot", "full_checks", "secrecy_queries", "auth_queries"},
+    "base-ot-full":       {"dishonest_ids", "lt_compromise", "ot", "full_checks", "secrecy_queries", "auth_queries"},
 }
 IF = re.compile(r"^\(\*#IF ([a-z_]+)\*\)$")
 ENDIF = "(*#ENDIF*)"

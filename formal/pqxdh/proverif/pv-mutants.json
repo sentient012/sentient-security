@@ -1,0 +1,145 @@
+{
+ "_comment": "ProVerif verification-sensitivity mutants (retargeted to the last-resort models, which saturate in minutes; the one-time models do not within the session's bounds). Each edit's find-text must occur EXACTLY ONCE in the base model; the mutated model must differ; for purpose=negative the target query's marker becomes expect=false-mutant and counts as DETECTED only if ProVerif answers false AND reconstructs a trace. purpose=non-sensitivity keeps expect=true (CONTROL_OK only if still true). base = path relative to formal/pqxdh/proverif.",
+ "mutants": [
+  {
+   "id": "pvM1-no-initiator-signature",
+   "base": "diagnostics/lr-light-P3-id.pv",
+   "target": "P3-id",
+   "purpose": "negative",
+   "removes": "respond(): verifyHybrid(INIT_CONTEXT, unsigned, signature, m.initiator).both",
+   "edits": [
+    [
+     "  if hverify(CTX_INIT, body, sig, edA, mlA) then\n",
+     ""
+    ]
+   ]
+  },
+  {
+   "id": "pvM1b-no-initiator-signature-classical-break",
+   "base": "diagnostics/cb-light-P3-id-ssin.pv",
+   "target": "P3-id",
+   "purpose": "negative",
+   "removes": "respond(): verifyHybrid(INIT_CONTEXT, ...) \u2014 with X25519 and Ed25519 broken, so the ML-DSA half of the initiator signature is the ONLY initiator authenticator (pvM1 alone is masked by DH1 implicit authentication)",
+   "edits": [
+    [
+     "  if hverify(CTX_INIT, body, sig, edA, mlA) then\n",
+     ""
+    ]
+   ]
+  },
+  {
+   "id": "pvM2-responder-no-pinning",
+   "base": "diagnostics/lr-light-P3-id.pv",
+   "target": "P3-id",
+   "purpose": "negative",
+   "removes": "respond(): 5-field comparison with expectedInitiator (an unexpected identity is accepted as if genuine, no Dishonest event)",
+   "edits": [
+    [
+     "    ( event Dishonest(A, DA);\n      RespCore",
+     "    ( RespCore"
+    ]
+   ]
+  },
+  {
+   "id": "pvM3-no-pqspk-signature",
+   "base": "generated/classical-break-lr-sec-ssin.pv",
+   "target": "P1-ec",
+   "purpose": "negative",
+   "removes": "initiate(): verifyPrekey(b.identity, b.pqspk, 'mlkem768-signed') \u2014 with classical primitives broken",
+   "edits": [
+    [
+     "  if hverify(CTX_PK, (PROTO, K_PQSPK, pqspkId, pqspkB, B, DB), pqspkSig, edB, mlB) then (* pqspk_signature *)\n",
+     ""
+    ]
+   ],
+   "superseded_base": "generated/classical-break-lr-sec.pv (imprecise: ss drawn before input; its baseline is cannot-be-proved, so a mutant on it cannot discriminate)"
+  },
+  {
+   "id": "pvM4-kdf-drops-mlkem-secret",
+   "base": "generated/classical-break-lr-sec-ssin.pv",
+   "target": "P1-ec",
+   "purpose": "negative",
+   "removes": "deriveSk(): ss in the HKDF input \u2014 with classical primitives broken",
+   "edits": [
+    [
+     "  let ct = kemct(pqspkB, ss) in\n  let k = kdf3(dh1, dh2, dh3, ss) in",
+     "  let ct = kemct(pqspkB, ss) in\n  let k = kdf3(dh1, dh2, dh3, PROTO) in"
+    ],
+    [
+     "  let ss = kemdec(pqspk, ct) in\n  let k = kdf3(dh1, dh2, dh3, ss) in",
+     "  let ss = kemdec(pqspk, ct) in\n  let k = kdf3(dh1, dh2, dh3, PROTO) in"
+    ]
+   ],
+   "superseded_base": "generated/classical-break-lr-sec.pv (imprecise: ss drawn before input; its baseline is cannot-be-proved, so a mutant on it cannot discriminate)"
+  },
+  {
+   "id": "pvM5-kdf-static-dh-only",
+   "base": "generated/pq-break-lr-sec.pv",
+   "target": "P1-ec",
+   "purpose": "negative",
+   "removes": "deriveSk(): DH2, DH3 (only static-static DH1) \u2014 with PQ primitives broken",
+   "edits": [
+    [
+     "  let ct = kemct(pqspkB, ss) in\n  let k = kdf3(dh1, dh2, dh3, ss) in",
+     "  let ct = kemct(pqspkB, ss) in\n  let k = kdf3(dh1, dh1, dh1, ss) in"
+    ],
+    [
+     "  let ss = kemdec(pqspk, ct) in\n  let k = kdf3(dh1, dh2, dh3, ss) in",
+     "  let ss = kemdec(pqspk, ct) in\n  let k = kdf3(dh1, dh1, dh1, ss) in"
+    ]
+   ]
+  },
+  {
+   "id": "pvM6-initiator-leaks-skEc",
+   "base": "generated/base-lr-sec.pv",
+   "target": "P1-ec",
+   "purpose": "negative",
+   "removes": "harness sanity: the initiator publishes skEc",
+   "edits": [
+    [
+     "  event InitSend(LR, A, DA, B, DB, skEc, skPq, ad, spkB, body);\n",
+     "  event InitSend(LR, A, DA, B, DB, skEc, skPq, ad, spkB, body);\n  out(c, skEc);\n"
+    ]
+   ]
+  },
+  {
+   "id": "pvM7-opk-not-consumed",
+   "base": "generated/base-ot-injlight.pv",
+   "target": "P4-id-inj",
+   "purpose": "negative",
+   "removes": "respond(): delete store.opks[m.opkId] (the responder instance for one OPK is replicated)",
+   "edits": [
+    [
+     "        Respond(U, D, spk, spkId, opk, opkId, pqopk, pqopkId) )",
+     "        ! Respond(U, D, spk, spkId, opk, opkId, pqopk, pqopkId) )"
+    ]
+   ]
+  },
+  {
+   "id": "pvC1-extra-public-output-auth",
+   "base": "diagnostics/lr-light-P3-id.pv",
+   "target": "P3-id",
+   "purpose": "non-sensitivity",
+   "removes": "nothing: the initiator additionally outputs a public constant",
+   "edits": [
+    [
+     "  event InitSend(LR, A, DA, B, DB, skEc, skPq, ad, spkB, body);\n",
+     "  event InitSend(LR, A, DA, B, DB, skEc, skPq, ad, spkB, body);\n  out(c, PROTO);\n"
+    ]
+   ]
+  },
+  {
+   "id": "pvC2-extra-public-output-secrecy",
+   "base": "generated/base-lr-sec.pv",
+   "target": "P1-ec",
+   "purpose": "non-sensitivity",
+   "removes": "nothing: the initiator additionally outputs a public constant",
+   "edits": [
+    [
+     "  event InitSend(LR, A, DA, B, DB, skEc, skPq, ad, spkB, body);\n",
+     "  event InitSend(LR, A, DA, B, DB, skEc, skPq, ad, spkB, body);\n  out(c, PROTO);\n"
+    ]
+   ]
+  }
+ ]
+}
