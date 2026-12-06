@@ -1,0 +1,23 @@
+/* Regression control for I13-AUD-05 (copied, unchanged in substance, from the independent I1-I3 audit's
+   controls/ku-same-timepoint.spthy). Expected Tamarin results: freebuff_form_secrecy VERIFIED (vacuous),
+   standard_form_secrecy FALSIFIED, leak_reachable VERIFIED. test/formal-lemma-form-regression.test.mjs uses this
+   file as the detector's negative control. */
+theory KUSameTimepoint
+begin
+/* Independent auditor control (not Freebuff's). A key is generated and
+   IMMEDIATELY published. Any meaningful secrecy lemma MUST be falsified. */
+rule Leak:
+  [ Fr(~k) ] --[ SessionKey(~k) ]-> [ Out(~k) ]
+
+/* Form used by Freebuff's secrecy/forward_secrecy/hybrid_* lemmas */
+lemma freebuff_form_secrecy:
+  "not (Ex k #i. SessionKey(k)@i & KU(k)@i)"
+
+/* Standard form */
+lemma standard_form_secrecy:
+  "All k #i. SessionKey(k)@i ==> not (Ex #j. K(k)@j)"
+
+/* Sanity: the leak is reachable */
+lemma leak_reachable:
+  exists-trace "Ex k #i #j. SessionKey(k)@i & K(k)@j"
+end
