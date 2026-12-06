@@ -32,10 +32,15 @@ PROVED, last-resort branch, with honest-execution witnesses in the same run: ses
 classical-break, PQ-break), P3-id (base, classical-break), P5-pin, P7-id. Tamarin: OPK single use, no OT replay, no
 LR replay (unbounded cache), no acceptance after prune.
 
+PROVED, one-time-prekey branch: P1/P2 (`base-ot-sec`), P5-pin (`diagnostics/ot-light-P5-pin`), and — amendment-1,
+evidence `audit-reports/evidence-0.13.0-category-i3-claude-completion-amendment-1/` — P3-id
+(`diagnostics/ot-light-P3-id`, 6410 s) and P7-id (`diagnostics/ot-light-P7-id`, 6409 s), each with N1–N6 witnesses.
+
 REFUTED: original P5 (over-stated; corrected), P8-lr (no initial FS on the last-resort path — design limitation),
 both-break controls.
 
-INCONCLUSIVE: one-time-prekey branch whole-model runs; P3 full, P3-t, P5 unconditional, P6, P8-ot.
+INCONCLUSIVE: one-time-prekey branch whole-group runs and injective forms (P4-id-inj: `ot-light-P4-id-inj` TIMEOUT
+10800 s; P7-id-inj); P3 full, P3-t, P5 unconditional, P6, P8-ot.
 
 ## Tractability lessons (do not repeat)
 
