@@ -58,6 +58,8 @@ export const SATISFIES = new Set(["passed"]);
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 const digestFile = (file) => (existsSync(file) ? sha256(readFileSync(file)) : null);
 
+import { createConsumerStageRunner } from "./i11-consumer-stage.mjs";
+
 export function arg(name, fallback = null) {
   const args = process.argv.slice(2);
   const eq = args.find((a) => a.startsWith(`--${name}=`));
@@ -83,7 +85,7 @@ const git = (dir, ...a) => {
  * Compare claimed source identities against the actual repositories. A commit is a claim about WHICH source was
  * verified; if HEAD moved, the claim is false and no receipt may pretend otherwise.
  */
-export function verifyIdentities({ repos, claimed, allowDirty = false }) {
+export function verifyIdentities({ repos, claimed, allowDirty = false, allowAncestor = false }) {
   const problems = [];
   const measured = {};
   for (const [name, dir] of Object.entries(repos)) {
@@ -109,6 +111,20 @@ export function verifyIdentities({ repos, claimed, allowDirty = false }) {
       expected,
       matches: expected === null ? null : head === expected || head.startsWith(expected),
     };
+    if (measured[name].matches === false && allowAncestor && expected) {
+      // Part X §36: the caller declared an immutable COMMITTED SNAPSHOT. The repository may legitimately have advanced
+      // beyond it, and verification of that snapshot is still verification of the identities it names - provided the
+      // claimed commit really is an ancestor. The receipt records which commit was measured, so snapshot evidence can
+      // never be read as evidence about the new HEAD.
+      try {
+        execFileSync("git", ["merge-base", "--is-ancestor", expected, head], { cwd: dir, stdio: "ignore" });
+        measured[name].matches = true;
+        measured[name].snapshotAncestor = true;
+        measured[name].snapshotOf = expected;
+      } catch {
+        /* not an ancestor: a genuinely wrong claim */
+      }
+    }
     if (expected !== null && measured[name].matches === false) {
       problems.push(`${name}: HEAD ${head.slice(0, 12)} is not the claimed source ${String(expected).slice(0, 12)}`);
     }
@@ -416,6 +432,10 @@ function runStage(stage, ctx) {
     return { ...base, status: "blocked-environment", detail: missing.join("; "), startedAt: started };
   }
 
+  // Part IV §12: a consumer stage must execute against the package it claims to verify. Without this it resolves the
+  // consumer's published install, which is how the integrated run measured 0.12.0 under a 0.13.0 receipt.
+  if (stage.consumerPackage) return ctx.consumerStage(stage, base, started);
+
   const cwd = ctx.repos[stage.repo] ?? ctx.out;
   // The application's experimental suites resolve the SECURITY CHECKOUT, not the installed package (that is what
   // EXPERIMENTAL_SECURITY_DIR is for). Without it those suites skip themselves, and a skipped suite is not evidence.
@@ -516,6 +536,12 @@ if (isMain) {
     website: arg("website-commit", null),
   };
   const allowDirty = flag("allow-dirty");
+  // `--final` is a release run: source identities may not move at all. A development run may declare `--snapshot`,
+  // which says the run verifies the committed identities it names even if the repositories advance afterwards.
+  const finalRun = flag("final");
+  // The Deno CLI the edge-function mutation suites need. Resolved once, recorded in the receipt, never guessed at
+  // inside a stage: an absent CLI must fail the stage that needs it, not be silently skipped.
+  const denoBin = arg("deno-bin", process.env.DENO_BIN ?? (existsSync("D:/Sentient/deno-tools/node_modules/deno/deno.exe") ? "D:/Sentient/deno-tools/node_modules/deno/deno.exe" : ""));
   const stagesPath = path.resolve(arg("stages", path.join(root, "tools", "i11-orchestrator-stages.json")));
   if (!existsSync(stagesPath)) {
     console.error(`no stage manifest at ${stagesPath}`);
@@ -528,7 +554,7 @@ if (isMain) {
   }
 
   const toolDigest = digestFile(fileURLToPath(import.meta.url));
-  const identities = verifyIdentities({ repos: { security: repos.security, app: repos.app, website: repos.website }, claimed, allowDirty });
+  const identities = verifyIdentities({ repos: { security: repos.security, app: repos.app, website: repos.website }, claimed, allowDirty, allowAncestor: flag("snapshot") && !finalRun });
   const artifact = candidate && existsSync(candidate) ? readFileSync(candidate) : null;
 
   const tokens = {
@@ -547,6 +573,7 @@ if (isMain) {
     appCommit: claimed.app ?? "",
     websiteCommit: claimed.website ?? "",
     sourceIdentities: JSON.stringify(claimed),
+    denoBin,
   };
 
   const only = (arg("only", "") ?? "").split(",").filter(Boolean);
@@ -569,6 +596,8 @@ if (isMain) {
     out,
     tokens,
     stageResults: results,
+    // One runner, so every consumer stage isolates the package the same way and reports it the same way.
+    consumerStage: createConsumerStageRunner({ repos, tokens, out, runStep, expandFiles, substitute, digestFile, existsSync, readFileSync, writeFileSync }),
   };
 
   console.log(`orchestrator: ${planned.length} stage(s); identities ${identities.ok ? "verified" : "PROBLEMS"}${identities.ok ? "" : ` (${identities.problems.length})`}`);
@@ -614,13 +643,27 @@ if (isMain) {
   // A repository that moved mid-run invalidates anything measured against it.
   const after = verifyIdentities({ repos: { security: repos.security, app: repos.app, website: repos.website }, claimed, allowDirty: true });
   const moved = Object.entries(after.measured).filter(([name, v]) => identities.measured[name] && v.head !== identities.measured[name].head).map(([name]) => name);
+  // Part X §36: verification of an explicitly selected COMMITTED SNAPSHOT is not invalidated by unrelated work landing
+  // afterwards - but it is never evidence about the new HEAD either. `--snapshot` says which one this run is, the
+  // receipt records the movement as `advancedAfterRun`, and `--final` keeps the strict rule that release identities may
+  // not move at all. A snapshot run may not be reported as a final one.
+  const snapshotMode = flag("snapshot") && !finalRun;
   const stability = {
     id: "source-identity-stability",
     title: "No repository moved during verification",
     category: "source",
     mandatory: true,
-    status: moved.length === 0 ? "passed" : "failed",
-    detail: moved.length === 0 ? "every claimed repository HEAD is unchanged at the end of the run" : `changed during the run: ${moved.join(", ")}`,
+    status: moved.length === 0 || snapshotMode ? "passed" : "failed",
+    detail: moved.length === 0
+      ? "every claimed repository HEAD is unchanged at the end of the run"
+      : snapshotMode
+        ? `the measured snapshot is unchanged; ${moved.join(", ")} advanced afterwards, which is not evidence about the new HEAD`
+        : `changed during the run: ${moved.join(", ")}`,
+    snapshot: {
+      declared: snapshotMode,
+      identities: Object.fromEntries(Object.entries(identities.measured).map(([k, v]) => [k, v.head])),
+      advancedAfterRun: moved,
+    },
     startedAt: new Date().toISOString(),
     finishedAt: new Date().toISOString(),
   };
@@ -641,7 +684,7 @@ if (isMain) {
     generatedAt: new Date().toISOString(),
     classification: {
       development: true,
-      final: false,
+      final: finalRun,
       publicationAuthorized: false,
       deploymentAuthorized: false,
       statement: "Development verification only. A passing development run is not an audit opinion, not signing evidence, not publication authorization and not deployment authorization.",

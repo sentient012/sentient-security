@@ -353,3 +353,117 @@ test("external stages are blocked-external and count against a mandatory pass", 
     rmSync(fx.dir, { recursive: true, force: true });
   }
 });
+
+/* --- Part IV §12/§38: isolated consumer resolution -------------------------------------------------------- */
+
+test("a consumer stage without a candidate fails instead of measuring the installed package", () => {
+  const fx = fixture();
+  try {
+    const stages = writeStages(fx.dir, [
+      { id: "consumer-suite", title: "consumer", category: "application", repo: "app", files: { dir: ".", patterns: ["*.test.mjs"] }, consumerPackage: { requireExports: ["./session/checkpoint-state"] }, mandatory: true },
+    ]);
+    // The harness must exist here, or this test would exercise the missing-harness branch instead.
+    mkdirSync(path.join(fx.security, "tools"), { recursive: true });
+    writeFileSync(path.join(fx.security, "tools", "i11-consumer-harness.mjs"), "");
+    // Everything except --candidate: the point is that the stage cannot silently resolve the consumer's own install.
+    const args = baseArgs(fx, stages).filter((a, i, all) => a !== "--candidate" && all[i - 1] !== "--candidate");
+    const { exit } = run(args);
+    assert.equal(exit, 1);
+    const receipt = readReceipt(fx);
+    assert.equal(stageOf(receipt, "consumer-suite").status, "failed");
+    assert.match(stageOf(receipt, "consumer-suite").detail, /needs --candidate/);
+  } finally {
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test("a consumer stage with no harness fails rather than falling back to the published install", () => {
+  const fx = fixture();
+  try {
+    writeFileSync(path.join(fx.app, "sample.test.mjs"), "import test from 'node:test';test('x',()=>{});");
+    const stages = writeStages(fx.dir, [
+      { id: "consumer-suite", title: "consumer", category: "application", repo: "app", files: { dir: ".", patterns: ["*.test.mjs"] }, consumerPackage: {}, mandatory: true },
+    ]);
+    const args = baseArgs(fx, stages).map((a) => (a === fx.security ? path.join(fx.dir, "no-harness") : a));
+    const { exit } = run(args);
+    assert.equal(exit, 1);
+    const receipt = readReceipt(fx);
+    assert.equal(stageOf(receipt, "consumer-suite").status, "failed");
+    assert.match(stageOf(receipt, "consumer-suite").detail, /which does not exist/);
+  } finally {
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+/* --- Part X §36/§38: snapshot evidence vs final evidence -------------------------------------------------- */
+
+const movementFixture = () => {
+  const fx = fixture();
+  const committer = path.join(fx.dir, "commit-during-run.cjs");
+  writeFileSync(committer, [
+    "const { execFileSync } = require('node:child_process');",
+    `execFileSync('git', ['-C', ${JSON.stringify(fx.app)}, 'commit', '--allow-empty', '-q', '-m', 'moved']);`,
+    "console.log('# tests 1');console.log('# pass 1');",
+  ].join(String.fromCharCode(10)));
+  const stages = writeStages(fx.dir, [
+    { id: "moving-suite", title: "moves the repo", category: "synthetic", repo: "app", steps: [["node", committer]], mandatory: true },
+  ]);
+  return { fx, stages };
+};
+
+test("a declared snapshot stays valid when a repository advances afterwards", () => {
+  const { fx, stages } = movementFixture();
+  try {
+    const { exit } = run(baseArgs(fx, stages, ["--snapshot"]));
+    assert.equal(exit, 0);
+    const receipt = readReceipt(fx);
+    assert.equal(stageOf(receipt, "source-identity-stability").status, "passed");
+    assert.deepEqual(stageOf(receipt, "source-identity-stability").snapshot.advancedAfterRun, ["app"]);
+    assert.deepEqual(receipt.identities.movedDuringRun, ["app"]);
+    // It is a snapshot, not a final run, and the receipt must not claim otherwise.
+    assert.equal(receipt.classification.final, false);
+    assert.equal(receipt.overallOutcome, "development-verification-passed");
+  } finally {
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test("the same movement fails a final run even when a snapshot was declared", () => {
+  const { fx, stages } = movementFixture();
+  try {
+    const { exit } = run(baseArgs(fx, stages, ["--snapshot", "--final"]));
+    assert.equal(exit, 1);
+    const receipt = readReceipt(fx);
+    assert.equal(stageOf(receipt, "source-identity-stability").status, "failed");
+    assert.equal(stageOf(receipt, "source-identity-stability").snapshot.declared, false);
+    assert.equal(receipt.classification.final, true);
+  } finally {
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test("the compatibility manifest accepts a short claimed SHA that prefixes the full recorded one", () => {
+  const fx = fixture();
+  try {
+    const manifest = path.join(fx.dir, "manifest.json");
+    writeFileSync(manifest, JSON.stringify({
+      classification: { final: false },
+      payload: {
+        security: { archive: { sha256: sha256(readFileSync(fx.tgz)) }, commit: fx.commits.security },
+        app: { commit: fx.commits.app },
+        website: { commit: fx.commits.website },
+      },
+    }));
+    const stages = writeStages(fx.dir, [
+      { id: "compatibility-manifest-verification", title: "manifest", category: "compatibility", builtin: "compatibility-manifest", mandatory: true },
+    ]);
+    const short = fx.commits.app.slice(0, 12);
+    const args = baseArgs(fx, stages, ["--manifest", manifest]).map((a) => (a === fx.commits.app ? short : a));
+    const { exit } = run(args);
+    assert.equal(exit, 0);
+    const receipt = readReceipt(fx);
+    assert.equal(stageOf(receipt, "compatibility-manifest-verification").status, "passed");
+  } finally {
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});

@@ -2,6 +2,7 @@
   "schema": "sentient-i11-orchestrator-stages-v1",
   "version": 1,
   "_comment": "The I11 verification matrix (Part VII §24). Every stage names an EXISTING runner; nothing is re-implemented here. `mandatory` stages must pass for a development-verification pass. `external` stages are recorded as blocked-external: they need a physical device, an Apple toolchain, an independent auditor or a founder act. Placeholders {{candidate}}, {{candidateSha256}}, {{out}}, {{security}}, {{app}}, {{website}}, {{pg}}, {{evidence}} are substituted by the orchestrator.",
+  "_consumerIsolation": "A stage with `consumerPackage` executes against an ISOLATED install of the candidate (tools/i11-consumer-harness.mjs), not the consumer's published node_modules: requireExports names the subpaths that must resolve from the consumer, env is passed to the consumer run.",
   "stages": [
     {
       "id": "candidate-integrity",
@@ -29,6 +30,10 @@
     },
     {
       "id": "application-consumer-verification",
+      "consumerPackage": {
+        "requireExports": ["./session/checkpoint-state", "./session/ratchet-state", "./operations/restoration"],
+        "env": { "EXPERIMENTAL_SECURITY_DIR": "{{security}}", "DENO_BIN": "{{denoBin}}" }
+      },
       "title": "Application suite against its installed security package",
       "category": "application",
       "repo": "app",
@@ -38,6 +43,9 @@
     },
     {
       "id": "website-consumer-verification",
+      "consumerPackage": {
+        "requireExports": ["./session/checkpoint-state", "./session/witness", "./session/ratchet-state"]
+      },
       "title": "Website suite",
       "category": "website",
       "repo": "website",
@@ -62,6 +70,10 @@
     },
     {
       "id": "transparency-regression",
+      "consumerPackage": {
+        "requireExports": ["./session/checkpoint-state", "./session/ratchet-state"],
+        "env": { "EXPERIMENTAL_SECURITY_DIR": "{{security}}" }
+      },
       "title": "Key-transparency regression",
       "category": "transparency",
       "repo": "app",
@@ -71,6 +83,9 @@
     },
     {
       "id": "private-group-regression",
+      "consumerPackage": {
+        "requireExports": ["./session/anon-membership-v2", "./session/secret-ops"]
+      },
       "title": "Private group regression",
       "category": "private-group",
       "repo": "app",
