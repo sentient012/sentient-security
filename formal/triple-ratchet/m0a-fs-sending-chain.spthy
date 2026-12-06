@@ -1,0 +1,70 @@
+theory sentient_tr_v1_classical_fs
+begin
+
+/*
+  I4 model M0a - classical FORWARD SECRECY of the sending chain, isolated.
+
+  Why this file exists. In the full M0 (both directions, four reveal points,
+  multiple concurrent session instances) `fs_ec` was FALSIFIED with a
+  counterexample that reaches `~a0` through `Reveal_A_before`. Two different
+  explanations fit that trace: (a) a real forward-secrecy failure, or (b) an
+  interaction between *distinct session instances* that the lemma does not
+  exclude, because `!BRatchetPub` and `!InitSecret` are persistent and two
+  A_Init instances may therefore share them. Guessing between (a) and (b) would
+  be exactly the error this category must not make, so the question is isolated
+  here.
+
+  This model keeps ONLY the sending-chain story: init, one send, one compromise
+  of the *post-send* persisted state. There is no `Reveal_A_before`, no second
+  direction, no second ratchet. If `fs_ec_send` verifies here, classical FS of
+  the sending chain holds under the stated contract and the full-model
+  falsification is attributable to the model's cross-instance interaction rather
+  than to the implementation.
+*/
+
+builtins: hashing, diffie-hellman, symmetric-encryption
+
+rule Gen_Init_Secret:
+  [ Fr(~skEc) ] --> [ !InitSecret(~skEc) ]
+
+rule B_Publish_Ratchet_Key:
+  [ Fr(~b0), !InitSecret(skEc) ]
+  -->
+  [ !BRatchetPub('g'^~b0), Out('g'^~b0) ]
+
+rule A_Init:
+  [ Fr(~a0), !InitSecret(skEc), !BRatchetPub(pkB) ]
+  --[ InitA(skEc) ]->
+  [ StA0(~a0, pkB, h(<skEc, pkB^~a0, 'rk'>), h(<skEc, pkB^~a0, 'ck'>)) ]
+
+rule A_Send0:
+  [ StA0(a, dhr, rk, cks) ]
+  --[ Sent('A', 'm'), MsgKey(h(<cks, 'mk', 'ad'>)) ]->
+  [ StA0b(a, dhr, rk, h(<cks, 'ck'>))
+  , Out(<'ec', 'g'^a, senc('m', h(<cks, 'mk', 'ad'>))>)
+  ]
+
+// The state an attacker reads off the device after the message was sent.
+rule Reveal_A_after:
+  [ StA0b(a, dhr, rk, cks) ]
+  --[ StateReveal('Aafter') ]->
+  [ Out(<rk, cks>), Out(a) ]
+
+lemma executable_send:
+  exists-trace "Ex #i. Sent('A', 'm') @ i"
+
+lemma executable_compromise:
+  exists-trace "Ex #i. StateReveal('Aafter') @ i"
+
+// Both events, in the order the lemma needs, are mutually reachable.
+lemma executable_send_then_compromise:
+  exists-trace
+  "Ex mk #i #j. MsgKey(mk) @ i & StateReveal('Aafter') @ j & #i < #j"
+
+// Classical forward secrecy of the sending chain.
+lemma fs_ec_send:
+  "All mk #i #j.
+     MsgKey(mk) @ i & StateReveal('Aafter') @ j & #i < #j
+     ==> not (Ex #k. K(mk) @ k)"
+
+end

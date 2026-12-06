@@ -1,0 +1,118 @@
+theory sentient_tr_v1_classical_pcs
+begin
+
+/*
+  I4 model M0b - classical POST-COMPROMISE SECURITY, isolated.
+
+  Same isolation method as M0a. The full M0 falsified `pcs_ec_after_step`; this
+  model keeps only the story that lemma is about:
+
+      Alice inits -> sends -> COMPROMISE of her persisted state -> Bob answers ->
+      Alice performs a DH ratchet step with FRESH randomness -> Alice sends again
+
+  and asks whether the second key is secret. Nothing else is in the file: no
+  pre-compromise reveal, no responder reveal, no further rounds. If
+  `pcs_ec_after_step` verifies here, classical PCS holds under the stated
+  contract and the full-model falsification is attributable to the model's
+  concurrent-instance interaction.
+
+  RECOVERY EVENT, stated exactly. PCS is NOT claimed to be immediate. The lemma
+  requires the ordering compromise < DhStep('A') < second message, i.e. exactly
+  one fresh classical ratchet step after the compromise, and nothing about the
+  messages in between.
+
+  Compromise is the real persisted state: Reveal_A_after discloses rk, the
+  advanced sending chain cks and Alice's current DH private key. That is the
+  strongest realistic disclosure, and it is what makes the result non-trivial -
+  `dhB^a` is recomputable by the adversary, so the recovery must come from ~a1
+  being fresh, not from anything else.
+*/
+
+builtins: hashing, diffie-hellman, symmetric-encryption
+
+rule Gen_Init_Secret:
+  [ Fr(~skEc) ] --> [ !InitSecret(~skEc) ]
+
+rule B_Publish_Ratchet_Key:
+  [ Fr(~b0), !InitSecret(skEc) ]
+  -->
+  [ BRatchetSeed(~b0, skEc), !BRatchetPub('g'^~b0), Out('g'^~b0) ]
+
+rule A_Init:
+  [ Fr(~a0), !InitSecret(skEc), !BRatchetPub(pkB) ]
+  --[ InitA(skEc) ]->
+  [ StA0(~a0, pkB, h(<skEc, pkB^~a0, 'rk'>), h(<skEc, pkB^~a0, 'ck'>)) ]
+
+rule A_Send0:
+  [ StA0(a, dhr, rk, cks) ]
+  --[ Sent('A', 'm'), MsgKey(h(<cks, 'mk', 'ad'>)) ]->
+  [ StA0b(a, dhr, rk, h(<cks, 'ck'>))
+  , Out(<'ec', 'g'^a, senc('m', h(<cks, 'mk', 'ad'>))>)
+  ]
+
+rule B_Recv:
+  [ Fr(~b1)
+  , BRatchetSeed(b0, skEc)
+  , In(<'ec', dhA, senc(m, h(<h(<skEc, dhA^b0, 'ck'>), 'mk', 'ad'>))>)
+  ]
+  --[ Recv('B', m)
+    , MsgKey(h(<h(<skEc, dhA^b0, 'ck'>), 'mk', 'ad'>))
+    , DhStep('B') ]->
+  [ StB0(~b1, dhA, h(<h(<skEc, dhA^b0, 'rk'>), dhA^~b1, 'rk'>),
+                    h(<h(<skEc, dhA^b0, 'rk'>), dhA^~b1, 'ck'>),
+                    h(<h(<skEc, dhA^b0, 'ck'>), 'ck'>))
+  , Out('g'^~b1)
+  ]
+
+rule B_Send0:
+  [ StB0(b, dhr, rk, cks, ckr) ]
+  --[ Sent('B', 'm2'), MsgKey(h(<cks, 'mk', 'ad'>)) ]->
+  [ StB0b(b, dhr, rk, h(<cks, 'ck'>), ckr)
+  , Out(<'ec', 'g'^b, senc('m2', h(<cks, 'mk', 'ad'>))>)
+  ]
+
+// Compromise: Alice's persisted state after her first send.
+rule Reveal_A_after:
+  [ StA0b(a, dhr, rk, cks) ]
+  --[ StateReveal('Aafter') ]->
+  [ Out(<rk, cks>), Out(a) ]
+
+// Alice receives Bob's reply and ratchets with FRESH randomness ~a1.
+rule A_Recv:
+  [ Fr(~a1)
+  , StA0b(a, dhr, rk, cks)
+  , In(<'ec', dhB, senc(m, h(<h(<rk, dhB^a, 'ck'>), 'mk', 'ad'>))>)
+  ]
+  --[ Recv('A', m)
+    , MsgKey(h(<h(<rk, dhB^a, 'ck'>), 'mk', 'ad'>))
+    , DhStep('A') ]->
+  [ StA1(~a1, dhB, h(<h(<rk, dhB^a, 'rk'>), dhB^~a1, 'rk'>),
+                    h(<h(<rk, dhB^a, 'rk'>), dhB^~a1, 'ck'>)) ]
+
+rule A_Send1:
+  [ StA1(a, dhr, rk, cks) ]
+  --[ Sent('A', 'm3'), MsgKey(h(<cks, 'mk', 'ad'>)) ]->
+  [ StA1b(a, dhr, rk, h(<cks, 'ck'>))
+  , Out(<'ec', 'g'^a, senc('m3', h(<cks, 'mk', 'ad'>))>)
+  ]
+
+lemma executable_round_trip:
+  exists-trace
+  "Ex #i1 #j1 #i2 #j2.
+     Sent('A', 'm') @ i1 & Recv('B', 'm') @ j1 &
+     Sent('B', 'm2') @ i2 & Recv('A', 'm2') @ j2"
+
+// The exact event ordering the PCS lemma talks about must be reachable, or the
+// lemma would be true by emptiness.
+lemma executable_pcs_scenario:
+  exists-trace
+  "Ex mk #i #j #s.
+     MsgKey(mk) @ i & StateReveal('Aafter') @ j & DhStep('A') @ s
+     & #j < #s & #s < #i"
+
+lemma pcs_ec_after_step:
+  "All mk #i #j #s.
+     MsgKey(mk) @ i & StateReveal('Aafter') @ j & DhStep('A') @ s & #j < #s & #s < #i
+     ==> not (Ex #k. K(mk) @ k)"
+
+end

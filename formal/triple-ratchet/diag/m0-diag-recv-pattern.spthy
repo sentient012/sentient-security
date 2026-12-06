@@ -1,0 +1,48 @@
+theory m0_diag_recv_pattern
+begin
+
+/*
+  I4 diagnostic D2. Same question as D1, different encoding: the receiver's
+  expected key is written INSIDE the `In` pattern instead of being constrained by
+  an `Eq` premise. Whichever of D1/D2 can fire decides the encoding used by M0,
+  M1 and M2; if neither can, the defect is the DH term and not the encoding.
+*/
+
+builtins: hashing, diffie-hellman, symmetric-encryption
+
+rule Gen_Init_Secret:
+  [ Fr(~skEc) ] --> [ !InitSecret(~skEc) ]
+
+rule B_Publish_Ratchet_Key:
+  [ Fr(~b0), !InitSecret(skEc) ]
+  -->
+  [ BRatchetSeed(~b0, skEc), !BRatchetPub('g'^~b0), Out('g'^~b0) ]
+
+rule A_Init:
+  [ Fr(~a0), !InitSecret(skEc), !BRatchetPub(pkB) ]
+  --[ InitA(skEc) ]->
+  [ StA(~a0, pkB, h(<skEc, pkB^~a0, 'rk'>), h(<skEc, pkB^~a0, 'ck'>)) ]
+
+rule A_Send:
+  [ Fr(~m), StA(a, dhr, rk, cks) ]
+  --[ Sent('A', ~m), MsgKey(h(<cks, 'mk', 'ad'>)) ]->
+  [ StA(a, dhr, rk, h(<cks, 'ck'>))
+  , Out(<'ec', 'g'^a, senc(~m, h(<cks, 'mk', 'ad'>))>)
+  ]
+
+rule B_Recv:
+  [ Fr(~b1)
+  , BRatchetSeed(b0, skEc)
+  , In(<'ec', dhA, senc(m, h(<h(<skEc, dhA^b0, 'ck'>), 'mk', 'ad'>))>)
+  ]
+  --[ Recv('B', m), MsgKey(h(<h(<skEc, dhA^b0, 'ck'>), 'mk', 'ad'>)), DhStep('B') ]->
+  [ StB(~b1, dhA, h(<h(<skEc, dhA^b0, 'rk'>), dhA^~b1, 'rk'>),
+                    h(<h(<skEc, dhA^b0, 'rk'>), dhA^~b1, 'ck'>),
+                    h(<skEc, dhA^b0, 'ck'>))
+  , Out('g'^~b1)
+  ]
+
+lemma can_receive:
+  exists-trace "Ex m #i. Recv('B', m) @ i"
+
+end

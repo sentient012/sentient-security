@@ -1,0 +1,237 @@
+theory sentient_tr_v1_classical_dr
+begin
+
+/*
+  ============================================================================
+  Category I4 formal model M0 - the CLASSICAL half of sentient-tr-v1.
+  ============================================================================
+
+  Scope. The Double Ratchet half ONLY: X25519 DH ratchet, root-key evolution,
+  sending/receiving chain evolution, message keys, state compromise. The
+  post-quantum (ML-KEM SCKA) half is M1; their composition is M2.
+
+  Abstraction map (production -> model):
+
+    HKDF-SHA256(salt=s, ikm=i, info=L, 32)      ->  h(<s, i, L>)
+    HMAC-SHA-256(ck, 0x01)  [kdfCk .mk]         ->  h(<ck, 'mk'>)
+    HMAC-SHA-256(ck, 0x02)  [kdfCk .ck]         ->  h(<ck, 'ck'>)
+    kdfRk(rk, dh) = (rk', ck')                  ->  ( h(<rk, dh, 'rk'>),
+                                                      h(<rk, dh, 'ck'>) )
+    X25519                                      ->  builtin diffie-hellman
+    XChaCha20-Poly1305(key, nonce, ad).encrypt  ->  senc(m, mk)
+    AEAD associated data = ad || canonical(header) -> folded into mk as 'ad'
+
+  h/1 is a random oracle. Standard symbolic abstraction of HKDF/HMAC-SHA-256, and
+  an ASSUMPTION, not a theorem. No computational claim is made here.
+
+  ENCODING, measured rather than assumed (diag/m0-diag-recv*.spthy). The
+  receiver's expected key is written INSIDE the `In` pattern, never bound loosely
+  and constrained by an `Eq` premise. Under `Eq`, `can_receive` is FALSIFIED (no
+  trace) on otherwise identical rules; under pattern matching it is verified in 9
+  steps. A rule that cannot fire yields vacuous "verified" secrecy lemmas - the
+  exact defect class that made the Category I3 establishment models vacuous. This
+  model therefore contains no `Eq` fact at all.
+
+  PHASE BOUNDING, and why it is not cosmetic. An earlier revision of this file let
+  each party send an arbitrary number of messages. Tamarin then diverges on the
+  secrecy lemmas, because the chain is unbounded in the backward search: a first
+  attempt exhausted 147 s without a result. The transitions here are therefore
+  phase-tagged so that each fires AT MOST ONCE per session (StA0 -> StA0b ->
+  StA1 -> StA1b, StB0 -> StB0b). The bound is on the number of transitions, not on
+  counter values, and it is stated so that nothing here is reported as an
+  unbounded proof.
+
+  FIDELITY POINT that changes a result. Production advances the receiving chain
+  (`state.ckr = step.ck`) BEFORE a message key is handed out, and never stores the
+  message key. The persisted responder state therefore holds the ADVANCED ckr, not
+  the one that produced the received message's key. B_Send0 advances ckr for that
+  reason. Modelling it unadvanced would have made `fs_ec_responder` fail for a
+  reason belonging to the model, not to the implementation.
+
+  Plaintexts are the public constants 'm', 'm2', 'm3': the content of a message is
+  irrelevant to message-key secrecy and a fresh plaintext only enlarges the search.
+
+  Initial session (the I3 contract). !InitSecret(skEc) is the classical shared
+  secret PQXDH hands to the ratchet. NO RULE REVEALS IT. Every result below is
+  CONDITIONAL on skEc being secret and agreed, the session ad bound, and Bob's
+  initial ratchet public key authenticated. I4 does not prove that, and at the I4
+  baseline I3 had not proved it either.
+*/
+
+builtins: hashing, diffie-hellman, symmetric-encryption
+
+// ---------------------------------------------------------------------------
+// Initial session material
+// ---------------------------------------------------------------------------
+
+rule Gen_Init_Secret:
+  [ Fr(~skEc) ]
+  -->
+  [ !InitSecret(~skEc) ]
+
+// Bob's first ratchet key pair. In production it arrives authenticated through
+// PQXDH (signed prekey); that authentication is the I3 contract, not modelled.
+rule B_Publish_Ratchet_Key:
+  [ Fr(~b0), !InitSecret(skEc) ]
+  -->
+  [ BRatchetSeed(~b0, skEc)
+  , !BRatchetPub('g'^~b0)
+  , Out('g'^~b0)
+  ]
+
+// Alice = initiator. initInitiator(): dh = DH(a0, pubB); kdfRk(skEc, dh).
+rule A_Init:
+  [ Fr(~a0), !InitSecret(skEc), !BRatchetPub(pkB) ]
+  --[ InitA(skEc) ]->
+  [ StA0(~a0, pkB, h(<skEc, pkB^~a0, 'rk'>), h(<skEc, pkB^~a0, 'ck'>)) ]
+
+// ---------------------------------------------------------------------------
+// Direction 1: Alice sends, Bob ratchets and answers
+// ---------------------------------------------------------------------------
+
+rule A_Send0:
+  [ StA0(a, dhr, rk, cks) ]
+  --[ Sent('A', 'm'), MsgKey(h(<cks, 'mk', 'ad'>)) ]->
+  [ StA0b(a, dhr, rk, h(<cks, 'ck'>))
+  , Out(<'ec', 'g'^a, senc('m', h(<cks, 'mk', 'ad'>))>)
+  ]
+
+// decryptWith(): new dh -> DH ratchet step. rk1/ckr1 from DH(dhs, dhr); a FRESH
+// ratchet key pair; rk2/cks from DH(newpriv, dhr). ckr is advanced on use.
+rule B_Recv:
+  [ Fr(~b1)
+  , BRatchetSeed(b0, skEc)
+  , In(<'ec', dhA, senc(m, h(<h(<skEc, dhA^b0, 'ck'>), 'mk', 'ad'>))>)
+  ]
+  --[ Recv('B', m)
+    , MsgKey(h(<h(<skEc, dhA^b0, 'ck'>), 'mk', 'ad'>))
+    , DhStep('B') ]->
+  [ StB0(~b1, dhA, h(<h(<skEc, dhA^b0, 'rk'>), dhA^~b1, 'rk'>),
+                    h(<h(<skEc, dhA^b0, 'rk'>), dhA^~b1, 'ck'>),
+                    h(<h(<skEc, dhA^b0, 'ck'>), 'ck'>))
+  , Out('g'^~b1)
+  ]
+
+rule B_Send0:
+  [ StB0(b, dhr, rk, cks, ckr) ]
+  --[ Sent('B', 'm2'), MsgKey(h(<cks, 'mk', 'ad'>)) ]->
+  [ StB0b(b, dhr, rk, h(<cks, 'ck'>), ckr)
+  , Out(<'ec', 'g'^b, senc('m2', h(<cks, 'mk', 'ad'>))>)
+  ]
+
+// ---------------------------------------------------------------------------
+// Direction 2: Alice ratchets on Bob's reply, then sends again
+// ---------------------------------------------------------------------------
+
+rule A_Recv:
+  [ Fr(~a1)
+  , StA0b(a, dhr, rk, cks)
+  , In(<'ec', dhB, senc(m, h(<h(<rk, dhB^a, 'ck'>), 'mk', 'ad'>))>)
+  ]
+  --[ Recv('A', m)
+    , MsgKey(h(<h(<rk, dhB^a, 'ck'>), 'mk', 'ad'>))
+    , DhStep('A') ]->
+  [ StA1(~a1, dhB, h(<h(<rk, dhB^a, 'rk'>), dhB^~a1, 'rk'>),
+                    h(<h(<rk, dhB^a, 'rk'>), dhB^~a1, 'ck'>)) ]
+
+rule A_Send1:
+  [ StA1(a, dhr, rk, cks) ]
+  --[ Sent('A', 'm3'), MsgKey(h(<cks, 'mk', 'ad'>)) ]->
+  [ StA1b(a, dhr, rk, h(<cks, 'ck'>))
+  , Out(<'ec', 'g'^a, senc('m3', h(<cks, 'mk', 'ad'>))>)
+  ]
+
+// ---------------------------------------------------------------------------
+// Compromise: the persisted session state, at the moments that matter
+// ---------------------------------------------------------------------------
+
+// Before Alice has sent anything.
+rule Reveal_A_before:
+  [ StA0(a, dhr, rk, cks) ]
+  --[ StateReveal('Abefore') ]->
+  [ Out(<rk, cks>), Out(a) ]
+
+// After Alice sent once: this is the state an attacker reads off the device.
+rule Reveal_A_after:
+  [ StA0b(a, dhr, rk, cks) ]
+  --[ StateReveal('Aafter') ]->
+  [ Out(<rk, cks>), Out(a) ]
+
+// After Alice ratcheted and sent again.
+rule Reveal_A_ratcheted:
+  [ StA1b(a, dhr, rk, cks) ]
+  --[ StateReveal('Aratchet') ]->
+  [ Out(<rk, cks>), Out(a) ]
+
+rule Reveal_B:
+  [ StB0b(b, dhr, rk, cks, ckr) ]
+  --[ StateReveal('B') ]->
+  [ Out(<rk, cks, ckr>), Out(b) ]
+
+// ---------------------------------------------------------------------------
+// Non-vacuity
+// ---------------------------------------------------------------------------
+
+lemma executable_both_directions:
+  exists-trace
+  "Ex #i1 #j1 #i2 #j2.
+     Sent('A', 'm') @ i1 & Recv('B', 'm') @ j1 &
+     Sent('B', 'm2') @ i2 & Recv('A', 'm2') @ j2"
+
+lemma executable_dh_step:
+  exists-trace "Ex #i. DhStep('A') @ i"
+
+lemma executable_compromise:
+  exists-trace "Ex #i. StateReveal('Aafter') @ i"
+
+// ---------------------------------------------------------------------------
+// Forward secrecy
+// ---------------------------------------------------------------------------
+
+// FS: a message key derived before a compromise of the state that produced it is
+// never known to the adversary. Time-qualified on purpose: keys derived AFTER a
+// compromise are PCS, a different lemma.
+lemma fs_ec:
+  "All mk #i #j.
+     MsgKey(mk) @ i & StateReveal('Aafter') @ j & #i < #j
+     ==> not (Ex #k. K(mk) @ k)"
+
+// Same statement for the responder, which exercises the receiving-chain advance.
+lemma fs_ec_responder:
+  "All mk #i #j.
+     MsgKey(mk) @ i & StateReveal('B') @ j & #i < #j
+     ==> not (Ex #k. K(mk) @ k)"
+
+// ---------------------------------------------------------------------------
+// Post-compromise security
+// ---------------------------------------------------------------------------
+
+// PCS: after Alice's state is compromised, a message key derived only after she
+// performs a DH ratchet step with FRESH randomness is secret again. Recovery is
+// NOT immediate; #j < #s < #i is the entire content of the claim.
+lemma pcs_ec_after_step:
+  "All mk #i #j #s.
+     MsgKey(mk) @ i & StateReveal('Aafter') @ j & DhStep('A') @ s & #j < #s & #s < #i
+     ==> not (Ex #k. K(mk) @ k)"
+
+// ---------------------------------------------------------------------------
+// Discriminating controls. These MUST be falsified. If any verified, the lemma
+// above would be vacuous or the model would be hiding the compromise.
+// ---------------------------------------------------------------------------
+
+// Compromise BEFORE the message is sent, with no ratchet afterwards: the key is
+// readable.
+lemma control_compromise_before_send:
+  "All mk #i #j.
+     MsgKey(mk) @ i & StateReveal('Abefore') @ j & #j < #i
+     ==> not (Ex #k. K(mk) @ k)"
+
+// Compromise AFTER the send but with NO fresh ratchet step: the next key is
+// readable, so recovery genuinely depends on the DH step.
+lemma control_pcs_without_step:
+  "All mk #i #j.
+     MsgKey(mk) @ i & StateReveal('Aafter') @ j & #j < #i
+     & not (Ex #s. DhStep('A') @ s)
+     ==> not (Ex #k. K(mk) @ k)"
+
+end

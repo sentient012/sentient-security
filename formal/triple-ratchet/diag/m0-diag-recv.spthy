@@ -1,0 +1,58 @@
+theory m0_diag_recv
+begin
+
+/*
+  I4 diagnostic D1. Isolation of ONE question: can the receiver's rule fire on
+  the sender's honest message at all?
+
+  If this lemma is falsified, the defect is in the receive-path encoding (DH
+  unification or the Eq premise), not in the protocol. Every larger model is
+  uninformative until this holds. This is the exact incremental discipline the
+  I3 session lacked: establish legitimate execution in the smallest model that
+  can exhibit it, before adding anything.
+*/
+
+builtins: hashing, diffie-hellman, symmetric-encryption
+
+rule Gen_Init_Secret:
+  [ Fr(~skEc) ] --> [ !InitSecret(~skEc) ]
+
+rule B_Publish_Ratchet_Key:
+  [ Fr(~b0), !InitSecret(skEc) ]
+  -->
+  [ BRatchetSeed(~b0, skEc), !BRatchetPub('g'^~b0), Out('g'^~b0) ]
+
+rule A_Init:
+  [ Fr(~a0), !InitSecret(skEc), !BRatchetPub(pkB) ]
+  --[ InitA(skEc) ]->
+  [ StA(~a0, pkB, h(<skEc, pkB^~a0, 'rk'>), h(<skEc, pkB^~a0, 'ck'>)) ]
+
+rule A_Send:
+  [ Fr(~m), StA(a, dhr, rk, cks) ]
+  --[ Sent('A', ~m), MsgKey(h(<cks, 'mk', 'ad'>)) ]->
+  [ StA(a, dhr, rk, h(<cks, 'ck'>))
+  , Out(<'ec', 'g'^a, senc(~m, h(<cks, 'mk', 'ad'>))>)
+  ]
+
+rule B_Recv:
+  [ Fr(~b1)
+  , BRatchetSeed(b0, skEc)
+  , In(<'ec', dhA, senc(m, mk)>)
+  , Eq(mk, h(<h(<skEc, dhA^b0, 'ck'>), 'mk', 'ad'>))
+  ]
+  --[ Recv('B', m), MsgKey(h(<h(<skEc, dhA^b0, 'ck'>), 'mk', 'ad'>)), DhStep('B') ]->
+  [ StB(~b1, dhA, h(<h(<skEc, dhA^b0, 'rk'>), dhA^~b1, 'rk'>),
+                    h(<h(<skEc, dhA^b0, 'rk'>), dhA^~b1, 'ck'>),
+                    h(<skEc, dhA^b0, 'ck'>))
+  , Out('g'^~b1)
+  ]
+
+// Question 1: does the honest message reach the receiver at all?
+lemma can_receive:
+  exists-trace "Ex m #i. Recv('B', m) @ i"
+
+// Question 2: does the SENDER produce its message at all?
+lemma can_send:
+  exists-trace "Ex m #i. MsgKey(m) @ i"
+
+end
