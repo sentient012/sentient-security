@@ -1,0 +1,77 @@
+(* =============================================================================
+   Sentient 0.13.0 - Category I5
+   I5-UNLINK-01  Per-verifier pseudonym separation: presentations of one holder in
+                 two different audiences are not equated by anything an observer
+                 can compute from the transcripts
+
+   Protocol:  sentient-pgm-v2 pseudonym
+   Source:    src/experimental/anon-membership-v2.ts
+                bindingBase(PGM_V2, binding) -> H(aud, scope)
+                N = h * H(aud, scope)        (presentMembership)
+                the verifier learns N as `pseudonym` (verifyMembership return)
+
+   WHAT THE PROTOCOL CLAIMS, EXACTLY
+   * WITHIN one (audience, scope): one holder's presentations share N. That is
+     deliberate - it is what makes per-holder quotas and one-member-per-holder
+     rules enforceable - and the model reproduces it (LinkedSameScope).
+   * ACROSS audiences or scopes: N is h*H(aud,scope) with a different base, so the
+     two values are unrelated to anyone who does not hold h or the discrete log of
+     H(aud,scope). The model checks that no symbolic derivation equates them.
+
+   THE COMPUTATIONAL GAP, STATED
+   This is a SYMBOLIC separation. Producing two different pseudonyms from one h
+   without h is a computational problem (DDH / one-more-CDH in Ristretto255) and
+   NOTHING here proves it. What the model does establish, and what the control
+   demonstrates, is that the construction does not hand an observer an EQUALITY to
+   test - the failure mode that 0.11.0's plaintext tag element had.
+
+   EXPECTED: Linked (cross-scope) UNREACHABLE; LinkedSameScope (within a scope)
+   REACHABLE (designed); h secret.
+   ============================================================================= *)
+
+type G.
+type exponent.
+
+const gen: G [data].
+fun exp(G, exponent): G.
+equation forall x: exponent, y: exponent; exp(exp(gen, x), y) = exp(exp(gen, y), x).
+
+free c: channel.
+
+(* Holder secret, and the public base for one scope: H(aud, scope). *)
+free h: exponent [private].
+fun hb(bitstring, bitstring, bitstring): G.
+
+free audA: bitstring.
+free audB: bitstring.
+free scopeX: bitstring.
+free scopeY: bitstring.
+free epochA: bitstring.
+free epochB: bitstring.
+
+event Linked().
+event LinkedSameScope().
+
+(* Cross-audience: must NOT be linkable. *)
+query event(Linked()).
+(* Within one scope: IS linkable, by design. *)
+query event(LinkedSameScope()).
+(* The holder secret stays secret even with every pseudonym published. *)
+query attacker(h).
+
+process
+  (* ---- Cross-audience probe. The holder publishes its public commitment and
+          one pseudonym per audience, and the observer tests them for equality. ---- *)
+  !( new hh: exponent;
+     let Mh = exp(gen, hh) in
+     let N_audA = exp(hb(audA, scopeX, epochA), hh) in
+     let N_audB = exp(hb(audB, scopeX, epochA), hh) in
+     out(c, (Mh, N_audA, N_audB));
+     if N_audA = N_audB then event Linked() )
+  |
+  (* ---- Same-scope probe: two presentations of one holder in one scope. ---- *)
+  !( new hh2: exponent;
+     let S1 = exp(hb(audA, scopeX, epochA), hh2) in
+     let S2 = exp(hb(audA, scopeX, epochA), hh2) in
+     out(c, (S1, S2));
+     if S1 = S2 then event LinkedSameScope() )

@@ -1,0 +1,64 @@
+(* =============================================================================
+   Sentient 0.13.0 - Category I5
+   CTRL-I5-BLIND-01  Sensitivity control for I5-BLIND-01
+
+   Identical to pv-i5-blind.pv except that the sealed record carries the tag key
+   a1 in the form the custodian path can return as a scalar - the failure shape of
+   transmitting the plaintext next to its ciphertext.
+
+   REQUIRED OUTCOME: `attacker(a1)` TRUE (query false). If the control also
+   reported a1 secret, the positive model's secrecy verdict would be an artefact of
+   the encoding rather than a property of the construction.
+   ============================================================================= *)
+
+type G.
+type exponent.
+
+const gen: G [data].
+const tagBase: G [data].
+fun exp(G, exponent): G.
+equation forall x: exponent, y: exponent; exp(exp(gen, x), y) = exp(exp(gen, y), x).
+
+free c: channel.
+
+free h: exponent [private].
+free a1: exponent [private].
+
+free macKey: exponent.
+free veSecret: exponent.
+
+free groupA: bitstring.
+free kid1: bitstring.
+free aud1: bitstring.
+free epoch1: exponent.
+free commitmentsLabel: bitstring.
+
+fun venc(G, exponent, G): bitstring.
+reduc forall A: G, k: exponent, q: exponent;
+  vopen(venc(A, k, exp(gen, q)), q) = A.
+
+(* THE REMOVED GUARANTEE: the record also carries the scalar itself. *)
+fun vencLeaky(G, exponent, exponent): bitstring.
+reduc forall A: G, a: exponent, q: exponent;
+  vopenLeaky(vencLeaky(A, a, q), q) = a.
+
+fun mac(bitstring, exponent): bitstring.
+
+event TagOpened().
+
+query attacker(a1).
+query attacker(h).
+
+process
+  !( new k: exponent;
+     let Mh = exp(gen, h) in
+     let Mtag = exp(tagBase, a1) in
+     let record = vencLeaky(Mtag, a1, veSecret) in
+     out(c, (Mh, Mtag, record)) )
+  |
+  !( in(c, Mh: G);
+     in(c, Mtag: G);
+     in(c, record: bitstring);
+     let opened = vopenLeaky(record, veSecret) in
+     ( event TagOpened();
+       out(c, mac(commitmentsLabel, macKey)) ) )

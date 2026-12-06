@@ -1,0 +1,56 @@
+(* =============================================================================
+   Sentient 0.13.0 - Category I5
+   CTRL-I5-REVOKE-01  Sensitivity control for I5-REVOKE-01
+
+   Identical to pv-i5-revoke.pv except that the issuer does not consult the
+   revocation registry, i.e. service_pgroup_issue_atomic without the revoked-tag
+   refusal.
+
+   REQUIRED OUTCOME: `event(IssuedToRemoved())` REACHABLE. Without it the
+   baseline's unreachability would only show that the event is dead code.
+   ============================================================================= *)
+
+type G.
+type exponent.
+
+const gen: G [data].
+fun exp(G, exponent): G.
+
+free c: channel.
+
+free sk_mac: bitstring [private].
+free revokedTag: G [private].
+
+free roleMember: bitstring.
+free groupA: bitstring.
+free epoch1: bitstring.
+free day100: bitstring.
+free a1: exponent [private].
+
+fun attrs(bitstring, bitstring, bitstring, bitstring): bitstring.
+fun mac(bitstring, bitstring): bitstring.
+fun tagOf(exponent): G.
+
+reduc forall x: exponent; elementOf(tagOf(x)) = exp(gen, x).
+reduc forall g: bitstring, r: bitstring, e: bitstring, d: bitstring;
+  roleOf(attrs(g, r, e, d)) = r.
+
+event IssuedFresh().
+event IssuedToRemoved().
+
+query event(IssuedToRemoved()).
+query event(IssuedFresh()).
+
+process
+  ( out(c, tagOf(a1)) )
+  |
+  ( new fresh: exponent; out(c, tagOf(fresh)) )
+  |
+  (* THE REMOVED GUARANTEE: no registry comparison at issuance. Every applicant,
+     including the removed one, is issued. *)
+  ( !( in(c, gt: G);
+       let element = elementOf(gt) in
+       ( event IssuedToRemoved();
+         let a = attrs(groupA, roleMember, epoch1, day100) in
+         ( event IssuedFresh();
+           out(c, mac(a, sk_mac)) ) ) ) )

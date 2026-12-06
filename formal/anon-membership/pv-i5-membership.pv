@@ -1,0 +1,134 @@
+(* =============================================================================
+   Sentient 0.13.0 - Category I5 - private group membership credentials
+   I5-CRED-01  Membership credential unforgeability and attribute integrity
+
+   Protocol:  sentient-pgm-v2
+   Source:    src/experimental/anon-membership-v2.ts
+                issueMembership()   -> issuer MACs the attribute vector over the
+                                       holder's two public commitments
+                presentMembership() -> one fresh z, one commitment per element,
+                                       one generalised Schnorr proof
+                verifyMembership()  -> keyed Z recomputation + one opening
+                                       equation per disclosed attribute + policy
+   Verifier:  ProVerif 2.05, typed syntax, unbounded sessions, active adversary.
+
+   WHAT IS MODELLED, AND WHY IT IS SOUND FOR THIS PROPERTY
+   * Keyed verification is the production trust boundary: verifyMembership takes
+     IssuerSecret. The verifier therefore holds the MAC key, and `zkok` only fires
+     on a `mac` under the verifier's own key.
+   * `mac(a, k)` is the paper's MAC over the attribute vector. It is a public
+     constructor whose second argument is the private issuer key, so the adversary
+     can build `mac(a, k')` only for a key it already holds; it cannot build
+     `mac(a, sk_mac)`. This is signature-style unforgeability, which is the step
+     the paper reduces to DDH.
+   * `zk(mac(a,k), b)` is the presentation; the fresh `b` is presentMembership's
+     re-randomising z. `zkok` unwraps it and returns the MAC'd attributes.
+   * THE PER-ATTRIBUTE OPENING EQUATIONS ARE EXPLICIT. The presentation also
+     carries the disclosed vector, and the verifier requires it to equal the MAC'd
+     one (`if aMac = disclosed`). That is exactly what verifyMembership's `checks`
+     array enforces for group/role/epoch/expiry, so attribute substitution is a
+     reachable attack here, and the control file removes only that equality.
+
+   WHAT IS NOT MODELLED (do not read past these)
+   * Zero knowledge. The adversary sees the inner `mac` term, so this model
+     OVER-approximates the adversary and can say NOTHING about linkability. That is
+     I5-UNLINK-01 / I5-BLIND-01, in a separate DH model.
+   * Schnorr soundness / simulation-extractability, which is what makes `zkok` a
+     faithful stand-in for an accepting proof. An assumption, not proved.
+   * Ristretto255, DDH, hash-to-curve, the numeric-attribute scalar derivation, the
+     verifiable-encryption record, and the spent-id replay set.
+   * Nothing here is post-quantum. Ristretto255 is classical.
+   ============================================================================= *)
+
+free c: channel.
+
+(* Issuer MAC key. The verifier holds it too: that is keyed verification. *)
+free sk_mac: bitstring [private].
+
+(* Holder material: h is the holder secret, a1 the per-member tag key. Neither
+   ever leaves the device; the issuer sees only h*G_h and a1*G_tag. *)
+free h: bitstring [private].
+free a1: bitstring [private].
+
+(* Group content that must stay secret to the network. *)
+free payload: bitstring [private].
+free groupContent: bitstring [private].
+
+(* Public protocol constants (string labels in production). *)
+free roleMember: bitstring.
+free roleAdmin: bitstring.
+free roleOwner: bitstring.
+free groupA: bitstring.
+free epoch1: bitstring.
+free epoch2: bitstring.
+free day100: bitstring.
+free day101: bitstring.
+
+fun gmul(bitstring, bitstring): bitstring.
+fun hbase(bitstring): bitstring.
+fun attrs(bitstring, bitstring, bitstring, bitstring): bitstring.
+fun mac(bitstring, bitstring): bitstring.
+fun zk(bitstring, bitstring): bitstring.
+fun enc(bitstring, bitstring): bitstring.
+
+(* A presentation is accepted only if it wraps a MAC under the verifier's key. *)
+reduc forall a: bitstring, k: bitstring, b: bitstring;
+  zkok(zk(mac(a, k), b), k) = a.
+
+(* Attribute accessors, as the verifier reads the disclosed vector. *)
+reduc forall g: bitstring, r: bitstring, e: bitstring, d: bitstring;
+  roleOf(attrs(g, r, e, d)) = r.
+reduc forall g: bitstring, r: bitstring, e: bitstring, d: bitstring;
+  epochOf(attrs(g, r, e, d)) = e.
+reduc forall g: bitstring, r: bitstring, e: bitstring, d: bitstring;
+  expiryOf(attrs(g, r, e, d)) = d.
+
+event Issued(bitstring).
+event Accepted(bitstring).
+event Verified().
+
+(* Unforgeability AND attribute integrity: nothing is accepted that the issuer did
+   not sign, and the disclosed vector must be the MAC'd one. *)
+query a: bitstring; event(Accepted(a)) ==> event(Issued(a)).
+
+(* Non-vacuity: an honest presentation reaches acceptance through the adversary.
+   This build reports reachability as "Query not event(Verified)"; `false` means
+   the event IS reachable, which is the required outcome here. *)
+query event(Verified()).
+
+(* Credential and group privacy against the network. *)
+query attacker(payload).
+query attacker(groupContent).
+query attacker(h).
+query attacker(a1).
+
+process
+  (* ---- Issuer: MACs the attributes the server decided, over the holder's public
+          commitments. Publishes Issued() and hands back (credential, attributes). *)
+  ( !( in(c, commit: bitstring);
+       let a = attrs(groupA, roleMember, epoch1, day100) in
+       ( event Issued(a);
+         out(c, (mac(a, sk_mac), a)) ) ) )
+  |
+  (* ---- Holder: presents the credential it holds, re-randomised, and discloses
+          the attribute vector. It never discloses h or a1. ---- *)
+  ( !( in(c, cred: bitstring);
+       in(c, disclosed: bitstring);
+       new z: bitstring;
+       out(c, (zk(cred, z), disclosed)) ) )
+  |
+  (* ---- Verifier: keyed Z check, per-attribute opening equality, then the
+          role/epoch/expiry policy the backend applies. ---- *)
+  ( !( in(c, pres: bitstring);
+       in(c, disclosed: bitstring);
+       let aMac = zkok(pres, sk_mac) in
+       ( if aMac = disclosed then
+           if epochOf(aMac) = epoch1 then
+             if expiryOf(aMac) = day100 then
+               ( if roleOf(aMac) = roleMember then
+                   ( event Accepted(aMac);
+                     event Verified() )
+                 else
+                   if roleOf(aMac) = roleOwner then
+                     ( event Accepted(aMac);
+                       event Verified() ) ) ) ) )

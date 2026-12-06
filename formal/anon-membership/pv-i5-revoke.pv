@@ -1,0 +1,81 @@
+(* =============================================================================
+   Sentient 0.13.0 - Category I5
+   I5-REVOKE-01  Removal is enforced at issuance: a tag element that has ever been
+                 registered as revoked cannot obtain a credential again
+
+   Protocol:  sentient-pgm-v2 + backend issuance path
+   Source:    src/experimental/anon-membership-v2.ts header section 4 ("what
+              enforces removal instead"): (i) issuance refusal inside the issuance
+              transaction; the element is never reused at any epoch.
+              docs/anon-membership.md 12.1.
+
+   WHAT IS MODELLED
+   The removed holder still holds a1, so it can recompute the tag element
+   a1*G_tag and ask for a new credential. The issuer compares the submitted
+   commitment against the revocation registry before MACing.
+
+   This is the issuance-time half of removal. The presentation-time half is the
+   epoch bump, modelled in pv-i5-epoch.pv, and the two are separate guarantees:
+   this file says nothing about presentations, and the epoch file says nothing
+   about issuance.
+
+   NOT MODELLED: the transactionality of the check (service_pgroup_issue_atomic
+   runs it inside the issuance transaction), and any registry that the operator
+   refuses to enforce.
+
+   EXPECTED (baseline): IssuedToRemoved UNREACHABLE, IssuedFresh REACHABLE.
+   ============================================================================= *)
+
+type G.
+type exponent.
+
+const gen: G [data].
+fun exp(G, exponent): G.
+
+free c: channel.
+
+free sk_mac: bitstring [private].
+
+(* Registry: the tag element of the removed member. Private, i.e. the adversary
+   does not know which element is registered; the removed holder can recompute its
+   own element, which is what the model uses. *)
+free revokedTag: G [private].
+
+free roleMember: bitstring.
+free groupA: bitstring.
+free epoch1: bitstring.
+free day100: bitstring.
+free a1: exponent [private].
+
+fun attrs(bitstring, bitstring, bitstring, bitstring): bitstring.
+fun mac(bitstring, bitstring): bitstring.
+fun tagOf(exponent): G.
+
+reduc forall x: exponent; elementOf(tagOf(x)) = exp(gen, x).
+reduc forall g: bitstring, r: bitstring, e: bitstring, d: bitstring;
+  roleOf(attrs(g, r, e, d)) = r.
+
+event IssuedFresh().
+event IssuedToRemoved().
+
+(* A revoked element must never yield a new credential. *)
+query event(IssuedToRemoved()).
+(* Non-vacuity: an unrevoked holder CAN be issued. *)
+query event(IssuedFresh()).
+
+process
+  (* Removed holder: knows a1, recomputes its element, asks for a credential. *)
+  ( out(c, tagOf(a1)) )
+  |
+  (* Ordinary applicant, whose element is not in the registry. *)
+  ( new fresh: exponent; out(c, tagOf(fresh)) )
+  |
+  (* Issuer: refuses a registered element, issues otherwise. *)
+  ( !( in(c, gt: G);
+       let element = elementOf(gt) in
+       ( if element = revokedTag then
+           ( event IssuedToRemoved() )
+         else
+           ( let a = attrs(groupA, roleMember, epoch1, day100) in
+             ( event IssuedFresh();
+               out(c, mac(a, sk_mac)) ) ) ) ) )

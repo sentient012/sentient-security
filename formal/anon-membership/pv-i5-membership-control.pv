@@ -1,0 +1,84 @@
+(* =============================================================================
+   Sentient 0.13.0 - Category I5
+   CTRL-I5-CRED-01  Sensitivity control for I5-CRED-01
+
+   Byte-identical to pv-i5-membership.pv except that the verifier applies policy
+   to the DISCLOSED attribute vector and does not require it to equal the MAC'd
+   one. That is verifyMembership with the per-attribute opening equations removed:
+   the credential is still unforgeable, but the cleartext vector is trusted.
+
+   REQUIRED OUTCOME: `event(Accepted(a)) ==> event(Issued(a))` is FALSIFIED with a
+   trace in which a credential issued as `roleMember` is presented as `roleOwner`.
+   If this query still held, the positive model's verdict would be attributable to
+   something other than the opening check, and could not be relied on.
+   ============================================================================= *)
+
+free c: channel.
+
+free sk_mac: bitstring [private].
+free h: bitstring [private].
+free a1: bitstring [private].
+free payload: bitstring [private].
+free groupContent: bitstring [private].
+
+free roleMember: bitstring.
+free roleAdmin: bitstring.
+free roleOwner: bitstring.
+free groupA: bitstring.
+free epoch1: bitstring.
+free epoch2: bitstring.
+free day100: bitstring.
+free day101: bitstring.
+
+fun gmul(bitstring, bitstring): bitstring.
+fun hbase(bitstring): bitstring.
+fun attrs(bitstring, bitstring, bitstring, bitstring): bitstring.
+fun mac(bitstring, bitstring): bitstring.
+fun zk(bitstring, bitstring): bitstring.
+fun enc(bitstring, bitstring): bitstring.
+
+reduc forall a: bitstring, k: bitstring, b: bitstring;
+  zkok(zk(mac(a, k), b), k) = a.
+
+reduc forall g: bitstring, r: bitstring, e: bitstring, d: bitstring;
+  roleOf(attrs(g, r, e, d)) = r.
+reduc forall g: bitstring, r: bitstring, e: bitstring, d: bitstring;
+  epochOf(attrs(g, r, e, d)) = e.
+reduc forall g: bitstring, r: bitstring, e: bitstring, d: bitstring;
+  expiryOf(attrs(g, r, e, d)) = d.
+
+event Issued(bitstring).
+event Accepted(bitstring).
+event Verified().
+
+query a: bitstring; event(Accepted(a)) ==> event(Issued(a)).
+query event(Verified()).
+query attacker(payload).
+query attacker(groupContent).
+query attacker(h).
+query attacker(a1).
+
+process
+  ( !( in(c, commit: bitstring);
+       let a = attrs(groupA, roleMember, epoch1, day100) in
+       ( event Issued(a);
+         out(c, (mac(a, sk_mac), a)) ) ) )
+  |
+  ( !( in(c, cred: bitstring);
+       in(c, disclosed: bitstring);
+       new z: bitstring;
+       out(c, (zk(cred, z), disclosed)) ) )
+  |
+  (* THE REMOVED GUARANTEE: policy is applied to the disclosed vector only. *)
+  ( !( in(c, pres: bitstring);
+       in(c, disclosed: bitstring);
+       let ignored = zkok(pres, sk_mac) in
+       ( if epochOf(disclosed) = epoch1 then
+           if expiryOf(disclosed) = day100 then
+             ( if roleOf(disclosed) = roleMember then
+                 ( event Accepted(disclosed);
+                   event Verified() )
+               else
+                 if roleOf(disclosed) = roleOwner then
+                   ( event Accepted(disclosed);
+                     event Verified() ) ) ) ) )

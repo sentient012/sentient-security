@@ -1,0 +1,90 @@
+(* =============================================================================
+   Sentient 0.13.0 - Category I5
+   I5-BLIND-01  Issuance blindness: an issuer holding the MAC key AND the
+                verifiable-encryption secret learns the tag ELEMENT, never the
+                holder secret h or the tag key a1
+
+   Protocol:  sentient-pgm-v2 issuance + sentient-pgm-ve-v1 record
+   Source:    src/experimental/anon-membership-v2.ts
+                holderCommitment(): holder = h*G_h, tag = a1*G_tag
+                sealTagRecord():    c1 = k*G_ve, c2 = a1*G_tag + k*Q
+                openDisclosure():   decryptElement(env, veSecret) -> the element
+              pgm/verifiable-encryption.ts for the scheme itself.
+
+   THE HONEST STATEMENT OF THE PRIVACY THIS PROVIDES
+   The issuer is an intended participant, not an outsider. At issuance it sees the
+   two commitments, and with the VE secret it can open a sealed record to the tag
+   ELEMENT a1*G_tag - which is exactly what individual revocation needs, and which
+   is a value the issuer already holds for that member.
+
+   What it must NOT obtain is h or a1: with a1 the issuer could present the
+   member's credential itself; with h it could compute every per-(audience, scope)
+   pseudonym and follow the member across the whole product. The model gives the
+   adversary both issuer secrets and asks for exactly those two values.
+
+   NOT MODELLED: the DDH separation between a1*G_tag and a1 (a discrete-log
+   assumption), and any notion of "the issuer cannot tell two issuance requests
+   apart" beyond the commitments it is given. The model is a secrecy statement,
+   not an equivalence.
+
+   EXPECTED: attacker(a1) FALSE, attacker(h) FALSE, and the tag element IS
+   recoverable (TagOpened reachable) so the model is not hiding the issuer's real
+   capability.
+   ============================================================================= *)
+
+type G.
+type exponent.
+
+const gen: G [data].
+const tagBase: G [data].
+fun exp(G, exponent): G.
+equation forall x: exponent, y: exponent; exp(exp(gen, x), y) = exp(exp(gen, y), x).
+
+free c: channel.
+
+(* Holder material. *)
+free h: exponent [private].
+free a1: exponent [private].
+
+(* Issuer secrets: the MAC key and the VE decryption key, both held by the
+   adversary in this model (that is the point). *)
+free macKey: exponent.
+free veSecret: exponent.
+
+free groupA: bitstring.
+free kid1: bitstring.
+free aud1: bitstring.
+free epoch1: exponent.
+free commitmentsLabel: bitstring.
+
+(* A sealed tag record: venc(element, k, Q) with Q = q*G. *)
+fun venc(G, exponent, G): bitstring.
+reduc forall A: G, k: exponent, q: exponent;
+  vopen(venc(A, k, exp(gen, q)), q) = A.
+
+(* A MAC over the commitments, as the issuer computes it. *)
+fun mac(bitstring, exponent): bitstring.
+
+event TagOpened().
+
+query attacker(a1).
+query attacker(h).
+(* Non-vacuity: the issuer DOES open the record to the tag element. If this were
+   unreachable the model would be hiding the custodian's real capability. *)
+query event(TagOpened()).
+
+process
+  (* ---- Holder: publishes its commitments and a sealed record of its tag. ---- *)
+  !( new k: exponent;
+     let Mh = exp(gen, h) in
+     let Mtag = exp(tagBase, a1) in
+     let record = venc(Mtag, k, exp(gen, veSecret)) in
+     out(c, (Mh, Mtag, record)) )
+  |
+  (* ---- Issuer / custodian: holds both secrets, opens the record, MACs. ---- *)
+  !( in(c, Mh: G);
+     in(c, Mtag: G);
+     in(c, record: bitstring);
+     let opened = vopen(record, veSecret) in
+     ( event TagOpened();
+       out(c, mac(commitmentsLabel, macKey)) ) )

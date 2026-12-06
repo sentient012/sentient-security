@@ -1,0 +1,53 @@
+(* =============================================================================
+   Sentient 0.13.0 - Category I5
+   CTRL-I5-UNLINK-01  Sensitivity control for I5-UNLINK-01
+
+   Identical to pv-i5-unlink.pv except that the pseudonym is the holder's PUBLIC
+   COMMITMENT exp(gen, hh) in every audience - i.e. the 0.11.0 failure shape where
+   the value presented to a verifier is the same value at issuance.
+
+   REQUIRED OUTCOME: `event(Linked())` is REACHABLE (query false). If the baseline
+   reported unlinkability while this control also reported it, the baseline's
+   equality test would have no power to detect a link.
+   ============================================================================= *)
+
+type G.
+type exponent.
+
+const gen: G [data].
+fun exp(G, exponent): G.
+equation forall x: exponent, y: exponent; exp(exp(gen, x), y) = exp(exp(gen, y), x).
+
+free c: channel.
+
+free h: exponent [private].
+fun hb(bitstring, bitstring, bitstring): G.
+
+free audA: bitstring.
+free audB: bitstring.
+free scopeX: bitstring.
+free scopeY: bitstring.
+free epochA: bitstring.
+free epochB: bitstring.
+
+event Linked().
+event LinkedSameScope().
+
+query event(Linked()).
+query event(LinkedSameScope()).
+query attacker(h).
+
+process
+  (* THE REMOVED GUARANTEE: one value per holder, presented to every audience. *)
+  !( new hh: exponent;
+     let Mh = exp(gen, hh) in
+     let N_audA = exp(gen, hh) in
+     let N_audB = exp(gen, hh) in
+     out(c, (Mh, N_audA, N_audB));
+     if N_audA = N_audB then event Linked() )
+  |
+  !( new hh2: exponent;
+     let S1 = exp(hb(audA, scopeX, epochA), hh2) in
+     let S2 = exp(hb(audA, scopeX, epochA), hh2) in
+     out(c, (S1, S2));
+     if S1 = S2 then event LinkedSameScope() )

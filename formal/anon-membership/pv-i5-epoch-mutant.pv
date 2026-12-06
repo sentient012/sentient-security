@@ -1,0 +1,61 @@
+(* =============================================================================
+   Sentient 0.13.0 - Category I5
+   CTRL-I5-EPOCH-01  Sensitivity control for I5-EPOCH-01
+
+   Identical to pv-i5-epoch.pv except that the verifier no longer compares the
+   credential's membership epoch with the group's current epoch. That is
+   verifyMembership without the `stale_epoch` refusal.
+
+   REQUIRED OUTCOME: `event(AcceptedStale())` is REACHABLE (query false), i.e. a
+   credential of the superseded epoch is accepted after the advancement. Without
+   this the baseline's unreachability would only show that the stale event is dead
+   code.
+   ============================================================================= *)
+
+free c: channel.
+
+free sk_mac: bitstring [private].
+free body: bitstring [private].
+
+free roleMember: bitstring.
+free groupA: bitstring.
+free epoch1: bitstring.
+free epoch2: bitstring.
+free day100: bitstring.
+
+fun attrs(bitstring, bitstring, bitstring, bitstring): bitstring.
+fun mac(bitstring, bitstring): bitstring.
+fun zk(bitstring, bitstring): bitstring.
+
+reduc forall a: bitstring, k: bitstring, b: bitstring;
+  zkok(zk(mac(a, k), b), k) = a.
+reduc forall g: bitstring, r: bitstring, e: bitstring, d: bitstring;
+  epochOf(attrs(g, r, e, d)) = e.
+
+event AcceptedFresh().
+event AcceptedStale().
+event RefusedStale().
+
+query event(AcceptedStale()).
+query event(AcceptedFresh()).
+
+process
+  ( !( in(c, x: bitstring);
+       let a = attrs(groupA, roleMember, epoch1, day100) in
+       out(c, (mac(a, sk_mac), a)) ) )
+  |
+  ( !( in(c, x: bitstring);
+       let a = attrs(groupA, roleMember, epoch2, day100) in
+       out(c, (mac(a, sk_mac), a)) ) )
+  |
+  ( !( in(c, cred: bitstring);
+       new z: bitstring;
+       out(c, zk(cred, z)) ) )
+  |
+  (* THE REMOVED GUARANTEE: no epoch comparison. *)
+  ( !( in(c, pres: bitstring);
+       let a = zkok(pres, sk_mac) in
+       ( if epochOf(a) = epoch2 then
+           ( event AcceptedFresh() )
+         else
+           ( event AcceptedStale() ) ) ) )
