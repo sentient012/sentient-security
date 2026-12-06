@@ -327,6 +327,76 @@
      ""
     ]
    ]
+  },
+  {
+   "id": "pvM11-uks-responder-identity-unsigned",
+   "base": "focused/generated/authcore-tf-peer.pv",
+   "target": "P3-t-Peer",
+   "removes": "the responder identity (B, DB, ikB) from the initiator-signed body (initiate) and from the responder's matched/verified body (respond), both branches",
+   "edits": [
+    [
+     "const CTX_INIT: bitstring.\n",
+     "const CTX_INIT: bitstring.\nconst NO_PEER: bitstring.\n"
+    ],
+    [
+     "let body = (PROTO, (idA, bindA), (B, DB, ikB), pub(ek), spkId, opkId,",
+     "let body = (PROTO, (idA, bindA), NO_PEER, pub(ek), spkId, opkId,"
+    ],
+    [
+     "let body = (PROTO, (idA, bindA), (B, DB, ikB), pub(ek), spkId, NO_OPK,",
+     "let body = (PROTO, (idA, bindA), NO_PEER, pub(ek), spkId, NO_OPK,"
+    ],
+    [
+     "let body = (ver, (idA, bindA), (U, D, pub(ikOf(U, D))), ekA, spkId, opkId,",
+     "let body = (ver, (idA, bindA), NO_PEER, ekA, spkId, opkId,"
+    ],
+    [
+     "let body = (ver, (idA, bindA), (U, D, pub(ikOf(U, D))), ekA, spkId, NO_OPK,",
+     "let body = (ver, (idA, bindA), NO_PEER, ekA, spkId, NO_OPK,"
+    ],
+    [
+     "(=U, =D, =ikU), ekA: G, =spkId, =opkId,",
+     "=NO_PEER, ekA: G, =spkId, =opkId,"
+    ],
+    [
+     "(=U, =D, =ikU), ekA: G, =spkId, =NO_OPK,",
+     "=NO_PEER, ekA: G, =spkId, =NO_OPK,"
+    ]
+   ],
+   "purpose": "negative",
+   "added": "consolidated remediation I13-AUD-06, 2026-12-06"
+  },
+  {
+   "id": "pvM12-enrolment-before-authentication",
+   "base": "diagnostics/lr-light-P7-id.pv",
+   "target": "P7-id",
+   "removes": "the enrolment gate: EnrolledId is emitted before the initiator-signature check and decryption (enrolment no longer requires an authenticated acceptance)",
+   "edits": [
+    [
+     "  if hverify(CTX_INIT, body, sig, edA, mlA) then\n  let dh1 = dh(ikA, spk) in",
+     "  event EnrolledId(LR, A, DA, U, D, ekA);\n  if hverify(CTX_INIT, body, sig, edA, mlA) then\n  let dh1 = dh(ikA, spk) in"
+    ]
+   ],
+   "purpose": "negative",
+   "added": "consolidated remediation I13-AUD-06, 2026-12-06"
+  },
+  {
+   "id": "pvM12f-authcore-enrolment-before-authentication",
+   "base": "focused/generated/authcore-enrol.pv",
+   "target": "P7-id",
+   "purpose": "negative",
+   "removes": "the enrolment gate: EnrolledId emitted before the initiator-signature check, both branches (focused authcore enrolment model)",
+   "added": "consolidated remediation I13-AUD-06, 2026-12-06",
+   "edits": [
+    [
+     "  if hverify(CTX_INIT, body, sig, edA, mlA) then                          (* initiator_signature *)\n",
+     "  event EnrolledId(OT, A, DA, U, D, ekA);                                  (* MUTANT pvM12f: enrolment before authentication *)\n  if hverify(CTX_INIT, body, sig, edA, mlA) then                          (* initiator_signature *)\n"
+    ],
+    [
+     "  if hverify(CTX_INIT, body, sig, edA, mlA) then\n  event RespId(LR",
+     "  event EnrolledId(LR, A, DA, U, D, ekA);                                  (* MUTANT pvM12f *)\n  if hverify(CTX_INIT, body, sig, edA, mlA) then\n  event RespId(LR"
+    ]
+   ]
   }
  ]
 }

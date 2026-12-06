@@ -74,3 +74,18 @@ unconditional; direct whole-transcript P3-t; whole-protocol forms of P4/P6/P8-ot
 7. (amendment 2) If saturation crawls at ~1 rule/s with a small queue, try `set redundancyElim = no.` (optimisation only).
 8. (amendment 2) Compose: replace a mechanism already proved (prekey signatures → P6; message source → P3-t) by its
    guarantee in the next model, and say so.
+
+## Consolidated remediation — I13-AUD-06 acceptance mutants (2026-12-06, Claude)
+
+ProVerif 2.05. Mutants registered in `proverif/pv-mutants.json` (each edit applies exactly once to the committed base;
+the registry reproduces the evaluated mutant byte-for-byte). Logs: `audit-reports/evidence-0.13.0-consolidated-remediation-continuation/raw/formal-i13-aud-06/`.
+
+| Mutant | Base (sha256/16) | Target | Paired baseline | Mutant result |
+|---|---|---|---|---|
+| pvM11 UKS — responder identity removed from the initiator-signed body (and from the responder's verified body) | `focused/generated/authcore-tf-peer.pv` (`f98d1b05…`) | P3-t-Peer | TRUE, W-TF-Peer false (97 s) | **FALSE, trace** (96 s): initiator targets a peer with attacker-chosen keys (adversary-registered identity); an honest responder accepts the message |
+| pvM12f enrolment before authentication (focused) | `focused/generated/authcore-enrol.pv` (= authcore-p3id + `EnrolledId` after acceptance) | P7-id | TRUE, W-E false (71 s) | **FALSE, trace** (71 s) |
+| pvM12 enrolment before authentication (whole protocol, LR) | `diagnostics/lr-light-P7-id.pv` (`629c892b…`, the archived I3 run model) | P7-id | TRUE (I3 completion, archived) | **FALSE, trace** (652 s) |
+
+I13-AUD-06's acceptance criteria (UKS counterexample with an adversary-registered identity; enrolment bypass falsified;
+unmodified lemma proved non-vacuously) are met in these models. Symbolic results; the restrictions of the focused
+models (no DH/KDF in authcore) are as stated in Deliverable 1 §13.
