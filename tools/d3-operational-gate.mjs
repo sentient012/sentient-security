@@ -28,7 +28,7 @@ import {
   validateCustodyPolicy,
 } from "../dist/operations/release-custody.js";
 import { sequenceState, validatePublicationGovernance } from "../dist/operations/publication-governance.js";
-import { validateAlertPlan } from "../dist/operations/security-events.js";
+import { EVENT_SOURCES, REQUIRED_COVERAGE, validateAlertPlan } from "../dist/operations/security-events.js";
 import { compareProductionState, OBSERVATION_SCHEMA } from "../dist/operations/production-equivalence.js";
 
 export const D3_GATE_SCHEMA = "sentient-operational-resilience-gate-v1";
@@ -122,12 +122,39 @@ function monitoringCheck() {
   const plan = readJson("docs/operations/alert-rules.json");
   if (!plan.found) return add("monitoring-plan", "pending", "no alert rules are configured: nothing is deployed");
   if (plan.error) return add("monitoring-plan", "fail", "alert rules are unreadable");
-  const verdict = validateAlertPlan(plan.value.rules ?? []);
+  const rules = plan.value.rules ?? [];
+  const verdict = validateAlertPlan(rules);
   if (verdict.problems.length) return add("monitoring-plan", "fail", verdict.problems.join("; "));
   add(
     "monitoring-plan",
     verdict.ok ? "pass" : "pending",
     verdict.ok ? "every decisive signal has an owned rule" : `no rule yet for: ${verdict.uncovered.join(", ")}`,
+  );
+
+  // ENGINEERING COMPLETE, DELIVERY NOT. A rule with an owning rota, a runbook, an incident category and declared event
+  // sources is the part this repository can establish. A destination and a NAMED human are organisational, so they stay
+  // pending: an alert that pages nobody is exactly the gap this check exists to keep visible.
+  const covered = new Set(rules.map((rule) => rule.kind));
+  const uncategorised = rules.filter((rule) => REQUIRED_COVERAGE.includes(rule.kind) && !rule.incidentCategory);
+  const undeclaredSources = rules.filter((rule) => {
+    const sources = Array.isArray(rule.sources) ? rule.sources : [];
+    return sources.length === 0 || sources.some((source) => !EVENT_SOURCES.includes(source));
+  });
+  add(
+    "monitoring-alert-sources",
+    undeclaredSources.length === 0 && uncategorised.length === 0 ? "pass" : "fail",
+    undeclaredSources.length === 0 && uncategorised.length === 0
+      ? `${rules.length} rule(s) name a declared event source and an incident category`
+      : `${undeclaredSources.length} rule(s) without a declared event source, ${uncategorised.length} required rule(s) without an incident category`,
+  );
+  const required = REQUIRED_COVERAGE.filter((kind) => covered.has(kind));
+  const delivered = rules.filter((rule) => rule.notification && Array.isArray(rule.notification.recipients) && rule.notification.recipients.length > 0 && typeof rule.ownerAssignedHuman === "string");
+  add(
+    "monitoring-recipients",
+    delivered.length === rules.length && required.length === REQUIRED_COVERAGE.length ? "pass" : "pending",
+    delivered.length === rules.length && required.length === REQUIRED_COVERAGE.length
+      ? "every rule names a delivery destination and a responsible human"
+      : `${required.length}/${REQUIRED_COVERAGE.length} required signals have an owned rule; ${delivered.length}/${rules.length} rules have a named human and a delivery destination (a rota name is not a paged human)`,
   );
 }
 

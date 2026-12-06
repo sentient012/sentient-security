@@ -1,4 +1,141 @@
 {
-  "_comment": "No security alert is deployed and no rule has a human owner assigned yet, so this list is empty on purpose. `tools/d3-operational-gate.mjs` reports the decisive signals as PENDING rather than inventing owners. Adding a rule here is not a deployment: it requires an owner, a runbook and, in provider terms, an alerting destination.",
-  "rules": []
+  "v": "sentient-security-alert-plan-v1",
+  "environment": "development",
+  "synthetic": false,
+  "generatedAt": "2026-12-06T22:55:32.728Z",
+  "delivery": "no destination configured; `notification.recipients` is null and the D3 gate reports delivery as pending",
+  "rules": [
+    {
+      "id": "sec-credential-revoked-use",
+      "kind": "credential.revoked_use",
+      "severity": "critical",
+      "owner": "security-oncall-rota",
+      "runbook": "docs/operations/incident-response.md",
+      "incidentCategory": "service-role-credential-compromise",
+      "incidentIndicator": "service-key-unexpected-source",
+      "mode": "threshold",
+      "threshold": 1,
+      "dedupeWindowMs": 300000,
+      "watches": [
+        "edge-function",
+        "application",
+        "admin",
+        "supabase"
+      ],
+      "silenceableBy": [
+        "rota-audit-alpha"
+      ],
+      "sources": [
+        "edge-function",
+        "application",
+        "admin",
+        "supabase"
+      ],
+      "notification": {
+        "tier": "immediate-page",
+        "channels": [
+          "pager",
+          "email"
+        ],
+        "recipients": null
+      },
+      "resolution": "Clears when the incident hold is released: the credential is revoked, replay of it is refused, and the post-recovery check passes. Suppression never clears it; only the incident release does."
+    },
+    {
+      "id": "sec-witness-equivocation",
+      "kind": "witness.equivocation",
+      "severity": "critical",
+      "owner": "transparency-audit-rota",
+      "runbook": "docs/operations/incident-response.md",
+      "incidentCategory": "witness-compromise",
+      "incidentIndicator": "witness-disagreement",
+      "mode": "threshold",
+      "threshold": 1,
+      "dedupeWindowMs": 300000,
+      "watches": [
+        "witness-alpha",
+        "witness-beta",
+        "witness-gamma",
+        "witness-delta"
+      ],
+      "silenceableBy": [
+        "rota-audit-beta"
+      ],
+      "sources": [
+        "witness"
+      ],
+      "notification": {
+        "tier": "immediate-page",
+        "channels": [
+          "pager",
+          "email"
+        ],
+        "recipients": null
+      },
+      "resolution": "Two cosigned roots at one tree size are permanent evidence: clears only when the witness set is reconfigured by an independent operator, the equivocating key is removed from the pinned configuration, and the current head is re-verified. Never silenced by the witness it is about."
+    },
+    {
+      "id": "sec-release-integrity-failure",
+      "kind": "release.integrity_failure",
+      "severity": "critical",
+      "owner": "release-integrity-rota",
+      "runbook": "docs/operations/incident-response.md",
+      "incidentCategory": "signing-key-compromise",
+      "incidentIndicator": "release-signature-unauthorised",
+      "mode": "threshold",
+      "threshold": 1,
+      "dedupeWindowMs": 300000,
+      "watches": [
+        "release-pipeline",
+        "platform"
+      ],
+      "silenceableBy": [
+        "rota-audit-gamma"
+      ],
+      "sources": [
+        "release-pipeline"
+      ],
+      "notification": {
+        "tier": "immediate-page",
+        "channels": [
+          "pager",
+          "email"
+        ],
+        "recipients": null
+      },
+      "resolution": "Clears when the failing artifact is withdrawn, the manifest and the registry are shown to agree on digest and pinned root, and a fresh build from the frozen source passes the same check. Publication does not resume first."
+    },
+    {
+      "id": "sec-freshness-rollback-refused",
+      "kind": "freshness.rollback_refused",
+      "severity": "high",
+      "owner": "restoration-oncall-rota",
+      "runbook": "docs/operations/incident-response.md",
+      "incidentCategory": "freshness-authority-inconsistency",
+      "incidentIndicator": "freshness-floor-inconsistency",
+      "mode": "threshold",
+      "threshold": 2,
+      "dedupeWindowMs": 900000,
+      "watches": [
+        "freshness-authority",
+        "platform",
+        "restoration-authority"
+      ],
+      "silenceableBy": [
+        "rota-audit-alpha"
+      ],
+      "sources": [
+        "freshness-authority"
+      ],
+      "notification": {
+        "tier": "page-then-investigate",
+        "channels": [
+          "pager",
+          "email"
+        ],
+        "recipients": null
+      },
+      "resolution": "A single refusal is a client doing the right thing; the rule fires at two inside the window because that is a pattern. Clears when the refused rollback is attributed and the independent freshness floor is confirmed current; recorded in the incident timeline either way."
+    }
+  ]
 }

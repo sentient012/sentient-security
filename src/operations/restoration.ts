@@ -39,6 +39,16 @@ export type RestorationCheckpoint = {
   /** Digest of the security-critical state this checkpoint authenticates. */
   stateDigest: string;
   issuedAt: string;
+  /**
+   * Optional cosigned witness head the independent party retained at the same moment, e.g. `{ size: 12 }`.
+   *
+   * When present it is covered by the signature (it is part of the body) and a restored state whose own
+   * `witnessSize` is behind it is refused as WITNESS_BEHIND. When absent nothing changes: a checkpoint authenticates
+   * a security-state position and says nothing about the witness tree, which is why the field is optional rather
+   * than required. Root agreement at one size is NOT decided here — that is `verifyWitnessRestoration`'s job, because
+   * two different roots at the same size is equivocation, not staleness.
+   */
+  witnessHead?: { size: number; root?: string };
   signature: HybridSignature;
 };
 
@@ -56,6 +66,9 @@ export function restorationCheckpointBody(checkpoint: Omit<RestorationCheckpoint
     sequence: checkpoint.sequence,
     stateDigest: checkpoint.stateDigest,
     issuedAt: checkpoint.issuedAt,
+    // Additive: only present when the independent party actually retained a witness head, so an existing v1
+    // checkpoint verifies over exactly the bytes it was signed over.
+    ...(checkpoint.witnessHead ? { witnessHead: { size: checkpoint.witnessHead.size, ...(checkpoint.witnessHead.root ? { root: checkpoint.witnessHead.root } : {}) } } : {}),
   };
 }
 
@@ -82,6 +95,7 @@ export const RESTORATION_REASONS = Object.freeze({
   STATE_IDENTITY: "restored_state_digest_does_not_match_checkpoint",
   FLOOR_LOWERED: "restored_freshness_floor_below_independent_floor",
   CREDENTIAL_RESURRECTED: "restored_state_resurrects_a_revoked_credential",
+  /** Reachable when the independent checkpoint carries a `witnessHead` and the restored state is behind it (I8). */
   WITNESS_BEHIND: "restored_witness_state_behind_independent_head",
 });
 
@@ -149,6 +163,9 @@ export function evaluateRestoration(params: {
   if (!Number.isFinite(Date.parse(independent.issuedAt))) {
     return refuses(RESTORATION_REASONS.CHECKPOINT_INVALID, "checkpoint issuedAt is not a timestamp");
   }
+  if (independent.witnessHead !== undefined && !(Number.isSafeInteger(independent.witnessHead.size) && independent.witnessHead.size >= 0)) {
+    return refuses(RESTORATION_REASONS.CHECKPOINT_INVALID, "checkpoint witnessHead.size is not a non-negative integer");
+  }
   const { signature, ...body } = independent;
   if (!signature?.ed25519 || !signature?.mlDsa) {
     return refuses(RESTORATION_REASONS.CHECKPOINT_INVALID, "checkpoint carries no hybrid signature");
@@ -189,6 +206,17 @@ export function evaluateRestoration(params: {
     return refuses(
       RESTORATION_REASONS.STATE_IDENTITY,
       "two different security states at the independently held position",
+    );
+  }
+  // I8-F1 resolution: WITNESS_BEHIND is now reachable. `RestoredState.witnessSize` was always collected and never
+  // compared, so the constant described a control that did not exist. When the independent checkpoint covers a
+  // witness head, a restored witness tree behind it is refused here; the root-at-same-size case stays with
+  // `verifyWitnessRestoration`, which has the current head and can call it equivocation rather than staleness.
+  if (independent.witnessHead && restored.witnessSize < independent.witnessHead.size) {
+    return refuses(
+      RESTORATION_REASONS.WITNESS_BEHIND,
+      `restored witness size ${restored.witnessSize} is behind the independently held head ${independent.witnessHead.size}`,
+      "a restored witness record at least at the independently held head, cosigned by a quorum",
     );
   }
   for (const [scope, independentFloor] of Object.entries(params.independentFloors ?? {})) {
