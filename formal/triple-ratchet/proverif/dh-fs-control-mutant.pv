@@ -1,0 +1,43 @@
+(*************************************************************
+ * Category I4 - ProVerif sensitivity MUTANT of dh-fs-control.pv.
+ *
+ * One change: the persisted state discloses ck0 (the chain key that produced
+ * the message key) instead of ck1 = h(ck0,l_ck). This is the same invariant the
+ * Tamarin mutation removes, expressed in the second tool. Secrecy MUST fail.
+ *************************************************************)
+
+type G.
+type exponent.
+
+const g: G [data].
+fun exp(G, exponent): G.
+equation forall x: exponent, y: exponent; exp(exp(g, x), y) = exp(exp(g, y), x).
+
+fun h(bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+free c: channel.
+free payload: bitstring [private].
+free l_rk: bitstring.
+free l_ck: bitstring.
+free l_mk: bitstring.
+
+query attacker(payload).
+
+process
+  new b: exponent;
+  out(c, exp(g, b));
+  (
+    new a: exponent;
+    new skEc: bitstring;
+    let dh = exp(exp(g, b), a) in
+    let ck0 = h((skEc, dh, l_ck)) in
+    let mk = h((ck0, l_mk)) in
+    out(c, senc(payload, mk));
+    (* MUTANT: the chain key is NOT advanced before disclosure. *)
+    out(c, ck0);
+    out(c, h((skEc, dh, l_rk)));
+    out(c, a)
+  )
+

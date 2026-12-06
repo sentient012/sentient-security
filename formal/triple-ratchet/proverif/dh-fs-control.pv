@@ -1,0 +1,71 @@
+(*************************************************************
+ * Category I4 - ProVerif control: Diffie-Hellman + sending-chain
+ * forward secrecy, in a second verifier.
+ *
+ * WHY THIS FILE EXISTS. The first I4 session concluded that the
+ * installed ProVerif "cannot express Diffie-Hellman". That conclusion was
+ * WRONG and is retracted. The idiom below is the one ProVerif 2.05 ships in
+ * examples/pitype/choice/dh-fs.pv, which this file reproduces exactly for the
+ * algebraic part:
+ *
+ *     type G.  type exponent.
+ *     const g: G [data].
+ *     fun exp(G, exponent): G.
+ *     equation forall x: exponent, y: exponent;
+ *       exp(exp(g,x),y) = exp(exp(g,y),x).
+ *
+ * Tamarin is used for the ratchet models because their properties are stated
+ * over an explicit, bounded event ordering with per-step state, which is what
+ * Tamarin's trace reasoning is for. ProVerif is used here for what it does
+ * better: UNBOUNDED, replicated sessions with an unbounded number of messages.
+ * The two tools are chosen per property, not by preference.
+ *
+ * MODEL. The classical sending chain of sentient-tr-v1, one direction:
+ *   ck0 = h(skEc, DH(a, pkB), l_ck)
+ *   mk  = h(ck0, l_mk)
+ *   ck1 = h(ck0, l_ck)            <-- production: state.cks = toB64(ec.ck)
+ * and then the persisted state is disclosed: rk, ck1 and the DH private key a.
+ * The message key must stay payload.
+ *
+ * The MUTANT (dh-fs-control-mutant.pv) discloses ck0 instead of ck1, i.e. it
+ * models a failure to advance the chain key. h/1 is a public constructor, so an
+ * adversary holding ck0 computes h(ck0,l_mk) and breaks secrecy. That contrast
+ * is the point of the pair.
+ *************************************************************)
+
+type G.
+type exponent.
+
+const g: G [data].
+fun exp(G, exponent): G.
+equation forall x: exponent, y: exponent; exp(exp(g, x), y) = exp(exp(g, y), x).
+
+fun h(bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+free c: channel.
+free payload: bitstring [private].
+free l_rk: bitstring.
+free l_ck: bitstring.
+free l_mk: bitstring.
+
+query attacker(payload).
+
+process
+  new b: exponent;
+  out(c, exp(g, b));
+  (
+    new a: exponent;
+    new skEc: bitstring;
+    let dh = exp(exp(g, b), a) in
+    let ck0 = h((skEc, dh, l_ck)) in
+    let mk = h((ck0, l_mk)) in
+    out(c, senc(payload, mk));
+    (* The persisted state after the send: the ADVANCED chain key, the root,
+       and the DH private key. *)
+    out(c, h((ck0, l_ck)));
+    out(c, h((skEc, dh, l_rk)));
+    out(c, a)
+  )
+

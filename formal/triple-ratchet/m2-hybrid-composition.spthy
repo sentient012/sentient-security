@@ -1,0 +1,390 @@
+theory sentient_tr_v1_hybrid
+begin
+
+/*
+  ============================================================================
+  Category I4 formal model M2 - the COMPOSED Triple Ratchet (sentient-tr-v1).
+  ============================================================================
+
+  Purpose. M0a/M0c model the classical half, M1 the post-quantum half. Neither
+  establishes anything about their composition, and individually verified
+  components do not compose for free. This model is the composition, built from
+  the same abstractions so their results are comparable:
+
+    classical contribution   ec_mk = h(<cks, 'mk'>)      cks' = h(<cks, 'ck'>)
+    post-quantum contribution pq_mk = h(<pqck, 'mk'>)    pqck' = h(<pqck, 'ck'>)
+    hybrid message key       mk     = h(<ec_mk, pq_mk, 'hyb'>)
+
+  The last line is production's kdfHybrid:
+      HKDF-SHA-256(ikm = ec_mk, salt = pq_mk, info = "...:hybrid-message-key")
+  verified in src/experimental/ratchet.ts encryptWith (line 382) and
+  decryptWith, where both kdfCk steps are taken in the same call - which is why
+  both contribution chains advance per message here.
+
+  What this model adds beyond M0a + M1, and what it does NOT add:
+
+    ADDS   the two ratchets advance independently and the message key needs
+           both, so a compromise of one half can be analysed against the
+           combined key. That is the whole point of the file.
+    DOES NOT ADD  transition-chunk framing, erasure coding, the deferred
+           adoption of an epoch sending chain (pendingSend), or the retention
+           window. Those are M1's subject and are abstracted away here; M2
+           adopts each epoch's sending chain immediately. M2's results are
+           therefore CONDITIONAL on M1's, not a replacement for them.
+    DOES NOT ADD  transition MACs. M1 models them; here the epoch exchange is
+           assumed authentic. Every M2 result is conditional on that.
+
+  Session binding. All facts and wire terms carry a fresh session id, so two
+  sessions cannot share material and a cross-session counterexample cannot
+  stand in for a property.
+
+  Bounded. One classical direction each way plus one DH ratchet step, and two
+  post-quantum epochs. Exactly the transitions the properties order.
+
+  Initial session (the I3 contract). skEc and skPq are secret and agreed, ad is
+  bound, and Bob's initial ratchet public key is authenticated. CONDITIONAL.
+
+  Facts are linear and each consumes the stage that produced it, so no rule can
+  fire twice: the bound is structural, not a timeout.
+*/
+
+builtins: hashing, diffie-hellman, asymmetric-encryption, symmetric-encryption
+
+// ---------------------------------------------------------------------------
+// Session material and the initial session (I3 contract)
+// ---------------------------------------------------------------------------
+
+rule Gen_Session:
+  [ Fr(~sid), Fr(~skEc), Fr(~skPq) ]
+  --> [ SessInit(~sid, ~skEc, ~skPq) ]
+
+rule B_Publish:
+  [ Fr(~b0), SessInit(sid, skEc, skPq) ]
+  -->
+  [ BSeed(sid, ~b0, skEc)
+  , BPq(sid, skPq)
+  , AReady(sid, skEc, skPq, 'g'^~b0)
+  , Out(<'pkB', sid, 'g'^~b0>)
+  ]
+
+// Initiator: classical root from DH(skEc, pkB); post-quantum root from skPq;
+// and it proposes post-quantum epoch 1.
+rule A_Init:
+  [ Fr(~a0), Fr(~k1), AReady(sid, skEc, skPq, pkB) ]
+  --[ InitA(sid) ]->
+  [ A_Cl(sid, ~a0, h(<skEc, pkB^~a0, 'rk'>), h(<skEc, pkB^~a0, 'ck'>))
+  , A_Prop1(sid, h(<skPq, 'start'>), ~k1)
+  , Ek1(sid, pk(~k1))
+  , Out(<'ek', sid, '1', pk(~k1)>)
+  ]
+
+// Responder encapsulates into epoch 1: it holds both epoch-1 directions.
+rule B_Encap1:
+  [ Fr(~ss1), BPq(sid, skPq), Ek1(sid, ek), In(<'ek', sid, '1', ek>) ]
+  --[ Encap('1', 'B') ]->
+  [ B_Pq1(sid, h(<h(<~ss1, h(<skPq, 'start'>), 'rk'>), 'send', 'B'>),
+              h(<h(<~ss1, h(<skPq, 'start'>), 'rk'>), 'send', 'A'>))
+  , B_Root1(sid, h(<~ss1, h(<skPq, 'start'>), 'rk'>))
+  , B_Auth1(sid, h(<h(<~ss1, h(<skPq, 'start'>), 'rk'>), 'auth'>))
+  , Out(<'ct', sid, '1', aenc(~ss1, ek)>)
+  ]
+
+// Proposer decapsulates into epoch 1; the decapsulation seed is consumed.
+rule A_Decap1:
+  [ A_Prop1(sid, root0, k1), In(<'ct', sid, '1', ct>) ]
+  --[ Decap('1', 'A') ]->
+  [ A_Pq1(sid, h(<h(<adec(ct, k1), root0, 'rk'>), 'send', 'A'>),
+              h(<h(<adec(ct, k1), root0, 'rk'>), 'send', 'B'>))
+  , A_Root1(sid, h(<adec(ct, k1), root0, 'rk'>))
+  , A_Auth1(sid, h(<h(<adec(ct, k1), root0, 'rk'>), 'auth'>))
+  ]
+
+// ---------------------------------------------------------------------------
+// First hybrid exchange: A -> B, B ratchets classically, B -> A, A ratchets.
+// ---------------------------------------------------------------------------
+
+rule A_Send1:
+  [ A_Cl(sid, a, rk, cks), A_Pq1(sid, send, recv) ]
+  --[ Sent('A', 'm1')
+    , MsgKey(h(<h(<cks, 'mk'>), h(<send, 'mk'>), 'hyb'>), 'A', 'send1') ]->
+  [ A_Clb(sid, a, rk, h(<cks, 'ck'>))
+  , A_Pq1(sid, h(<send, 'ck'>), recv)
+  , Out(<'msg', sid, '1', 'g'^a,
+         senc('m1', h(<h(<cks, 'mk'>), h(<send, 'mk'>), 'hyb'>))>)
+  ]
+
+rule B_Recv1:
+  [ Fr(~b1)
+  , BSeed(sid, b0, skEc)
+  , B_Pq1(sid, send, recv)
+  , In(<'msg', sid, '1', dhA,
+        senc(m, h(<h(<h(<skEc, dhA^b0, 'ck'>), 'mk'>), h(<recv, 'mk'>), 'hyb'>))>)
+  ]
+  --[ Recv('B', m)
+    , MsgKey(h(<h(<h(<skEc, dhA^b0, 'ck'>), 'mk'>), h(<recv, 'mk'>), 'hyb'>),
+             'B', 'recv1')
+    , DhStep('B') ]->
+  [ B_Cl(sid, ~b1, dhA, h(<h(<skEc, dhA^b0, 'rk'>), dhA^~b1, 'rk'>),
+                        h(<h(<skEc, dhA^b0, 'rk'>), dhA^~b1, 'ck'>))
+  , B_Pq1(sid, send, h(<recv, 'ck'>))
+  , Out(<'pkB2', sid, 'g'^~b1>)
+  ]
+
+rule B_Send1:
+  [ B_Cl(sid, b, dhr, rk, cks), B_Pq1(sid, send, recv) ]
+  --[ Sent('B', 'm2')
+    , MsgKey(h(<h(<cks, 'mk'>), h(<send, 'mk'>), 'hyb'>), 'B', 'send1') ]->
+  [ B_Clb(sid, b, dhr, rk, h(<cks, 'ck'>))
+  , B_Pq1(sid, h(<send, 'ck'>), recv)
+  , Out(<'msg', sid, '1', 'g'^b,
+         senc('m2', h(<h(<cks, 'mk'>), h(<send, 'mk'>), 'hyb'>))>)
+  ]
+
+rule A_Recv1:
+  [ Fr(~a1)
+  , A_Clb(sid, a, rk, cks)
+  , A_Pq1(sid, send, recv)
+  , In(<'msg', sid, '1', dhB,
+        senc(m, h(<h(<h(<rk, dhB^a, 'ck'>), 'mk'>), h(<recv, 'mk'>), 'hyb'>))>)
+  ]
+  --[ Recv('A', m)
+    , MsgKey(h(<h(<h(<rk, dhB^a, 'ck'>), 'mk'>), h(<recv, 'mk'>), 'hyb'>),
+             'A', 'recv1')
+    , DhStep('A') ]->
+  [ A_Cl1(sid, ~a1, dhB, h(<h(<rk, dhB^a, 'rk'>), dhB^~a1, 'rk'>),
+                         h(<h(<rk, dhB^a, 'rk'>), dhB^~a1, 'ck'>))
+  , A_Pq1(sid, send, h(<recv, 'ck'>))
+  ]
+
+// ---------------------------------------------------------------------------
+// Second post-quantum epoch, proposed by the responder.
+// ---------------------------------------------------------------------------
+
+rule B_Prop2:
+  [ Fr(~k2), B_Auth1(sid, auth), B_Pq1(sid, send, recv) ]
+  --[ Propose('2', 'B') ]->
+  [ B_Pq1(sid, send, recv)
+  , B_Prop2b(sid, auth, ~k2)
+  , Ek2(sid, pk(~k2))
+  , Out(<'ek', sid, '2', pk(~k2)>)
+  ]
+
+rule A_Encap2:
+  [ Fr(~ss2)
+  , A_Root1(sid, root1)
+  , A_Auth1(sid, authA)
+  , Ek2(sid, ek2)
+  , In(<'ek', sid, '2', ek2>)
+  ]
+  --[ Encap('2', 'A') ]->
+  [ A_Pq2(sid, h(<h(<~ss2, root1, 'rk'>), 'send', 'A'>),
+              h(<h(<~ss2, root1, 'rk'>), 'send', 'B'>))
+  , A_Root2(sid, h(<~ss2, root1, 'rk'>))
+  , A_Auth2(sid, h(<h(<~ss2, root1, 'rk'>), 'auth'>))
+  , Out(<'ct', sid, '2', aenc(~ss2, ek2)>) 
+  ]
+
+rule B_Decap2:
+  [ B_Prop2b(sid, auth, k2)
+  , B_Root1(sid, root1)
+  , B_Pq1(sid, send, recv)
+  , In(<'ct', sid, '2', ct2>)
+  ]
+  --[ Decap('2', 'B'), EpochDone('2') ]->
+  [ B_Pq2(sid, h(<h(<adec(ct2, k2), root1, 'rk'>), 'send', 'B'>),
+              h(<h(<adec(ct2, k2), root1, 'rk'>), 'send', 'A'>))
+  , B_Root2(sid, h(<adec(ct2, k2), root1, 'rk'>))
+  , B_Auth2(sid, h(<h(<adec(ct2, k2), root1, 'rk'>), 'auth'>))
+  ]
+
+// ---------------------------------------------------------------------------
+// Sends after the two recovery events, and one probe send with only the
+// classical advance, which is what the composition question needs.
+// ---------------------------------------------------------------------------
+
+// Both advances: DH step done AND epoch 2 complete.
+rule A_Send3:
+  [ A_Cl1b(sid, a, dhr, rk, cks), A_Pq2(sid, send, recv) ]
+  --[ Sent('A', 'm3')
+    , MsgKey(h(<h(<cks, 'mk'>), h(<send, 'mk'>), 'hyb'>), 'A', 'send3') ]->
+  [ A_Cl1c(sid, a, dhr, rk, h(<cks, 'ck'>))
+  , A_Pq2(sid, h(<send, 'ck'>), recv)
+  , Out(<'msg', sid, '2', 'g'^a,
+         senc('m3', h(<h(<cks, 'mk'>), h(<send, 'mk'>), 'hyb'>))>)
+  ]
+
+rule A_Send2:
+  [ A_Cl1(sid, a, dhr, rk, cks), A_Pq1(sid, send, recv) ]
+  --[ Sent('A', 'm4')
+    , MsgKey(h(<h(<cks, 'mk'>), h(<send, 'mk'>), 'hyb'>), 'A', 'send2') ]->
+  [ A_Cl1b(sid, a, dhr, rk, h(<cks, 'ck'>))
+  , A_Pq1(sid, h(<send, 'ck'>), recv)
+  , Out(<'msg', sid, '1', 'g'^a,
+         senc('m4', h(<h(<cks, 'mk'>), h(<send, 'mk'>), 'hyb'>))>)
+  ]
+
+// Only the classical advance (DH step), no epoch completion: the probe.
+rule A_Send_EcOnly:
+  [ A_Cl1(sid, a, dhr, rk, cks), A_Pq1(sid, send, recv) ]
+  --[ Sent('A', 'm5')
+    , MsgKey(h(<h(<cks, 'mk'>), h(<send, 'mk'>), 'hyb'>), 'A', 'ec-only') ]->
+  [ A_Cl1d(sid, a, dhr, rk, h(<cks, 'ck'>))
+  , A_Pq1(sid, h(<send, 'ck'>), recv)
+  , Out(<'msg', sid, '1', 'g'^a,
+         senc('m5', h(<h(<cks, 'mk'>), h(<send, 'mk'>), 'hyb'>))>)
+  ]
+
+// ---------------------------------------------------------------------------
+// Compromise. Each rule COPIES the state it discloses, so the session stays
+// executable and every post-compromise ordering is reachable.
+// ---------------------------------------------------------------------------
+
+// Classical half only.
+rule Reveal_A_classical:
+  [ A_Clb(sid, a, rk, cks) ]
+  --[ StateReveal('A_classical') ]->
+  [ A_Clb(sid, a, rk, cks)
+  , Out(<'stateAcl', sid, rk, cks>)
+  , Out(a)
+  ]
+
+// Post-quantum half only.
+rule Reveal_A_pq1:
+  [ A_Pq1(sid, send, recv), A_Root1(sid, root) ]
+  --[ StateReveal('A_pq1') ]->
+  [ A_Pq1(sid, send, recv), A_Root1(sid, root)
+  , Out(<'stateApq', sid, root, send, recv>)
+  ]
+
+// The whole persisted state at epoch 1: both halves.
+rule Reveal_A_full1:
+  [ A_Clb(sid, a, rk, cks), A_Pq1(sid, send, recv), A_Root1(sid, root) ]
+  --[ StateReveal('A_full1') ]->
+  [ A_Clb(sid, a, rk, cks), A_Pq1(sid, send, recv), A_Root1(sid, root)
+  , Out(<'stateAfull1', sid, rk, cks, send, recv, root>)
+  , Out(a)
+  ]
+
+// The whole persisted state after both recovery events.
+rule Reveal_A_full2:
+  [ A_Cl1b(sid, a, dhr, rk, cks), A_Pq2(sid, send, recv), A_Root2(sid, root) ]
+  --[ StateReveal('A_full2') ]->
+  [ A_Cl1b(sid, a, dhr, rk, cks), A_Pq2(sid, send, recv), A_Root2(sid, root)
+  , Out(<'stateAfull2', sid, rk, cks, send, recv, root>)
+  , Out(a)
+  ]
+
+rule Reveal_B_full2:
+  [ B_Clb(sid, b, dhr, rk, cks), B_Pq2(sid, send, recv), B_Root2(sid, root) ]
+  --[ StateReveal('B_full2') ]->
+  [ B_Clb(sid, b, dhr, rk, cks), B_Pq2(sid, send, recv), B_Root2(sid, root)
+  , Out(<'stateBfull2', sid, rk, cks, send, recv, root>)
+  , Out(b)
+  ]
+
+// ---------------------------------------------------------------------------
+// Non-vacuity.
+// ---------------------------------------------------------------------------
+
+lemma executable_hybrid_round_trip:
+  exists-trace
+  "Ex #i1 #j1 #i2 #j2 #d1 #d2.
+     Sent('A', 'm1') @ i1 & Recv('B', 'm1') @ j1
+     & Sent('B', 'm2') @ i2 & Recv('A', 'm2') @ j2
+     & DhStep('B') @ d1 & DhStep('A') @ d2
+     & #i1 < #j1 & #j1 < #i2 & #i2 < #j2"
+
+lemma executable_hybrid_epoch2:
+  exists-trace
+  "Ex #p #e #d. Propose('2', 'B') @ p & Encap('2', 'A') @ e & Decap('2', 'B') @ d
+     & #p < #e & #e < #d"
+
+// The full PCS ordering must be reachable, or `pcs_hyb` is true by emptiness.
+lemma executable_hybrid_pcs_order:
+  exists-trace
+  "Ex mk #j #s #e #i.
+     StateReveal('A_full1') @ j & DhStep('A') @ s & Encap('2', 'A') @ e
+     & MsgKey(mk, 'A', 'send3') @ i
+     & #j < #s & #s < #e & #e < #i"
+
+// The classical-half-compromise-then-receive ordering must be reachable, or the
+// composition results below are vacuous.
+lemma executable_classical_half_then_recv:
+  exists-trace
+  "Ex mk #j #i. StateReveal('A_classical') @ j & MsgKey(mk, 'A', 'recv1') @ i
+     & #j < #i"
+
+lemma executable_pq_half_then_recv:
+  exists-trace
+  "Ex mk #j #i. StateReveal('A_pq1') @ j & MsgKey(mk, 'A', 'recv1') @ i
+     & #j < #i"
+
+lemma executable_full1_then_recv:
+  exists-trace
+  "Ex mk #j #i. StateReveal('A_full1') @ j & MsgKey(mk, 'A', 'recv1') @ i
+     & #j < #i"
+
+// ---------------------------------------------------------------------------
+// Hybrid forward secrecy.
+// ---------------------------------------------------------------------------
+
+// A message key of the first hybrid exchange is never known, even to an
+// adversary that later holds the whole epoch-2 state of BOTH halves. Both
+// contribution chains that produced it have been replaced.
+lemma fs_hyb:
+  "All mk #i #j.
+     MsgKey(mk, 'A', 'send1') @ i & StateReveal('A_full2') @ j & #i < #j
+     ==> not (Ex #k. K(mk) @ k)"
+
+// ---------------------------------------------------------------------------
+// Hybrid post-compromise security, after BOTH advances.
+// ---------------------------------------------------------------------------
+
+lemma pcs_hyb:
+  "All mk #i #j #s #e.
+     MsgKey(mk, 'A', 'send3') @ i
+     & StateReveal('A_full1') @ j & DhStep('A') @ s & Encap('2', 'A') @ e
+     & #j < #s & #s < #e & #e < #i
+     ==> not (Ex #k. K(mk) @ k)"
+
+// ---------------------------------------------------------------------------
+// COMPOSITION RESULT. A compromise of ONE half must not hand over the hybrid
+// key of a message the victim accepts. This is where the hybrid differs from
+// the classical-only model, where the same statement is falsified because the
+// adversary can choose the header DH value and knows the resulting chain key.
+// ---------------------------------------------------------------------------
+
+lemma comp_classical_half_no_known_key:
+  exists-trace
+  "Ex mk #j #i #k.
+     StateReveal('A_classical') @ j & MsgKey(mk, 'A', 'recv1') @ i
+     & #j < #i & K(mk) @ k"
+
+lemma comp_pq_half_no_known_key:
+  exists-trace
+  "Ex mk #j #i #k.
+     StateReveal('A_pq1') @ j & MsgKey(mk, 'A', 'recv1') @ i
+     & #j < #i & K(mk) @ k"
+
+// The dual, which MUST verify: with the whole state the adversary does hold
+// enough to accept-forge and know the key. Without this, the two results above
+// could be true only because the model cannot produce an injection at all.
+lemma control_full_state_known_key:
+  exists-trace
+  "Ex mk #j #i #k.
+     StateReveal('A_full1') @ j & MsgKey(mk, 'A', 'recv1') @ i
+     & #j < #i & K(mk) @ k"
+
+// ---------------------------------------------------------------------------
+// Composition probe: is a classical DH step ALONE enough after a full state
+// compromise, with no post-quantum epoch completion? Measured, not assumed.
+// ---------------------------------------------------------------------------
+
+lemma probe_pcs_ec_only_no_epoch:
+  "All mk #i #j #s.
+     MsgKey(mk, 'A', 'ec-only') @ i
+     & StateReveal('A_full1') @ j & DhStep('A') @ s
+     & #j < #s & #s < #i
+     ==> not (Ex #k. K(mk) @ k)"
+
+end

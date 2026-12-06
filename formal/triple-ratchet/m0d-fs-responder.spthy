@@ -1,0 +1,139 @@
+theory sentient_tr_v1_classical_fs_responder
+begin
+
+/*
+  ============================================================================
+  Category I4 model M0d - classical RESPONDER forward secrecy, isolated.
+  ============================================================================
+
+  `fs_ec_responder` was FALSIFIED in the full M0 (15 steps) and was never
+  isolated. Same method as M0a: keep only the story the lemma is about, bind the
+  session so cross-instance cross-talk cannot manufacture a counterexample, and
+  ask the question again.
+
+      Bob publishes his initial ratchet key -> Alice inits and sends ->
+      Bob receives (DH ratchet step, receiving chain advanced) ->
+      Bob sends -> COMPROMISE of Bob's persisted state
+
+  and asks whether the key of the message Bob received is secret.
+
+  FIDELITY POINT that decides the answer, taken from the implementation:
+  `decryptWith` advances `state.ckr` BEFORE the message key is handed out and
+  never stores the message key. The persisted responder state therefore holds
+  the ADVANCED receiving chain. If it held the unadvanced chain, the reveal
+  would hand the adversary the very key the lemma is about, and the result would
+  be about the model instead of the protocol. `mutations/` contains exactly that
+  mutation as a sensitivity control.
+
+  The sending chain is advanced after each message for the same reason
+  (`state.cks = toB64(ec.ck)`).
+
+  Both directions are separated: the received message key, and the key Bob sends
+  afterwards. The reveal discloses rk, the advanced cks and ckr, and Bob's
+  current DH private key - the strongest realistic disclosure.
+
+  Bounded: one direction each way, one ratchet step. Initial session (I3
+  contract): skEc secret and agreed, Bob's initial ratchet public authenticated.
+  No rule reveals skEc or Bob's initial ratchet private key b0.
+*/
+
+builtins: hashing, diffie-hellman, symmetric-encryption
+
+rule Gen_Session:
+  [ Fr(~sid), Fr(~skEc) ]
+  --> [ SessInit(~sid, ~skEc) ]
+
+// Bob's initial ratchet key pair. Its authentication is the I3 contract.
+rule B_Publish_Ratchet_Key:
+  [ Fr(~b0), SessInit(sid, skEc) ]
+  -->
+  [ BSeed(sid, ~b0, skEc)
+  , AReady(sid, skEc, 'g'^~b0)
+  , Out(<'pkB', sid, 'g'^~b0>)
+  ]
+
+rule A_Init:
+  [ Fr(~a0), AReady(sid, skEc, pkB) ]
+  --[ InitA(sid) ]->
+  [ StA0(sid, ~a0, pkB, h(<skEc, pkB^~a0, 'rk'>), h(<skEc, pkB^~a0, 'ck'>)) ]
+
+rule A_Send0:
+  [ StA0(sid, a, dhr, rk, cks) ]
+  --[ Sent('A', 'm'), MsgKey(h(<cks, 'mk', 'ad'>), 'A', '1', 'send') ]->
+  [ StA0b(sid, a, dhr, rk, h(<cks, 'ck'>))
+  , Out(<'ec', sid, 'g'^a, senc('m', h(<cks, 'mk', 'ad'>))>)
+  ]
+
+// Bob's DH ratchet step. The receiving chain is advanced on use, so the
+// persisted ckr is h(<ckr,'ck'>) and not the chain key that produced the key of
+// the message he just accepted.
+rule B_Recv:
+  [ Fr(~b1)
+  , BSeed(sid, b0, skEc)
+  , In(<'ec', sid, dhA, senc(m, h(<h(<skEc, dhA^b0, 'ck'>), 'mk', 'ad'>))>)
+  ]
+  --[ Recv('B', m)
+    , MsgKey(h(<h(<skEc, dhA^b0, 'ck'>), 'mk', 'ad'>), 'B', '1', 'recv')
+    , DhStep('B') ]->
+  [ StB0(sid, ~b1, dhA, h(<h(<skEc, dhA^b0, 'rk'>), dhA^~b1, 'rk'>),
+                    h(<h(<skEc, dhA^b0, 'rk'>), dhA^~b1, 'ck'>),
+                    h(<h(<skEc, dhA^b0, 'ck'>), 'ck'>))
+  , Out(<'pkB2', sid, 'g'^~b1>)
+  ]
+
+rule B_Send0:
+  [ StB0(sid, b, dhr, rk, cks, ckr) ]
+  --[ Sent('B', 'm2'), MsgKey(h(<cks, 'mk', 'ad'>), 'B', '2', 'send') ]->
+  [ StB0b(sid, b, dhr, rk, h(<cks, 'ck'>), ckr)
+  , Out(<'ec', sid, 'g'^b, senc('m2', h(<cks, 'mk', 'ad'>))>)
+  ]
+
+// The state an attacker reads off Bob's device after he answered.
+rule Reveal_B:
+  [ StB0b(sid, b, dhr, rk, cks, ckr) ]
+  --[ StateReveal('B') ]->
+  [ StB0b(sid, b, dhr, rk, cks, ckr)
+  , Out(<'stateB', sid, rk, cks, ckr>)
+  , Out(b)
+  ]
+
+// ---------------------------------------------------------------------------
+// Non-vacuity.
+// ---------------------------------------------------------------------------
+
+lemma executable_round_trip:
+  exists-trace
+  "Ex #i1 #j1 #i2.
+     Sent('A', 'm') @ i1 & Recv('B', 'm') @ j1 & Sent('B', 'm2') @ i2
+     & #i1 < #j1 & #j1 < #i2"
+
+lemma executable_responder_compromise:
+  exists-trace
+  "Ex mk #i #j.
+     MsgKey(mk, 'B', '1', 'recv') @ i & StateReveal('B') @ j & #i < #j"
+
+// ---------------------------------------------------------------------------
+// Responder forward secrecy - the historical property id, isolated.
+// ---------------------------------------------------------------------------
+
+// The key of the message Bob RECEIVED.
+lemma fs_ec_responder:
+  "All mk #i #j.
+     MsgKey(mk, 'B', '1', 'recv') @ i & StateReveal('B') @ j & #i < #j
+     ==> not (Ex #k. K(mk) @ k)"
+
+// The key of the message Bob SENT.
+lemma fs_ec_responder_send:
+  "All mk #i #j.
+     MsgKey(mk, 'B', '2', 'send') @ i & StateReveal('B') @ j & #i < #j
+     ==> not (Ex #k. K(mk) @ k)"
+
+// Discriminating control, MUST be falsified: a key Bob derives AFTER the
+// compromise is readable, so the reveal really does disclose the state.
+lemma control_readable_after_reveal:
+  exists-trace
+  "Ex mk #i #j #k.
+     StateReveal('B') @ j & MsgKey(mk, 'B', '2', 'send') @ i
+     & #j < #i & K(mk) @ k"
+
+end

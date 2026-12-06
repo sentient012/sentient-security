@@ -1,0 +1,194 @@
+theory sentient_tr_v1_classical_pcs_directional
+begin
+
+/*
+  ============================================================================
+  Category I4 model M0c - classical POST-COMPROMISE SECURITY, directional.
+  ============================================================================
+
+  Why this file exists. M0b (m0b-pcs-isolated.spthy) reported
+  `pcs_ec_after_step` FALSIFIED in 20 steps. Two explanations fit, and the I4
+  continuation had to decide between them rather than pick one:
+
+    (a) the classical half genuinely cannot recover, so post-compromise
+        security requires the post-quantum contribution (the previous
+        session's hypothesis);
+    (b) the lemma was formulated over message keys of BOTH directions. Double
+        Ratchet recovery is a property of the party's OUTGOING chain after a
+        fresh DH ratchet step. An adversary holding `rk` and the current DH
+        private key `a` can compute `kdfRk(rk, DH(a, dhB))` for any `dhB` it
+        chooses, so it can forge a message the victim accepts AND know that
+        message's key. That is a real property of the construction, not a bug,
+        but it is the INCOMING direction, and it is not what PCS claims.
+
+  Two model defects in M0b confound the question, and both are corrected here:
+
+    1. M0b's `Reveal_A_after` CONSUMES `StA0b` and produces no state, so the
+       compromised instance can never perform a DH ratchet step afterwards.
+       The falsifying trace therefore cannot have come from the story the lemma
+       describes; it must have come from a second `A_Init` instance, which is
+       possible because `!InitSecret` and `!BRatchetPub` are persistent and
+       shared. That is a cross-instance artifact.
+    2. `!InitSecret` / `!BRatchetPub` are shared by every `A_Init` instance, so
+       "one session" in M0b really meant "any number of Alice devices with the
+       same session secret".
+
+  Corrections applied here, and nothing else:
+    - Every fact carries a fresh session id, and every wire term carries it, so
+      cross-session cross-talk is structurally impossible.
+    - `Reveal_A_after` COPIES the state it discloses, so the compromised party
+      can still ratchet and send. Without that, no PCS trace can exist and the
+      property is vacuous - the defect class this category must not repeat.
+    - `MsgKey` carries (party, epoch, direction), so incoming and outgoing keys
+      can be separated instead of silently pooled.
+
+  The historical lemma is kept verbatim (`pcs_ec_after_step`, all directions) so
+  its result stays comparable, and the two directional lemmas are added beside
+  it. Nothing is removed and no bound is relaxed.
+
+  Recovery event, stated exactly: compromise of Alice's persisted state after
+  her first send, then ONE DH ratchet step with FRESH randomness, then a send in
+  the new epoch. Recovery is not claimed to be immediate.
+*/
+
+builtins: hashing, diffie-hellman, symmetric-encryption
+
+rule Gen_Session:
+  [ Fr(~sid), Fr(~skEc) ]
+  --> [ SessInit(~sid, ~skEc) ]
+
+rule B_Publish_Ratchet_Key:
+  [ Fr(~b0), SessInit(sid, skEc) ]
+  -->
+  [ BSeed(sid, ~b0, skEc)
+  , AReady(sid, skEc, 'g'^~b0)
+  , Out(<'pkB', sid, 'g'^~b0>)
+  ]
+
+rule A_Init:
+  [ Fr(~a0), AReady(sid, skEc, pkB) ]
+  --[ InitA(sid) ]->
+  [ StA0(sid, ~a0, pkB, h(<skEc, pkB^~a0, 'rk'>), h(<skEc, pkB^~a0, 'ck'>)) ]
+
+rule A_Send0:
+  [ StA0(sid, a, dhr, rk, cks) ]
+  --[ Sent('A', 'm'), MsgKey(h(<cks, 'mk', 'ad'>), 'A', '1', 'send') ]->
+  [ StA0b(sid, a, dhr, rk, h(<cks, 'ck'>))
+  , Out(<'ec', sid, 'g'^a, senc('m', h(<cks, 'mk', 'ad'>))>)
+  ]
+
+rule B_Recv:
+  [ Fr(~b1)
+  , BSeed(sid, b0, skEc)
+  , In(<'ec', sid, dhA, senc(m, h(<h(<skEc, dhA^b0, 'ck'>), 'mk', 'ad'>))>)
+  ]
+  --[ Recv('B', m)
+    , MsgKey(h(<h(<skEc, dhA^b0, 'ck'>), 'mk', 'ad'>), 'B', '1', 'recv')
+    , DhStep('B') ]->
+  [ StB0(sid, ~b1, dhA, h(<h(<skEc, dhA^b0, 'rk'>), dhA^~b1, 'rk'>),
+                    h(<h(<skEc, dhA^b0, 'rk'>), dhA^~b1, 'ck'>),
+                    h(<h(<skEc, dhA^b0, 'ck'>), 'ck'>))
+  , Out(<'pkB2', sid, 'g'^~b1>)
+  ]
+
+rule B_Send0:
+  [ StB0(sid, b, dhr, rk, cks, ckr) ]
+  --[ Sent('B', 'm2'), MsgKey(h(<cks, 'mk', 'ad'>), 'B', '1', 'send') ]->
+  [ StB0b(sid, b, dhr, rk, h(<cks, 'ck'>), ckr)
+  , Out(<'ec', sid, 'g'^b, senc('m2', h(<cks, 'mk', 'ad'>))>)
+  ]
+
+// The persisted state after Alice's first send. COPIES the state, deliberately.
+rule Reveal_A_after:
+  [ StA0b(sid, a, dhr, rk, cks) ]
+  --[ StateReveal('Aafter') ]->
+  [ StA0b(sid, a, dhr, rk, cks)
+  , Out(<'stateA', sid, rk, cks>)
+  , Out(a)
+  ]
+
+// Alice receives and performs a DH ratchet step with FRESH randomness ~a1.
+rule A_Recv:
+  [ Fr(~a1)
+  , StA0b(sid, a, dhr, rk, cks)
+  , In(<'ec', sid, dhB, senc(m, h(<h(<rk, dhB^a, 'ck'>), 'mk', 'ad'>))>)
+  ]
+  --[ Recv('A', m)
+    , MsgKey(h(<h(<rk, dhB^a, 'ck'>), 'mk', 'ad'>), 'A', '1', 'recv')
+    , DhStep('A') ]->
+  [ StA1(sid, ~a1, dhB, h(<h(<rk, dhB^a, 'rk'>), dhB^~a1, 'rk'>),
+                      h(<h(<rk, dhB^a, 'rk'>), dhB^~a1, 'ck'>)) ]
+
+rule A_Send1:
+  [ StA1(sid, a, dhr, rk, cks) ]
+  --[ Sent('A', 'm3'), MsgKey(h(<cks, 'mk', 'ad'>), 'A', '2', 'send') ]->
+  [ StA1b(sid, a, dhr, rk, h(<cks, 'ck'>))
+  , Out(<'ec', sid, 'g'^a, senc('m3', h(<cks, 'mk', 'ad'>))>)
+  ]
+
+// ---------------------------------------------------------------------------
+// Non-vacuity. The PCS ordering must be reachable or the lemma is true by
+// emptiness - the exact defect M0b's reveal rule would have caused.
+// ---------------------------------------------------------------------------
+
+lemma executable_round_trip:
+  exists-trace
+  "Ex #i1 #j1 #i2 #j2.
+     Sent('A', 'm') @ i1 & Recv('B', 'm') @ j1 &
+     Sent('B', 'm2') @ i2 & Recv('A', 'm2') @ j2"
+
+lemma executable_pcs_order:
+  exists-trace
+  "Ex mk #i #j #s.
+     MsgKey(mk, 'A', '2', 'send') @ i
+     & StateReveal('Aafter') @ j & DhStep('A') @ s
+     & #j < #s & #s < #i"
+
+// ---------------------------------------------------------------------------
+// The historical lemma, unchanged in meaning: every message key after the
+// step. Kept so the earlier result stays comparable.
+// ---------------------------------------------------------------------------
+
+lemma pcs_ec_after_step:
+  "All mk p e d #i #j #s.
+     MsgKey(mk, p, e, d) @ i & StateReveal('Aafter') @ j & DhStep('A') @ s
+     & #j < #s & #s < #i
+     ==> not (Ex #k. K(mk) @ k)"
+
+// ---------------------------------------------------------------------------
+// Directional statements. The OUTGOING chain is what Double Ratchet recovery
+// claims; the INCOMING chain is not, and this model measures the difference.
+// ---------------------------------------------------------------------------
+
+lemma pcs_ec_after_step_send:
+  "All mk #i #j #s.
+     MsgKey(mk, 'A', '2', 'send') @ i & StateReveal('Aafter') @ j & DhStep('A') @ s
+     & #j < #s & #s < #i
+     ==> not (Ex #k. K(mk) @ k)"
+
+lemma pcs_ec_after_step_recv:
+  "All mk #i #j #s.
+     MsgKey(mk, 'A', '1', 'recv') @ i & StateReveal('Aafter') @ j & DhStep('A') @ s
+     & #j < #s & #s < #i
+     ==> not (Ex #k. K(mk) @ k)"
+
+// ---------------------------------------------------------------------------
+// Discriminating controls - these MUST be falsified.
+// ---------------------------------------------------------------------------
+
+// Compromise before the send and no ratchet: the next key is readable.
+lemma control_compromise_before_send:
+  "All mk #i #j.
+     MsgKey(mk, 'A', '2', 'send') @ i & StateReveal('Aafter') @ j & #j < #i
+     & not (Ex #s. DhStep('A') @ s)
+     ==> not (Ex #k. K(mk) @ k)"
+
+// The injected-message path: an adversary that knows rk and a can forge a
+// message Alice accepts, and knows its key. Stated as a secrecy claim so that
+// the FALSIFICATION is the measurement.
+lemma control_injected_recv_readable:
+  "All mk #i #j.
+     MsgKey(mk, 'A', '1', 'recv') @ i & StateReveal('Aafter') @ j & #j < #i
+     ==> not (Ex #k. K(mk) @ k)"
+
+end

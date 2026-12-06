@@ -1,0 +1,195 @@
+theory sentient_tr_v1_scka
+begin
+
+/*
+  ============================================================================
+  Category I4 formal model M1 - the POST-QUANTUM half (ML-KEM SCKA) alone.
+  ============================================================================
+
+  Scope. The sparse continuous key agreement ONLY: epoch roots, transition
+  authentication under the previous epoch secret, encapsulation/decapsulation,
+  per-epoch chain and message key, epoch-state compromise. The classical chain is
+  M0; their composition is M2. Nothing here says anything about X25519.
+
+  Abstraction map (production -> model):
+
+    root_0 = HKDF(skPq, salt 0^32, "Chain Start")     ->  h(<skPq, 'start'>)
+    auth_e = HKDF(root_e, "Epoch Auth")               ->  h(<root_e, 'auth'>)
+    root_e = HKDF(ikm=ss_e, salt=root_{e-1},
+                  "Chain Add Epoch")                  ->  h(<ss_e, root_{e-1}, 'rk'>)
+    epoch chain h(<root_e, 'ck'>)                     ->  ck_e
+    message key h(<ck_e, 'mk'>)                       ->  mk_e
+    transition MAC
+      HMAC(auth_{e-1}, canon{v,kind,epoch} || body)   ->  h(<auth_{e-1}, kind, e, body>)
+    ML-KEM-768 encapsulation                          ->  aenc(<ss,'ss'>, ek)
+    ML-KEM-768 decapsulation                          ->  adec(ct, sk)
+
+  KEM modelled as public-key encryption. This is the standard faithful symbolic
+  abstraction of an IND-CCA KEM: the encapsulator obtains a fresh secret and the
+  ciphertext under the peer's public key, the decapsulator recovers it with the
+  private key, and the ciphertext reveals nothing about the secret to anyone
+  else. It is NOT a model of ML-KEM's internal algebra and it establishes nothing
+  about lattice hardness. Explicitly: no security claim here covers a quantum
+  adversary with more than symbolic power; the model treats "quantum" as "X25519
+  is broken and the KEM is not", which is M2's job to state.
+
+  Encoding. Same measured decision as M0: the transition MAC is a *pattern* on
+  the In fact, never an `Eq` premise. Under `Eq` the receiving rule was
+  unreachable and every dependent lemma vacuous (diag/m0-diag-recv*.spthy).
+
+  Epoch skew. Production's `interval` (the proposer advances on decapsulation,
+  the responder on encapsulation) is modelled: E1_Encap advances the responder to
+  epoch 1 while its sending chain stays pending, and E1_Decap advances the
+  proposer. Only the root and the epoch's message key are carried in state here;
+  the pending-send/pendingSend distinction does not affect FS/PCS and is not
+  modelled.
+
+  Initial session (the I3 contract). ~skPq is the post-quantum shared secret
+  PQXDH hands to the ratchet, and BOTH parties hold it. No rule reveals it. Every
+  result is CONDITIONAL on that contract.
+
+  Bounded: two epochs.
+*/
+
+builtins: hashing, asymmetric-encryption
+
+// ---------------------------------------------------------------------------
+// Epoch 0 - the initial root, from the establishment shared secret
+// ---------------------------------------------------------------------------
+
+rule PQ_Init:
+  [ Fr(~skPq) ]
+  --[ PQSession() ]->
+  [ !Root0(h(<~skPq, 'start'>)) ]
+
+// ---------------------------------------------------------------------------
+// Epoch 1 - proposed by the INITIATOR (proposerOf(1) = initiator)
+// ---------------------------------------------------------------------------
+
+rule E1_Propose:
+  [ Fr(~k1), !Root0(root0) ]
+  --[ Propose(1) ]->
+  [ Prop1(root0, ~k1)
+  , Out(<'ek', 1, pk(~k1), h(<h(<root0, 'auth'>), 'ek', 1, pk(~k1)>)>)
+  ]
+
+// Responder: authenticated ek -> encapsulate -> epoch 1, ct sent back.
+rule E1_Encap:
+  [ Fr(~ss1)
+  , !Root0(root0)
+  , In(<'ek', 1, ek, h(<h(<root0, 'auth'>), 'ek', 1, ek)>)
+  ]
+  --[ Encap(1)
+    , EpochActive(1)
+    , MsgKey(h(<h(<h(<~ss1, root0, 'rk'>), 'ck'>), 'mk'>)) ]->
+  [ Resp1(h(<~ss1, root0, 'rk'>))
+  , Out(<'ct', 1, aenc(<~ss1, 'ss'>, ek),
+         h(<h(<root0, 'auth'>), 'ct', 1, aenc(<~ss1, 'ss'>, ek)>)>)
+  ]
+
+// Proposer: authenticated ct -> decapsulate -> epoch 1. The decapsulation seed
+// (~k1) is NOT retained: Prop1 is consumed and StP1 holds only root1.
+rule E1_Decap:
+  [ Prop1(root0, k1)
+  , In(<'ct', 1, ct, h(<h(<root0, 'auth'>), 'ct', 1, ct)>)
+  ]
+  --[ Decap(1)
+    , EpochActive(1)
+    , MsgKey(h(<h(<h(<fst(adec(ct, k1)), root0, 'rk'>), 'ck'>), 'mk'>)) ]->
+  [ StP1(h(<fst(adec(ct, k1)), root0, 'rk'>)) ]
+
+// ---------------------------------------------------------------------------
+// Epoch 2 - proposed by the RESPONDER (proposerOf(2) = responder)
+// ---------------------------------------------------------------------------
+
+rule E2_Propose:
+  [ Fr(~k2), Resp1(root1) ]
+  --[ Propose(2) ]->
+  [ Resp2(root1, ~k2)
+  , Out(<'ek', 2, pk(~k2), h(<h(<root1, 'auth'>), 'ek', 2, pk(~k2)>)>)
+  ]
+
+rule E2_Encap:
+  [ Fr(~ss2)
+  , StP1(root1)
+  , In(<'ek', 2, ek2, h(<h(<root1, 'auth'>), 'ek', 2, ek2)>)
+  ]
+  --[ Encap(2)
+    , Epoch2Active()
+    , MsgKey(h(<h(<h(<~ss2, root1, 'rk'>), 'ck'>), 'mk'>)) ]->
+  [ StP2(h(<~ss2, root1, 'rk'>))
+  , Out(<'ct', 2, aenc(<~ss2, 'ss'>, ek2),
+         h(<h(<root1, 'auth'>), 'ct', 2, aenc(<~ss2, 'ss'>, ek2)>)>)
+  ]
+
+rule E2_Decap:
+  [ Resp2(root1, k2)
+  , In(<'ct', 2, ct2, h(<h(<root1, 'auth'>), 'ct', 2, ct2)>)
+  ]
+  --[ Decap(2)
+    , Epoch2Active()
+    , MsgKey(h(<h(<h(<fst(adec(ct2, k2)), root1, 'rk'>), 'ck'>), 'mk'>)) ]->
+  [ StR2(h(<fst(adec(ct2, k2)), root1, 'rk'>)) ]
+
+// ---------------------------------------------------------------------------
+// Compromise of the post-quantum epoch state
+// ---------------------------------------------------------------------------
+
+rule Reveal_Epoch1_Proposer:
+  [ StP1(root1) ] --[ StateReveal('P1') ]-> [ Out(root1) ]
+
+rule Reveal_Epoch1_Responder:
+  [ Resp1(root1) ] --[ StateReveal('R1') ]-> [ Out(root1) ]
+
+rule Reveal_Epoch2_Proposer:
+  [ StP2(root2) ] --[ StateReveal('P2') ]-> [ Out(root2) ]
+
+// ---------------------------------------------------------------------------
+// Non-vacuity
+// ---------------------------------------------------------------------------
+
+lemma executable_two_epochs:
+  exists-trace "Ex #a #b. EpochActive(1) @ a & Epoch2Active() @ b & #a < #b"
+
+lemma executable_epoch1_compromise:
+  exists-trace "Ex #i. StateReveal('P1') @ i"
+
+lemma executable_message_keys:
+  exists-trace "Ex mk1 mk2 #i #j.
+     MsgKey(mk1) @ i & EpochActive(1) @ i & MsgKey(mk2) @ j & Epoch2Active() @ j"
+
+// ---------------------------------------------------------------------------
+// Properties
+// ---------------------------------------------------------------------------
+
+// PQ forward secrecy at epoch granularity: a message key of epoch 1 is never
+// known to an adversary that compromises the epoch-2 state later. This is the
+// formal counterpart of `advance()` overwriting pq.root and deleting receiving
+// chains older than epoch - 3.
+lemma fs_pq:
+  "All mk #i #j.
+     MsgKey(mk) @ i & Epoch2Active() @ i & StateReveal('P2') @ j
+     ==> not (Ex #k. K(mk) @ k)"
+
+// PQ post-compromise security: after the epoch-1 proposer's state is
+// compromised, an epoch-2 message key is secret, because epoch 2 introduces FRESH
+// randomness (~ss2) the adversary does not hold. Recovery requires the epoch to
+// COMPLETE - it is not immediate on compromise.
+lemma pcs_pq:
+  "All mk #i #j #s.
+     MsgKey(mk) @ i & Epoch2Active() @ i
+     & StateReveal('P1') @ j & Epoch2Active() @ s & #j < #s & #s < #i
+     ==> not (Ex #k. K(mk) @ k)"
+
+// Discriminating control: epoch-1 message keys ARE readable once the epoch-1
+// state is compromised. Must be FALSIFIED as a secrecy claim, i.e. here we
+// assert the positive (the key IS known) so that a verified result proves the
+// model really exposes compromised keys. An unverified result here would mean the
+// model is hiding the compromise.
+lemma compromised_epoch1_readable:
+  exists-trace
+  "Ex mk #i #j #k.
+     MsgKey(mk) @ i & EpochActive(1) @ i & StateReveal('P1') @ j
+     & #j < #k & K(mk) @ k"
+
+end
