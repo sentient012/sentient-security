@@ -88,6 +88,26 @@ export const FORBIDDEN_FIELDS: readonly string[] = Object.freeze([
   "recoveryKey",
   "recoveryShare",
   "passphrase",
+  // Category I9 (I8-F2): credential names that were missing. The exact list is kept for the serialized-record checks
+  // in incident-response.ts and production-equivalence.ts; validateEvent/redactEvent use isForbiddenField below,
+  // which also matches case, separator and suffix variants.
+  "password",
+  "passwd",
+  "pwd",
+  "passcode",
+  "pin",
+  "otp",
+  "apiKey",
+  "accessToken",
+  "refreshToken",
+  "idToken",
+  "sessionToken",
+  "authorization",
+  "cookie",
+  "jwt",
+  "clientSecret",
+  "mnemonic",
+  "seedPhrase",
   "secret",
   "credentialValue",
   "serviceRoleKey",
@@ -104,8 +124,29 @@ export const FORBIDDEN_FIELDS: readonly string[] = Object.freeze([
   "childData",
 ]);
 
-/** A field that identifies a person directly is refused for the same reason a secret is. */
-const DIRECT_IDENTIFIER = /^(email|emailAddress|phone|phoneNumber|username|fullName|displayName)$/;
+/** A field that identifies a person directly is refused for the same reason a secret is. Case-insensitive. */
+const DIRECT_IDENTIFIER = /^(email|emailAddress|phone|phoneNumber|username|fullName|displayName)$/i;
+
+/** Lowercase with `_`, `-`, `.` and spaces removed: `Pass_Word`, `api-key` and `ACCESS_TOKEN` compare as written. */
+const normalizeField = (key: string): string => key.toLowerCase().replace(/[\s_.-]/g, "");
+const FORBIDDEN_NORMALIZED: ReadonlySet<string> = new Set(FORBIDDEN_FIELDS.map(normalizeField));
+/**
+ * Credential-bearing name fragments. A key that CONTAINS one of these is a secret by its own label (userPassword,
+ * dbPassword, x-api-key, stripeSecretKey, oldPassphrase, setCookie, bearerToken). Chosen so that no operational
+ * pointer in use (signal, count, required, reason, detail, mode, environment, component, relayId, sequence,
+ * loweredFloor, conflictingSize, honestSize, evidenceKind) matches.
+ */
+const CREDENTIAL_FRAGMENT = /(password|passwd|passphrase|passcode|secret|privatekey|apikey|accesstoken|refreshtoken|idtoken|sessiontoken|authtoken|bearer|authorization|cookie|mnemonic|seedphrase|servicerolekey|credentialvalue)/;
+
+/**
+ * Category I9 (I8-F2): the single decision used by validateEvent and redactEvent. True when the field name is a
+ * forbidden content/secret field (any case or separator) or carries a credential fragment, or identifies a person.
+ */
+export function isForbiddenField(key: string): boolean {
+  const n = normalizeField(key);
+  return FORBIDDEN_NORMALIZED.has(n) || CREDENTIAL_FRAGMENT.test(n) || DIRECT_IDENTIFIER.test(key) ||
+    DIRECT_IDENTIFIER.test(n);
+}
 
 export type SecurityEvent = {
   v: typeof SECURITY_EVENT_SCHEMA;
@@ -142,8 +183,8 @@ function scan(value: unknown, path: string, problems: string[], depth = 0): void
   const entries = Object.entries(value as Record<string, unknown>);
   if (entries.length > 64) problems.push(`${path} has more than 64 keys`);
   for (const [key, child] of entries) {
-    if (FORBIDDEN_FIELDS.includes(key)) problems.push(`${path}.${key} is a forbidden field`);
-    if (DIRECT_IDENTIFIER.test(key)) problems.push(`${path}.${key} identifies a person directly`);
+    if (DIRECT_IDENTIFIER.test(key) || DIRECT_IDENTIFIER.test(normalizeField(key))) problems.push(`${path}.${key} identifies a person directly`);
+    else if (isForbiddenField(key)) problems.push(`${path}.${key} is a forbidden field`);
     scan(child, `${path}.${key}`, problems, depth + 1);
   }
 }
@@ -197,7 +238,7 @@ export function redactEvent(event: unknown): { event: Record<string, unknown>; r
     if (Array.isArray(value)) return value.map((entry, i) => walk(entry, `${path}[${i}]`));
     const out: Record<string, unknown> = {};
     for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-      if (FORBIDDEN_FIELDS.includes(key) || DIRECT_IDENTIFIER.test(key)) {
+      if (isForbiddenField(key)) {
         removed.push(`${path}.${key}`);
         continue;
       }
