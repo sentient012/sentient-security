@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Expand sentient-pqxdh.template.pv into one concrete ProVerif model per scenario.
+
+Only conditional IF/ENDIF comment blocks differ between scenarios (they may nest); the protocol
+processes are shared verbatim. Writes generated/<scenario>.pv and prints the sha256 of the template
+and of every output. Exits non-zero on any unknown flag or unbalanced block.
+"""
+import hashlib
+import pathlib
+import re
+import sys
+
+HERE = pathlib.Path(__file__).resolve().parent
+TEMPLATE = HERE / "sentient-pqxdh.template.pv"
+SCENARIOS = {
+    # name: enabled flags
+    "base-ot":            {"ot", "secrecy_queries", "auth_queries"},
+    "base-lr":            {"lr", "secrecy_queries", "auth_queries"},
+    "fs-ot":              {"ot", "fs", "fs_queries"},
+    "fs-lr":              {"lr", "fs", "fs_queries"},
+    "classical-break-ot": {"ot", "classical_break", "secrecy_queries", "auth_queries"},
+    "pq-break-ot":        {"ot", "pq_break", "secrecy_queries", "auth_queries"},
+    "both-break-ot":      {"ot", "classical_break", "pq_break", "secrecy_queries"},
+    # fidelity variant: every production check compiled in (not part of the default run set)
+    "base-ot-full":       {"ot", "full_checks", "secrecy_queries", "auth_queries"},
+}
+IF = re.compile(r"^\(\*#IF ([a-z_]+)\*\)$")
+ENDIF = "(*#ENDIF*)"
+
+
+def expand(text, flags):
+    out, stack = [], []
+    for line in text.split("\n"):
+        m = IF.match(line.strip())
+        if m:
+            stack.append(m.group(1) in flags)
+            continue
+        if line.startswith(ENDIF):
+            if not stack:
+                raise SystemExit("unbalanced ENDIF")
+            stack.pop()
+            rest = line[len(ENDIF):]
+            if rest.strip() and all(stack):
+                out.append(rest)
+            continue
+        if all(stack):
+            out.append(line)
+    if stack:
+        raise SystemExit("unbalanced IF")
+    return "\n".join(out)
+
+
+def main():
+    text = TEMPLATE.read_text(encoding="utf-8")
+    if "\r" in text:
+        sys.exit("template contains CR characters")
+    known = {f for fl in SCENARIOS.values() for f in fl}
+    used = set(re.findall(r"\(\*#IF ([a-z_]+)\*\)", text))
+    if used - known:
+        sys.exit(f"unknown flags in template: {sorted(used - known)}")
+    out = HERE / "generated"
+    out.mkdir(exist_ok=True)
+    only = set(sys.argv[1:])
+    print(f"{hashlib.sha256(text.encode()).hexdigest()}  {TEMPLATE.name}")
+    for name, flags in SCENARIOS.items():
+        if only and name not in only:
+            continue
+        body = expand(text, flags)
+        if "(*#IF" in body or "(*#ENDIF" in body:
+            sys.exit(f"unexpanded marker in {name}")
+        p = out / f"{name}.pv"
+        p.write_text(body, encoding="utf-8", newline="\n")
+        print(f"{hashlib.sha256(body.encode()).hexdigest()}  generated/{p.name}")
+
+
+if __name__ == "__main__":
+    main()

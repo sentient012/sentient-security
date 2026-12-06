@@ -1,0 +1,60 @@
+{
+ "_comment": "Negative controls for sentient-prekey-store.spthy. Each mutant must apply EXACTLY once, change the model, and the named lemma must be FALSIFIED (a counterexample trace) to count as DETECTED. A mutant may name a Tamarin heuristic; the runner then ALSO re-runs the baseline lemma under that same heuristic as a paired control, so a detection cannot be an artefact of the heuristic.",
+ "baseline": "sentient-prekey-store.spthy",
+ "mutants": [
+  {
+   "id": "sOPK-not-deleted",
+   "lemma": "opk_single_use",
+   "removes": "delete store.opks[m.opkId] (the one-time key becomes a persistent, reusable fact)",
+   "edits": [
+    [
+     "[ Fr(~opk) ] --[ OpkPublished(~opk) ]-> [ Opk(~opk), Out(~opk) ]",
+     "[ Fr(~opk) ] --[ OpkPublished(~opk) ]-> [ !Opk(~opk), Out(~opk) ]"
+    ],
+    [
+     "[ Spk(spk, st), Opk(opk), In(<spk, opk, body>) ]",
+     "[ Spk(spk, st), !Opk(opk), In(<spk, opk, body>) ]"
+    ]
+   ],
+   "heuristic": "C"
+  },
+  {
+   "id": "sOPK-not-deleted-replay",
+   "lemma": "no_replay_one_time",
+   "removes": "delete store.opks[m.opkId] (the one-time key becomes a persistent, reusable fact)",
+   "edits": [
+    [
+     "[ Fr(~opk) ] --[ OpkPublished(~opk) ]-> [ Opk(~opk), Out(~opk) ]",
+     "[ Fr(~opk) ] --[ OpkPublished(~opk) ]-> [ !Opk(~opk), Out(~opk) ]"
+    ],
+    [
+     "[ Spk(spk, st), Opk(opk), In(<spk, opk, body>) ]",
+     "[ Spk(spk, st), !Opk(opk), In(<spk, opk, body>) ]"
+    ]
+   ],
+   "heuristic": "C"
+  },
+  {
+   "id": "sLR-no-cache-check",
+   "lemma": "no_replay_last_resort",
+   "removes": "seenInitial.includes(digest) check",
+   "edits": [
+    [
+     "--[ Accept(spk, d), AcceptLR(spk, d), NotSeen(spk, d), Record(spk, d) ]->",
+     "--[ Accept(spk, d), AcceptLR(spk, d), Record(spk, d) ]->"
+    ]
+   ]
+  },
+  {
+   "id": "sPRUNE-keeps-key",
+   "lemma": "no_accept_after_prune",
+   "removes": "pruneRetiredPrekeys deleting the expired SPK",
+   "edits": [
+    [
+     "  [ Spk(spk, 'retired') ] --[ Prune(spk) ]-> [ ]",
+     "  [ Spk(spk, 'retired') ] --[ Prune(spk) ]-> [ Spk(spk, 'retired') ]"
+    ]
+   ]
+  }
+ ]
+}

@@ -1,0 +1,106 @@
+theory SentientPrekeyStore
+begin
+
+/*
+  Category I3 — complementary STATEFUL model (Claude Code completion session, 2026-12-05).
+
+  Scope: the responder's PrekeyStore state machine in respond() (src/experimental/pqxdh.ts ~428-493):
+    * one-time X25519 / ML-KEM prekeys are DELETED on use        (`delete store.opks[m.opkId]`, pqopks)
+    * last-resort-only messages (no opkId, pqpkKind = "mlkem768-signed") are refused when their digest
+      `${spkId}|sha256(canonical(unsigned))` is already in `seenInitial`, and recorded after acceptance
+    * signed prekeys rotate to `retired`, are accepted within grace, and pruneRetiredPrekeys() drops an
+      expired SPK together with the replay records bound to it.
+
+  Why Tamarin and not ProVerif: these are properties of DELETION and of a membership check on mutable
+  state. ProVerif tables are monotone and its `get ... else` is not atomic with `insert`, so it cannot
+  express them faithfully. Cryptography is irrelevant here and is abstracted away: an initial message is
+  an arbitrary adversary term identified by its digest; the whole-protocol authenticity of that message is
+  proved separately in ProVerif (proverif/). This model therefore assumes nothing about who sent it and
+  is strictly about state.
+
+  Abstractions / limitations (stated):
+    * seenInitial is modelled as UNBOUNDED. Production bounds it at MAX_SEEN_INITIAL = 10,000 with FIFO
+      eviction; an evicted digest is replayable while its SPK is still live (see the I3 report, finding
+      I3C-F1). This model does NOT cover that eviction.
+    * respond() is modelled as atomic on the store (the app persists store+state in one putMany). Two
+      concurrent respond() calls over the SAME store snapshot are not modelled.
+    * The membership check is the standard "not seen before" restriction on a persistent record fact.
+*/
+
+builtins: hashing
+
+/* ---------------- signed prekey lifecycle ---------------- */
+
+rule NewSpk:
+  [ Fr(~spk) ] --[ SpkCurrent(~spk) ]-> [ Spk(~spk, 'current'), Out(~spk) ]
+
+rule RetireSpk:            /* rotateSignedPrekeys: current -> retired (kept for grace) */
+  [ Spk(spk, 'current') ] --[ Retire(spk) ]-> [ Spk(spk, 'retired') ]
+
+rule PruneSpk:             /* pruneRetiredPrekeys: expired retired key removed with its replay records */
+  [ Spk(spk, 'retired') ] --[ Prune(spk) ]-> [ ]
+
+/* ---------------- one-time prekeys ---------------- */
+
+rule NewOpk:
+  [ Fr(~opk) ] --[ OpkPublished(~opk) ]-> [ Opk(~opk), Out(~opk) ]
+
+/* ---------------- respond(): one-time branch ----------------
+   The OPK fact is consumed and NOT reproduced: `delete store.opks[id]`.
+   The SPK fact is read and reproduced unchanged (current or retired-within-grace). */
+rule AcceptOneTime:
+  let d = h(<spk, opk, body>) in
+  [ Spk(spk, st), Opk(opk), In(<spk, opk, body>) ]
+  --[ Accept(spk, d), AcceptOT(spk, opk, d), OpkUsed(opk) ]->
+  [ Spk(spk, st) ]
+
+/* ---------------- respond(): last-resort branch ----------------
+   NotSeen is checked BEFORE acceptance and the digest recorded AFTER acceptance, in the same atomic step.
+   Records are bound to the SPK they were made under; they disappear with it (PruneSpk), which is safe
+   because the SPK itself is gone. */
+rule AcceptLastResort:
+  let d = h(<spk, 'no-opk', body>) in
+  [ Spk(spk, st), In(<spk, 'no-opk', body>) ]
+  --[ Accept(spk, d), AcceptLR(spk, d), NotSeen(spk, d), Record(spk, d) ]->
+  [ Spk(spk, st) ]
+
+/* a membership check: NotSeen(spk,d) only if no Record(spk,d) strictly earlier */
+restriction not_seen_before:
+  "All spk d #i #j. NotSeen(spk, d) @ i & Record(spk, d) @ j ==> not (j < i)"
+
+/* ============================ non-vacuity ============================ */
+
+lemma exec_accept_one_time:
+  exists-trace "Ex spk opk d #i. AcceptOT(spk, opk, d) @ i"
+
+lemma exec_accept_last_resort:
+  exists-trace "Ex spk d #i. AcceptLR(spk, d) @ i"
+
+lemma exec_accept_two_distinct_last_resort:
+  exists-trace "Ex spk d1 d2 #i #j. AcceptLR(spk, d1) @ i & AcceptLR(spk, d2) @ j & not (d1 = d2)"
+
+lemma exec_accept_within_grace:
+  exists-trace "Ex spk d #r #i. Retire(spk) @ r & Accept(spk, d) @ i & r < i"
+
+lemma exec_prune:
+  exists-trace "Ex spk #r #p. Retire(spk) @ r & Prune(spk) @ p"
+
+/* ============================ properties ============================ */
+
+/* S1 one-time prekey single use: an OPK is consumed at most once. */
+lemma opk_single_use:
+  "All opk #i #j. OpkUsed(opk) @ i & OpkUsed(opk) @ j ==> #i = #j"
+
+/* S2 no replay of a one-time-branch initial message */
+lemma no_replay_one_time:
+  "All spk opk d #i #j. AcceptOT(spk, opk, d) @ i & AcceptOT(spk, opk, d) @ j ==> #i = #j"
+
+/* S3 no replay of a last-resort initial message (UNBOUNDED cache — see limitation) */
+lemma no_replay_last_resort:
+  "All spk d #i #j. AcceptLR(spk, d) @ i & AcceptLR(spk, d) @ j ==> #i = #j"
+
+/* S4 nothing is accepted under a pruned SPK, so dropping its replay records cannot re-enable a replay */
+lemma no_accept_after_prune [use_induction]:
+  "All spk d #p #i. Prune(spk) @ p & Accept(spk, d) @ i ==> i < p"
+
+end
