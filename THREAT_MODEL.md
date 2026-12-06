@@ -90,7 +90,8 @@ specification and claimed properties. In brief:
 
 > **2026-12-06 — deniability trade-off (I13-AUD-17, Category I9).** The PQXDH-style establishment
 > has the *initiator* hybrid-sign (Ed25519 + ML-DSA-65) the initial message under the
-> `sentient-pqxdh` signing context. That buys **post-quantum initiator authentication**: a responder
+> PQXDH-reserved signing context (`sentient-pqxdh-v0-experimental/…`, refused to every other caller by
+> `assertGenericSigningContext`). That buys **post-quantum initiator authentication**: a responder
 > knows the first message came from the holder of the initiator's identity keys even against an
 > adversary who can later break X25519. It costs **offline deniability for the initiator**: the
 > responder (or anyone the responder shares the transcript with, or anyone who compromises the
