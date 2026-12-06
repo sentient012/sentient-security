@@ -1,0 +1,42 @@
+(*************************************************************
+ * Category I4 - sensitivity control S5-B - MUTANT (no ckr advance)
+ *
+ * Exactly the base file pv-i4-ctl-ckr-advance.pv with ONE change, marked
+ * MUTATION below: the receiving chain is not advanced after the first message
+ * (`ck2 = ck`), which is what happens if the kdfCk receiving advance is skipped
+ * or if a decrypt path reuses the chain key.
+ *
+ *   EXPECTED: not attacker(m1p) is FALSE  (unchanged)
+ *             not attacker(m2p) is FALSE  (the second key is the first key)
+ *
+ * The second verdict moving is the sensitivity: message-key independence between
+ * consecutive received messages is caused by the kdfCk advance and by nothing
+ * else in the model.
+ *************************************************************)
+
+free c: channel.
+
+free m1p: bitstring [private].
+free m2p: bitstring [private].
+free l_ck: bitstring.
+free l_mk: bitstring.
+
+fun h(bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+query attacker(m1p).
+query attacker(m2p).
+
+process
+  !(
+    new ck: bitstring;
+    let mk1 = h((ck, l_mk)) in
+    (* MUTATION (ckr advance removal): no kdfCk advance between the two
+       received messages. *)
+    let ck2 = ck in
+    let mk2 = h((ck2, l_mk)) in
+    out(c, senc(m1p, mk1));
+    out(c, senc(m2p, mk2));
+    out(c, mk1)
+  )

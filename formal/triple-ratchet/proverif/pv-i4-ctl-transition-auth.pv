@@ -1,0 +1,87 @@
+(*************************************************************
+ * Category I4 - sensitivity control S5-D - TRANSITION AUTHENTICATION
+ *
+ * MECHANISM UNDER TEST. Every epoch transition is authenticated under the
+ * PREVIOUS epoch's auth key (src/experimental/ratchet.ts):
+ *   auth_e = HKDF(root_e, "...:epoch-auth")
+ *   MAC    = HMAC(auth_{e-1}, canon{v,kind,epoch} || body)
+ * modelled as h((kind, body, epoch, auth_{e-1})) on the wire. M1 carries the same
+ * pattern in E1_Propose / E1_Encap / E1_Decap.
+ *
+ * SECURITY PROPERTY (stated after measuring the naive one, see below).
+ * TRANSITION AUTHENTICITY: a responder only ever advances into an epoch under an
+ * encapsulating key that the legitimate proposer actually emitted. Without the
+ * MAC an adversary can make the responder advance into an epoch the proposer is
+ * not in, with an `ek` the adversary chose.
+ *
+ * MEASURED CORRECTION, recorded because it rewrites an earlier expectation. The
+ * first version of this control asserted secrecy of the new epoch's payload
+ * against an injected `ek` and it did NOT move (both files reported the payload
+ * secret). The reason is a fact about the construction, not a model artifact:
+ * an injected `ek` gives the adversary ss, but the new root is KDF(ss, root_{e-1})
+ * and the adversary does not hold root_{e-1}. So a forged `ek` causes
+ * DESYNCHRONISATION, not disclosure - exactly what ledger 12.5 measured for the
+ * leaked-`auth` case. Disclosure would additionally require a compromise of the
+ * previous epoch root, which is a different (already modelled) event. The
+ * property this control therefore tests is authenticity/agreement, and the
+ * secrecy statement is not claimed for an unauthenticated transition.
+ *
+ * THIS FILE (base) - the MAC is checked before encapsulating.
+ *   EXPECTED: query event(Advanced(ek)) ==> event(Proposed(ek))  VERIFIED
+ *             not attacker(marker) is FALSE  (the advance path is reachable)
+ *
+ * pv-i4-ctl-transition-auth-mutant.pv performs ONE change: the check is removed.
+ *   EXPECTED there: the correspondence is FALSIFIED, marker still reachable.
+ *************************************************************)
+
+type skey.
+type pkey.
+
+fun pk(skey): pkey.
+fun aenc(bitstring, pkey): bitstring.
+reduc forall m: bitstring, k: skey; adec(aenc(m, pk(k)), k) = m.
+
+free c: channel.
+
+fun h(bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+free payload: bitstring [private].
+free marker: bitstring [private].
+free auth0: bitstring [private].
+free l_ek: bitstring.
+free l_mk: bitstring.
+
+event Proposed(pkey).
+event Advanced(pkey).
+
+(* Transition authenticity: an advanced ek was emitted by the proposer. *)
+query ek: pkey; event(Advanced(ek)) ==> event(Proposed(ek)).
+
+(* Reachability of the advance path (non-vacuity of the correspondence). *)
+query attacker(marker).
+
+process
+  (* Responder: only a transition carrying a MAC under the current auth key is
+     adopted. *)
+  new root0: bitstring;
+  new sharedAuth: bitstring;
+  (
+    !( in(c, (ek: pkey, mac: bitstring));
+       if mac = h((ek, sharedAuth, l_ek)) then
+         new ss: bitstring;
+         let root1 = h((root0, ss)) in
+         let mk = h((root1, l_mk)) in
+         event Advanced(ek);
+         out(c, aenc(ss, ek));
+         out(c, senc(payload, mk));
+         out(c, marker) )
+  )
+  |
+  (* Legitimate proposer: emits exactly one correctly MAC'd ek. Its private key
+     and the shared auth key stay secret. *)
+  new kLegit: skey;
+  let ekL = pk(kLegit) in
+  event Proposed(ekL);
+  out(c, (ekL, h((ekL, sharedAuth, l_ek))))

@@ -1,0 +1,144 @@
+(*************************************************************
+ * Category I5 - I5-SAC-01 - DEDICATED SYMBOLIC MODEL OF sac-v1
+ *
+ * WHAT IS MODELLED, read from src/experimental/anon-credential.ts:
+ *
+ *   ISSUANCE. The holder commits to its HOLDER SECRET with a hiding commitment
+ *   (requestCredential -> NymCommit(prover_nym)). The issuer evaluates policy for
+ *   the authenticated account and signs, IN THE CLEAR, the attributes IT
+ *   determined - purpose, policy class, context, expiry day - together with the
+ *   holder's commitment (issueCredential -> BlindSignWithNym(messagesOf(attrs))).
+ *   The ONLY hidden value is the holder secret.
+ *
+ *   PRESENTATION. A zero-knowledge proof of a valid signature that discloses the
+ *   four attributes, proves knowledge of nym_secret = prover_nym + issuer entropy,
+ *   and emits pseudonym = H(context_id)^nym_secret for a verifier-chosen scope
+ *   (present -> ProofGenWithPseudonym). The presentation header binds the exact
+ *   request (audience, scope, request digest, nonce, ts).
+ *
+ *   VERIFICATION. verifyPresentation pins the issuer key by `kid`, checks the
+ *   proof against the disclosed attributes and the header, checks purpose,
+ *   policy class, expiry and freshness, and returns a spent id.
+ *
+ * WHAT THIS MODEL PROVES (and what it does not):
+ *
+ *   P1 ATTRIBUTE PROVENANCE (no substitution). An accepted presentation's
+ *      attribute tuple was signed by the issuer for this credential. The VOPRF
+ *      design's subject-substitution gap is exactly what this rules out: there,
+ *      the issuer signed an arbitrary blinded input next to an overt subject.
+ *   P2 HOLDER BINDING. A party holding the stored credential but NOT the holder
+ *      secret cannot satisfy a fresh verifier challenge, so a copied credential
+ *      (file, backup, another app) yields nothing.
+ *   P3 REQUEST BINDING. An acceptance is always for a request the holder
+ *      actually presented: the proof is a constructor bound to (statement,
+ *      verifier nonce) and the verifier checks it against ITS OWN fresh nonce.
+ *   P4 BLINDNESS of the holder secret. An adversary that holds the ISSUER KEY and
+ *      sees the commitment cannot recover the holder secret.
+ *   P5 NON-VACUITY. The legitimate path really is accepted (legitPayload leaks),
+ *      so P2's secrecy cannot be true by emptiness.
+ *
+ * CRYPTOGRAPHIC ABSTRACTION - the boundary of the claim, stated:
+ *   * BBS signatures are a PRIVATE constructor `bbsign(attrs, commitment, sk)`
+ *     with a verification destructor returning the signed attribute tuple:
+ *     EUF-CMA unforgeability is ASSUMED, not proved.
+ *   * The zero-knowledge proof is a PRIVATE constructor `zkp(witness, stmt,
+ *     nonce)` whose verification destructor returns the STATEMENT, never the
+ *     witness - the standard symbolic abstraction of a ZKPoK. Simulated
+ *     transcripts, rewinding and the algebraic relation are NOT modelled.
+ *   * Unlinkability of BBS presentations across scopes is a COMPUTATIONAL result
+ *     about BBS, NOT a symbolic theorem. This model can only show that the
+ *     presentation reveals the disclosed attributes, a scope-bound pseudonym and
+ *     an opaque proof, and that the input to the pseudonym is not derivable.
+ *   * Not post-quantum: BLS12-381. Nothing here bears on that.
+ *
+ * EXPECTED: P1 verified, P3 verified, P5 leaks, P2 secret, P4 secret.
+ *************************************************************)
+
+free c: channel.
+free pv: channel [private].          (* device-internal: holder <-> its verifier *)
+
+type attrs.
+type skey.
+type pkey.
+
+fun pk(skey): pkey.
+fun mkattrs(bitstring, bitstring, bitstring, bitstring): attrs.   (* purpose, class, context, expiry *)
+
+(* BBS blind issuance over the issuer-determined attributes and the holder commitment. *)
+fun bbsign(attrs, bitstring, skey): bitstring [private].
+reduc forall a: attrs, cm: bitstring, sk: skey; bbsverify(bbsign(a, cm, sk), pk(sk)) = a.
+
+(* Hiding commitment to the holder secret. *)
+fun commit(bitstring): bitstring [private].
+
+(* Zero-knowledge presentation bound to the statement and the verifier nonce. *)
+fun zkp(bitstring, bitstring, bitstring): bitstring [private].
+reduc forall w: bitstring, st: bitstring, n: bitstring; zkverify(zkp(w, st, n), st, n) = st.
+
+fun h(bitstring): bitstring.
+
+free issuerSk: skey [private].
+free holderSecret: bitstring [private].
+free purpose: bitstring [private].
+free policyClass: bitstring [private].
+free contextDesc: bitstring [private].
+free expiryDay: bitstring [private].
+
+free legitPayload: bitstring [private].   (* released on a legitimate acceptance *)
+free stolenPayload: bitstring [private].  (* released if a STOLEN credential is accepted *)
+
+event Issued(attrs).
+event Presented(bitstring).
+event Accepted(attrs, bitstring).
+
+(* P1 - attribute provenance *)
+query a: attrs, r: bitstring; event(Accepted(a, r)) ==> event(Issued(a)).
+(* P3 - request binding *)
+query a: attrs, r: bitstring; event(Accepted(a, r)) ==> event(Presented(r)).
+(* P5 - non-vacuity: the legitimate acceptance happens and releases its payload *)
+query attacker(legitPayload).
+(* P2 - holder binding: a stolen credential cannot be presented *)
+query attacker(stolenPayload).
+(* P4 - blindness: the issuer never learns the holder secret *)
+query attacker(holderSecret).
+
+process
+  let attested = mkattrs(purpose, policyClass, contextDesc, expiryDay) in
+  let issuerPk = pk(issuerSk) in
+  (
+    out(c, issuerPk)
+    |
+    (* ISSUER: signs the attributes IT determined for the committed holder. *)
+    !( in(c, (cm: bitstring, acct: bitstring, aReq: attrs));  (* MUTATION: client-chosen attributes *)
+       event Issued(attested);
+       out(c, (aReq, bbsign(aReq, cm, issuerSk))) )  (* MUTATION: signs what the client supplied *)
+    |
+    (* HOLDER (this device): commits, receives the credential, then answers the
+       challenges of ITS OWN verifier over the private channel. *)
+    !( out(c, commit(holderSecret));
+       in(c, (a: attrs, sig: bitstring));
+       !( in(pv, (req: bitstring, n: bitstring));
+          event Presented(req);
+          out(pv, (a, sig, zkp(holderSecret, (a, sig, req), n))) ) )
+    |
+    (* VERIFIER (device-internal): acceptance releases legitPayload. *)
+    !( new n: bitstring;
+       new req: bitstring;
+       out(pv, (req, n));
+       in(pv, (a: attrs, sig: bitstring, pf: bitstring));
+       if zkverify(pf, (a, sig, req), n) = (a, sig, req) then
+         if bbsverify(sig, issuerPk) = a then
+           event Accepted(a, req);
+           out(c, legitPayload) )
+    |
+    (* STOLEN CREDENTIAL. The adversary holds the credential and every public
+       value, and is given a FRESH verifier challenge on the public channel; only
+       a party that knows the holder secret can answer it. *)
+    !( new nT: bitstring;
+       new reqT: bitstring;
+       out(c, (reqT, nT));
+       in(c, (aT: attrs, sigT: bitstring, pfT: bitstring));
+       if zkverify(pfT, (aT, sigT, reqT), nT) = (aT, sigT, reqT) then
+         if bbsverify(sigT, issuerPk) = aT then
+           out(c, stolenPayload) )
+  )

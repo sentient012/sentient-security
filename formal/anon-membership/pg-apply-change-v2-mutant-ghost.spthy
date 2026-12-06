@@ -1,0 +1,318 @@
+/*
+ * Category I5 - private group state transitions (applyChange), CORRECTED MODEL
+ *   supersedes formal/anon-membership/pg-apply-change.spthy (kept unchanged as
+ *   historical evidence; its two falsifications are preserved in
+ *   evidence-0.13.0-category-i4-i6-continuation-5/)
+ *
+ * Property group: I5-GRP-01 .. I5-GRP-06
+ *
+ * ---------------------------------------------------------------------------
+ * WHY THIS FILE EXISTS - the two defects in the previous model
+ * ---------------------------------------------------------------------------
+ *
+ * D1. MEMBERSHIP-STATE COLLAPSE. The previous model represented "removed" and
+ *     "never invited" by the SAME value 'abs'. A removed member was therefore
+ *     indistinguishable from an outsider, and re-inviting them was modelled as
+ *     just another invitation. Every identity question the lemmas ask
+ *     ("was this actor ever removed?", "is this a re-admission?") was
+ *     unanswerable by construction.
+ *
+ * D2. NO READMISSION EVENT. No rule emitted `Readmitted(x)`, while
+ *     `no_action_after_removal` and `no_action_after_leave` both require it in
+ *     their conclusion. The lemmas were therefore false AS WRITTEN for a reason
+ *     that has nothing to do with the implementation: the model offered no way
+ *     for the requirement's escape clause to occur.
+ *
+ * Those two defects explain the two falsifications (594/866 and 488/866 paths).
+ * A third, independent defect was found while correcting them:
+ *
+ * D3. THE COMPLETENESS ARGUMENT OF THE PREVIOUS ENUMERATOR WAS UNSOUND for
+ *     order-dependent lemmas. tools/fv-i5/group-state-enumerate.mjs enumerates
+ *     only SIMPLE paths (no repeated canonical state) and argued that a cycle
+ *     between repeated states can be deleted. That argument holds for
+ *     exists-trace lemmas, but not for these: deleting a cycle can delete the
+ *     `Removed(x)` event that a violation depends on, so a violating trace need
+ *     not have a simple counterpart. The FALSIFIED verdicts it produced are
+ *     still sound (a found trace is a real trace); the HOLDS verdicts for
+ *     authority_provenance, dissolve_provenance and chain_continuity were not
+ *     established by a sound argument. They are re-decided here by a product
+ *     automaton whose completeness argument is exact (see
+ *     tools/fv-i5/group-state-verify.mjs, header).
+ *
+ * ---------------------------------------------------------------------------
+ * WHAT THIS MODEL IS, and its correspondence to production
+ * ---------------------------------------------------------------------------
+ *
+ * Read from src/experimental/private-group.ts, applyWith() (lines 323-472) and
+ * the exported applyChange()/applyChangeAsync():
+ *
+ *   * the state is the HASH CHAIN. A change names its predecessor by `prevHash`
+ *     and the successor is hash(prevHash, changeBody). Every rule consumes the
+ *     current chain token and produces the hash of (token, operation).
+ *   * LINEARITY. `applyWith` refuses `c.version !== s.version + 1`
+ *     (replay_or_rollback / gap) and `c.prevHash !== s.hash` (fork), and the
+ *     server serialises accepted changes under a group row lock. One successor
+ *     per state; fork handling between two PROPOSED branches is out of scope
+ *     here and covered by the private-group test suite.
+ *   * AUTHORITY. invite, revoke, remove, role, attribute, rekey and dissolve all
+ *     begin with `if (!isAdmin) throw "not_admin"`. Authority comes from genesis
+ *     (creator) or from a `role` promotion performed by an admin. `AuthHeld(x)`
+ *     records where an actor's authority came from; nothing revokes it, which
+ *     matches the implementation (a demotion is a later change, and no lemma
+ *     here depends on demotion).
+ *   * GENESIS HAS ONE MEMBER. `applyWith` accepts a genesis state only when it
+ *     contains exactly one member (`ids.length !== 1` -> fail("genesis")), so the
+ *     group starts with the creator alone and every other slot is 'abs'. The
+ *     previous model started with B and C already present, which made its own
+ *     `executable_legit` story ("A creates, invites B, B accepts") false as
+ *     written and satisfiable only by the unintended shape Remove_B then
+ *     Invite_B - i.e. by a re-admission, which that model could not name.
+ *   * MEMBERSHIP LIFECYCLE - the corrected part. A slot is one of:
+ *
+ *       'abs'   never a member of this group
+ *       'pend'  invited, never accepted              (first admission)
+ *       'read'  invited AFTER a previous membership  (re-admission)
+ *       'mem'   member
+ *       'adm'   administrator member
+ *       'was'   previously a member, now absent      (removed OR departed)
+ *
+ *     'was' is distinct from 'abs', which is the whole point of D1: an absent
+ *     former member is not an outsider, and the only way back in is an
+ *     administrator invitation followed by an accept. `Accept_*_Readmit` is
+ *     that path and it emits `Readmitted(x)`. Distinguishing "removed" from
+ *     "departed" is not done in the STATE because no lemma needs it; the events
+ *     `Removed(x)` / `Left(x)` carry it.
+ *   * REMOVAL ROTATES THE KEY: a removal and a voluntary leave both require a
+ *     rekey (`rekey_required`), and a leave makes a rekey DUE (`rekey_due`)
+ *     during which no rule may write new encrypted content. Carried as the two
+ *     phases 'live' and 'due'.
+ *   * TERMINAL DISSOLUTION: `dissolved` has no outgoing rule - no change can be
+ *     accepted after dissolution.
+ *
+ * ABSTRACTIONS (stated, not assumed away):
+ *   * SIGNATURES ARE ABSTRACTED. Each rule models "member X authored and the
+ *     server accepted this change"; the hybrid-signature check and the accept
+ *     possession proof are implementation-level checks mapped in the
+ *     correspondence table of the I5 report. Forging a change AS another member
+ *     is out of scope by design; forging one WITH authority is in scope, which
+ *     is why the mutants remove the authority guard rather than the signature.
+ *   * the under-13 sponsorship tier, attributes, records, encryption and time
+ *     (sponsorship expiry, timestamps) are not modelled: they do not change the
+ *     authorization decisions decided here.
+ *
+ * VERIFICATION. Tamarin 1.12.0 does not terminate on this rule set (source
+ * saturation completes and then no verdict: recorded in
+ * evidence-0.13.0-category-i4-i6-continuation-5/group-state-run1.log at 1500 s).
+ * The model is therefore DECIDED by complete finite-state exploration in
+ * tools/fv-i5/group-state-verify.mjs, which refuses to run unless its rule and
+ * lemma inventory matches this file exactly. This is a bounded-state result over
+ * a transcribed state machine, NOT a Tamarin theorem and NOT an unbounded proof
+ * of the implementation.
+ */
+
+theory PgApplyChangeV2
+begin
+
+builtins: hashing
+
+/* Who holds group state, who is present, and whether a rekey is due. */
+rule Genesis:
+  [ ]
+  --[ Gen(h(<'gen', 'gid'>)), AuthHeld('A'), Member('A') ]->
+  [ St(h(<'gen', 'gid'>), 'adm', 'abs', 'abs', 'live') ]
+
+/* ---------- first admission: invite -> accept ---------- */
+
+rule Invite_B:
+  let ch2 = h(<ch, 'invite', 'B'>) in
+  [ St(ch, 'adm', 'abs', sC, 'live') ]
+  --[ Invited('A', 'B'), Applied(<'invite', 'B'>, ch, ch2), SignedChange('A'), AdminActed('A') ]->
+  [ St(ch2, 'adm', 'pend', sC, 'live') ]
+
+rule Invite_C:
+  let ch2 = h(<ch, 'invite', 'C'>) in
+  [ St(ch, 'adm', sB, 'abs', 'live') ]
+  --[ Invited('A', 'C'), Applied(<'invite', 'C'>, ch, ch2), SignedChange('A'), AdminActed('A') ]->
+  [ St(ch2, 'adm', sB, 'pend', 'live') ]
+
+rule Accept_B:
+  let ch2 = h(<ch, 'accept', 'B'>) in
+  [ St(ch, 'adm', 'pend', sC, 'live') ]
+  --[ Accepted('B'), Applied(<'accept', 'B'>, ch, ch2), SignedChange('B') ]->
+  [ St(ch2, 'adm', 'mem', sC, 'live') ]
+
+rule Accept_C:
+  let ch2 = h(<ch, 'accept', 'C'>) in
+  [ St(ch, 'adm', sB, 'pend', 'live') ]
+  --[ Accepted('C'), Applied(<'accept', 'C'>, ch, ch2), SignedChange('C') ]->
+  [ St(ch2, 'adm', sB, 'mem', 'live') ]
+
+/* ---------- re-admission: the ONLY path back in for a former member ---- */
+
+rule Invite_B_Readmit:
+  let ch2 = h(<ch, 'invite', 'B'>) in
+  [ St(ch, 'adm', 'was', sC, 'live') ]
+  --[ Invited('A', 'B'), Applied(<'invite', 'B'>, ch, ch2), SignedChange('A'), AdminActed('A') ]->
+  [ St(ch2, 'adm', 'read', sC, 'live') ]
+
+rule Invite_C_Readmit:
+  let ch2 = h(<ch, 'invite', 'C'>) in
+  [ St(ch, 'adm', sB, 'was', 'live') ]
+  --[ Invited('A', 'C'), Applied(<'invite', 'C'>, ch, ch2), SignedChange('A'), AdminActed('A') ]->
+  [ St(ch2, 'adm', sB, 'read', 'live') ]
+
+rule Accept_B_Readmit:
+  let ch2 = h(<ch, 'accept', 'B'>) in
+  [ St(ch, 'adm', 'read', sC, 'live') ]
+  --[ Accepted('B'), Readmitted('B'), Applied(<'accept', 'B'>, ch, ch2), SignedChange('B') ]->
+  [ St(ch2, 'adm', 'mem', sC, 'live') ]
+
+rule Accept_C_Readmit:
+  let ch2 = h(<ch, 'accept', 'C'>) in
+  [ St(ch, 'adm', sB, 'read', 'live') ]
+  --[ Accepted('C'), Readmitted('C'), Applied(<'accept', 'C'>, ch, ch2), SignedChange('C') ]->
+  [ St(ch2, 'adm', sB, 'mem', 'live') ]
+
+/* ---------- removal and voluntary departure ---------- */
+
+rule Remove_B:
+  let ch2 = h(<ch, 'remove', 'B', 'rekey'>) in
+  [ St(ch, 'adm', 'mem', sC, 'live') ]
+  --[ RemovalApplied('A', 'B'), Removed('B'), Applied(<'remove', 'B', 'rekey'>, ch, ch2), SignedChange('A'), AdminActed('A') ]->
+  [ St(ch2, 'adm', 'was', sC, 'live') ]
+
+rule Remove_C:
+  let ch2 = h(<ch, 'remove', 'C', 'rekey'>) in
+  [ St(ch, 'adm', sB, 'mem', 'live') ]
+  --[ RemovalApplied('A', 'C'), Removed('C'), Applied(<'remove', 'C', 'rekey'>, ch, ch2), SignedChange('A'), AdminActed('A') ]->
+  [ St(ch2, 'adm', sB, 'was', 'live') ]
+
+rule Leave_B:
+  let ch2 = h(<ch, 'leave', 'B'>) in
+  [ St(ch, sA, 'mem', sC, 'live') ]
+  --[ Left('B'), Applied(<'leave', 'B'>, ch, ch2), SignedChange('B') ]->
+  [ St(ch2, sA, 'was', sC, 'due') ]
+
+/* ---------- authority: promotion, and a promotion's consequence ---------- */
+
+rule Promote_B:
+  let ch2 = h(<ch, 'promote', 'B'>) in
+  [ St(ch, 'adm', 'mem', sC, 'live') ]
+  --[ Promoted('B'), AuthHeld('B'), Applied(<'promote', 'B'>, ch, ch2), SignedChange('A'), AdminActed('A') ]->
+  [ St(ch2, 'adm', 'adm', sC, 'live') ]
+
+rule Remove_C_by_B:
+  let ch2 = h(<ch, 'remove', 'C', 'rekey'>) in
+  [ St(ch, sA, 'adm', 'mem', 'live') ]
+  --[ RemovalApplied('B', 'C'), Removed('C'), Applied(<'remove', 'C', 'rekey'>, ch, ch2), SignedChange('B'), AdminActed('B') ]->
+  [ St(ch2, sA, 'adm', 'was', 'live') ]
+
+/* ---------- rekey (due after a voluntary departure) and dissolve ---------- */
+
+rule Rekey_A:
+  let ch2 = h(<ch, 'rekey'>) in
+  [ St(ch, 'adm', sB, sC, 'due') ]
+  --[ Rekeyed(ch), Applied(<'rekey'>, ch, ch2), SignedChange('A'), AdminActed('A') ]->
+  [ St(ch2, 'adm', sB, sC, 'live') ]
+
+rule Dissolve_A:
+  let ch2 = h(<ch, 'dissolve'>) in
+  [ St(ch, 'adm', sB, sC, 'live') ]
+  --[ Dissolved('A'), Applied(<'dissolve'>, ch, ch2), SignedChange('A'), AdminActed('A') ]->
+  [ St(ch2, 'adm', sB, sC, 'dissolved') ]
+
+/* MUTATION (ghost): an ABSENT FORMER MEMBER authors an accepted change.
+ * This is the state the corrected model distinguishes from 'abs' ('never a
+ * member'). applyWith() requires state.members[c.actor] to exist and hold a valid
+ * member key; this rule models a server that accepts a change from a member it
+ * has already removed, with no re-admission. */
+rule MUTANT_Record_by_absent_C:
+  let ch2 = h(<ch, 'record', 'C'>) in
+  [ St(ch, sA, sB, 'was', 'live') ]
+  --[ Applied(<'record', 'C'>, ch, ch2), SignedChange('C') ]->
+  [ St(ch2, sA, sB, 'was', 'live') ]
+
+/* ---------------- lemmas ---------------- */
+
+/*
+ * Legitimate execution (non-vacuity for everything below): A creates the group,
+ * invites B, B accepts, A removes B rotating the key, A dissolves the group.
+ */
+lemma executable_legit:
+  exists-trace
+  "∃ g b #i1 #i2 #i3 #i4 #i5.
+     Gen(g)@i1 ∧ Invited(b, 'B')@i2 ∧ Accepted('B')@i3 ∧ Removed('B')@i4 ∧ Dissolved('A')@i5
+     ∧ #i1 < #i2 ∧ #i2 < #i3 ∧ #i3 < #i4 ∧ #i4 < #i5"
+
+/*
+ * Legitimate RE-ADMISSION must be reachable: remove, then invite, then accept,
+ * with the Readmitted event. Without this witness, every lemma below that
+ * mentions Readmitted would be satisfiable by the event being unreachable - the
+ * defect D2 of the previous model.
+ */
+lemma executable_readmission:
+  exists-trace
+  "∃ #i1 #i2 #i3 #i4.
+     Removed('B')@i1 ∧ Invited('A', 'B')@i2 ∧ Readmitted('B')@i3 ∧ SignedChange('B')@i4
+     ∧ #i1 < #i2 ∧ #i2 < #i3 ∧ #i3 < #i4"
+
+/* Administrator authority (I5-GRP-02). Unchanged from the previous model. */
+lemma authority_provenance:
+  "∀ a t #i. RemovalApplied(a, t)@i ⇒ (∃ #j. AuthHeld(a)@j)"
+
+/* Dissolution is an administrator action (I5-GRP-04). Unchanged. */
+lemma dissolve_provenance:
+  "∀ a #i. Dissolved(a)@i ⇒ (∃ #j. AuthHeld(a)@j)"
+
+/* Chain continuity / no rollback (I5-GRP-01). Unchanged. */
+lemma chain_continuity:
+  "∀ b ch ch2 #i. Applied(b, ch, ch2)@i ⇒
+     (∃ #j. Gen(ch)@j ∨ (∃ b2 ch3 #j2. Applied(b2, ch, ch3)@j2))"
+
+/* Removal is final without a new invitation (I5-GRP-03). Verbatim. */
+lemma no_action_after_removal:
+  "∀ x #i #j. Removed(x)@i ∧ SignedChange(x)@j ∧ #i < #j ⇒ (∃ #k. Readmitted(x)@k)"
+
+/* A member's own departure also ends their authorship. Verbatim. */
+lemma no_action_after_leave:
+  "∀ x #i #j. Left(x)@i ∧ SignedChange(x)@j ∧ #i < #j ⇒ (∃ #k. Readmitted(x)@k)"
+
+/*
+ * THE INTENDED MEANING OF THE TWO LEMMAS ABOVE, stated exactly.
+ * Their literal phrasing ("there exists a Readmitted at some point") is satisfied
+ * by a re-admission that happens AFTER the authoring action, so it says less than
+ * the requirement. The covering form below is the requirement:
+ *
+ *   every removal of x that precedes an action by x must be covered by a
+ *   readmission of x between that removal and that action (inclusive of the
+ *   action, because the change that re-admits x is authored by x: the `accept`
+ *   change carries the invited member's possession proof).
+ *
+ * With several remove/re-admit cycles the covering form stays correct, whereas a
+ * pairwise "there exists an ordered triple" form does not: it would flag a
+ * legitimate action of the second membership against the first readmission.
+ */
+lemma no_authorship_while_removed:
+  "∀ x #j. SignedChange(x)@j ⇒
+     (¬(∃ #i. Removed(x)@i ∧ #i < #j
+           ∧ ¬(∃ #k. Readmitted(x)@k ∧ #i < #k ∧ #k ≤ #j)))"
+
+lemma no_authorship_while_departed:
+  "∀ x #j. SignedChange(x)@j ⇒
+     (¬(∃ #i. Left(x)@i ∧ #i < #j
+           ∧ ¬(∃ #k. Readmitted(x)@k ∧ #i < #k ∧ #k ≤ #j)))"
+
+/*
+ * Readmission itself is authorized: every re-admission is preceded by an
+ * invitation from an actor that holds administrator authority, which is what
+ * distinguishes a legitimate re-admission from unauthorized membership activity.
+ */
+lemma readmission_requires_admin:
+  "∀ x #j. Readmitted(x)@j ⇒
+     (∃ a #k #m. Invited(a, x)@k ∧ AuthHeld(a)@m ∧ #m < #k ∧ #k < #j)"
+
+/* A dissolved group accepts no further change (terminal state). */
+lemma no_action_after_dissolve:
+  "not (∃ x #i #j. Dissolved('A')@i ∧ SignedChange(x)@j ∧ #i < #j)"
+
+end

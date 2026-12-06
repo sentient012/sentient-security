@@ -1,0 +1,75 @@
+(*************************************************************
+ * Category I5 - I5-TOK-02 - DEDICATED SYMBOLIC MODEL OF anon-token-v1 (part 2)
+ *                      ISSUER BLINDNESS / REDEMPTION UNLINKABILITY
+ *
+ * WHY A SEPARATE FILE. Unforgeability (pv-i5-token.pv) needs a secret issuer
+ * key; blindness needs an adversary that OWNS that key. One ProVerif adversary
+ * cannot be both, so the two properties are decided in two models. Neither file
+ * transfers conclusions to the other.
+ *
+ * THE PROPERTY, stated in the abstraction this model can support.
+ *   The adversary is the issuer: it holds the master secret, so it can evaluate
+ *   any blinded element. What it must NOT learn is the BLINDING FACTOR r. With r
+ *   secret, the issuer sees
+ *       at issuance:  blind(input, r)  and later the evaluated element
+ *       at redemption: input and prf(input, k)
+ *   and cannot relate the two, because relating them requires recovering r (or
+ *   inverting the blinding). That is the symbolic content of RFC 9497 blindness.
+ *
+ *   This is NOT a proof that ristretto255 blinding is perfectly hiding, and it is
+ *   not a proof of the one-more-VOPRF / DLEQ properties. Perfectly-hiding
+ *   blinding and the cited VOPRF security results are COMPUTATIONAL facts, and
+ *   anonymity additionally requires an anonymity set of other clients redeeming
+ *   the same (purpose, epoch, binding) in the same period, which no protocol
+ *   model can supply. Network metadata is out of scope.
+ *
+ * EXPECTED: not attacker(blindFactor) is TRUE.
+ * pv-i5-token-blind-mutant.pv sends the blinding factor in the clear.
+ * EXPECTED there: FALSE.
+ *************************************************************)
+
+free c: channel.
+
+type key.
+
+fun h(bitstring): bitstring.
+fun tokeninput(bitstring, bitstring, bitstring, bitstring, bitstring): bitstring.
+
+fun blind(bitstring, bitstring): bitstring.
+fun unblind(bitstring, bitstring): bitstring.
+fun prf(bitstring, key): bitstring.
+equation forall x: bitstring, r: bitstring, kk: key; unblind(prf(blind(x, r), kk), r) = prf(x, kk).
+
+fun derive(bitstring, bitstring): key.
+fun pubof(key): bitstring.
+
+free master: bitstring [private].
+free p1: bitstring.
+free e1: bitstring.
+free b1: bitstring.
+free blindFactor: bitstring [private].
+
+(* The issuer is the adversary. *)
+query attacker(blindFactor).
+(* Non-vacuity of the flow: the honest redemption path must be reachable. *)
+query attacker(master).
+
+process
+  out(c, master)
+  |
+  (* ISSUER / ADVERSARY-side evaluator. *)
+  !( in(c, (pu: bitstring, ep: bitstring, bl: bitstring));
+     out(c, prf(bl, derive(master, (pu, ep)))) )
+  |
+  (* CLIENT. *)
+  !( new nonce: bitstring;
+     let inp = tokeninput(p1, e1, b1, nonce, h((p1, e1, b1, nonce))) in
+     out(c, (p1, e1, blind(inp, blindFactor), blindFactor));  (* MUTATION: the blinding factor is revealed *)
+     in(c, ev: bitstring);
+     out(c, (b1, nonce, unblind(ev, blindFactor))) )
+  |
+  (* REDEEMER: recomputes the PRF and records the spent id. *)
+  !( in(c, (bi: bitstring, no: bitstring, raw: bitstring));
+     let inp = tokeninput(p1, e1, bi, no, h((p1, e1, bi, no))) in
+     if raw = prf(inp, derive(master, (p1, e1))) then
+       out(c, raw) )

@@ -1,0 +1,61 @@
+(*************************************************************
+ * Category I4 - sensitivity control S5-A - EPOCH-WINDOW REMOVAL
+ *
+ * CONTROL FOR: the retention finding (I4 ledger 12.5, "responder FS is bounded
+ * by PQ_RECV_EPOCHS_RETAINED") and for the positive control
+ * `retention_recv_chain_exposed` of m1-scka-epochs.spthy.
+ *
+ * MECHANISM UNDER TEST. advance() keeps state.pq.recv[e] for every epoch inside
+ * the retention window and deletes only older chains
+ * (src/experimental/ratchet.ts, PQ_RECV_EPOCHS_RETAINED = 3). The epoch-1
+ * receiving chain therefore survives the epoch-2 advance, so a device
+ * compromise inside the window still hands over the epoch-1 message key.
+ *
+ * THIS FILE (base) - WINDOW PRESENT. The epoch-2 disclosure carries the retained
+ * epoch-1 receiving chain ckr1; the epoch-1 payload is encrypted under
+ * h(ckr1, 'mk').
+ *   EXPECTED: not attacker(payload) is FALSE  (the payload is derivable)
+ *
+ * pv-i4-ctl-epochwindow-mutant.pv performs exactly ONE change: the window is
+ * REMOVED, so the advance erases ckr1 instead of retaining it.
+ *   EXPECTED there: not attacker(payload) is TRUE
+ *
+ * The PAIR is the control. It shows the finding is caused by the retention
+ * window and by nothing else in the model. Neither file discloses epoch-2
+ * material: ckr1 is the only disclosed chain, so a leak here is attributable to
+ * the window.
+ *
+ * ABSTRACTION. Epoch chains are hash chains (root -> recv/send -> kdfCk), which
+ * is the same abstraction used by M1/M0d and by pv-m0d-fs-responder-retention.pv.
+ * This model says nothing about the KEM or the classical DH; it isolates the
+ * window.
+ *************************************************************)
+
+free c: channel.
+
+free payload: bitstring [private].
+free l_rk: bitstring.
+free l_recv: bitstring.
+free l_send: bitstring.
+free l_mk: bitstring.
+
+fun h(bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+query attacker(payload).
+
+process
+  !(
+    new skEc: bitstring;
+    new ss1: bitstring;
+    let rk1 = h((skEc, ss1, l_rk)) in
+    let ckr1 = h((rk1, l_recv)) in
+    let mk1 = h((ckr1, l_mk)) in
+    out(c, senc(payload, mk1));
+    new ss2: bitstring;
+    let rk2 = h((ss2, rk1, l_rk)) in
+    let cks2 = h((rk2, l_send)) in
+    (* INSIDE THE WINDOW: the epoch-1 receiving chain is still on the device. *)
+    out(c, (rk2, cks2, ckr1))
+  )

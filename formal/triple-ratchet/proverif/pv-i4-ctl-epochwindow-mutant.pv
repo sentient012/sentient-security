@@ -1,0 +1,44 @@
+(*************************************************************
+ * Category I4 - sensitivity control S5-A - MUTANT (window removal)
+ *
+ * Exactly the base file pv-i4-ctl-epochwindow.pv with ONE change, marked
+ * MUTATION below: advance() erases the epoch-1 receiving chain (no retention
+ * window, i.e. state.pq.recv is cleared at every advance).
+ *
+ *   EXPECTED: not attacker(payload) is TRUE
+ *
+ * If this file did NOT move relative to the base, the base's FALSE verdict would
+ * have to be attributed to something other than the window, and the "responder
+ * forward secrecy is bounded by the retention window" finding would be
+ * unsupported. The mutant is what makes that finding attributable.
+ *************************************************************)
+
+free c: channel.
+
+free payload: bitstring [private].
+free l_rk: bitstring.
+free l_recv: bitstring.
+free l_send: bitstring.
+free l_mk: bitstring.
+
+fun h(bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+query attacker(payload).
+
+process
+  !(
+    new skEc: bitstring;
+    new ss1: bitstring;
+    let rk1 = h((skEc, ss1, l_rk)) in
+    let ckr1 = h((rk1, l_recv)) in
+    let mk1 = h((ckr1, l_mk)) in
+    out(c, senc(payload, mk1));
+    new ss2: bitstring;
+    let rk2 = h((ss2, rk1, l_rk)) in
+    let cks2 = h((rk2, l_send)) in
+    (* MUTATION (epoch-window removal): ckr1 is erased at the advance, so the
+       epoch-2 disclosure no longer carries the epoch-1 receiving chain. *)
+    out(c, (rk2, cks2))
+  )

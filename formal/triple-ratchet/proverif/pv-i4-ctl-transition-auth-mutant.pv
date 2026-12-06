@@ -1,0 +1,62 @@
+(*************************************************************
+ * Category I4 - sensitivity control S5-D - MUTANT (transition MAC removed)
+ *
+ * Exactly the base file pv-i4-ctl-transition-auth.pv with ONE change, marked
+ * MUTATION below: the responder receives the transition MAC and ignores it, so
+ * any `ek` on the wire is adopted and the responder advances into an epoch the
+ * proposer never proposed.
+ *
+ *   EXPECTED: query event(Advanced(ek)) ==> event(Proposed(ek))  FALSIFIED
+ *             not attacker(marker) is FALSE  (reachable, unchanged)
+ *
+ * The correspondence moving is the sensitivity. It is also the precise security
+ * content of transition authentication: epoch AGREEMENT. It is not a secrecy
+ * claim - see the base header's MEASURED CORRECTION: an injected ek yields ss
+ * but not root_{e-1}, so the effect is desynchronisation, not disclosure.
+ *************************************************************)
+
+type skey.
+type pkey.
+
+fun pk(skey): pkey.
+fun aenc(bitstring, pkey): bitstring.
+reduc forall m: bitstring, k: skey; adec(aenc(m, pk(k)), k) = m.
+
+free c: channel.
+
+fun h(bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+free payload: bitstring [private].
+free marker: bitstring [private].
+free auth0: bitstring [private].
+free l_ek: bitstring.
+free l_mk: bitstring.
+
+event Proposed(pkey).
+event Advanced(pkey).
+
+query ek: pkey; event(Advanced(ek)) ==> event(Proposed(ek)).
+query attacker(marker).
+
+process
+  (* MUTATION (transition authentication removed): the received MAC is not
+     checked, so an adversary-chosen ek is adopted. *)
+  new root0: bitstring;
+  new sharedAuth: bitstring;
+  (
+    !( in(c, (ek: pkey, mac: bitstring));
+       new ss: bitstring;
+       let root1 = h((root0, ss)) in
+       let mk = h((root1, l_mk)) in
+       event Advanced(ek);
+       out(c, aenc(ss, ek));
+       out(c, senc(payload, mk));
+       out(c, marker) )
+  )
+  |
+  new kLegit: skey;
+  let ekL = pk(kLegit) in
+  event Proposed(ekL);
+  out(c, (ekL, h((ekL, sharedAuth, l_ek))))

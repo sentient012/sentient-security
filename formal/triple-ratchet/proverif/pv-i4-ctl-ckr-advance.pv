@@ -1,0 +1,53 @@
+(*************************************************************
+ * Category I4 - sensitivity control S5-B - RECEIVING-CHAIN ADVANCEMENT
+ *
+ * MECHANISM UNDER TEST. kdfCk advances the RECEIVING chain on every accepted
+ * message: (mk, ck') = kdfCk(ck), modelled as
+ *   kdfCk(ck) = (h(ck,'mk'), h(ck,'ck'))
+ * (src/experimental/ratchet.ts decryptWith, the `ckr` half; the same split is
+ * used by the M1 transcription of B_E1_Recv1/B_E1_Recv2).
+ *
+ * SECURITY PROPERTY. Message-key independence between consecutive received
+ * messages: an adversary that knows the key of received message 1 does not learn
+ * the key of received message 2. This is the property that makes a single
+ * message-key disclosure, a replayed ciphertext under a rotated key, and a
+ * compromised plaintext cache bounded to one message.
+ *
+ * THIS FILE (base) - the receiving chain ADVANCES.
+ *   EXPECTED: not attacker(m1p) is FALSE (the oracle is effective)
+ *             not attacker(m2p) is TRUE  (the second key is independent)
+ *
+ * pv-i4-ctl-ckr-advance-mutant.pv performs exactly ONE change: the receiving
+ * chain does NOT advance (`ck2 = ck`), so both messages share one message key.
+ *   EXPECTED there: not attacker(m2p) is FALSE
+ *
+ * The m1p gauge is what makes the base verdict meaningful: without it, m2p could
+ * be secret merely because the model never discloses anything.
+ *************************************************************)
+
+free c: channel.
+
+free m1p: bitstring [private].
+free m2p: bitstring [private].
+free l_ck: bitstring.
+free l_mk: bitstring.
+
+fun h(bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+query attacker(m1p).
+query attacker(m2p).
+
+process
+  !(
+    new ck: bitstring;
+    let mk1 = h((ck, l_mk)) in
+    let ck2 = h((ck, l_ck)) in
+    let mk2 = h((ck2, l_mk)) in
+    out(c, senc(m1p, mk1));
+    out(c, senc(m2p, mk2));
+    (* Disclosure oracle: the key of the FIRST received message is known to the
+       adversary (a leaked plaintext/ciphertext pair, or a compromised cache). *)
+    out(c, mk1)
+  )

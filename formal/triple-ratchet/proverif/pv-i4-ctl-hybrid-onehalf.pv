@@ -1,0 +1,111 @@
+(*************************************************************
+ * Category I4 - sensitivity control S5-C - HYBRID CRYPTOGRAPHIC PROTECTION
+ *
+ * MECHANISM UNDER TEST. kdfHybrid combines BOTH contribution chains:
+ *   mk = HKDF-SHA-256(ikm = ec_mk, salt = pq_mk, info = "...:hybrid-message-key")
+ * modelled as mk = h((ec_mk, pq_mk, 'hyb')) - the same transcription as
+ * m2-hybrid-composition.spthy and pv-m2-comp-halves.pv (ratchet.ts encryptWith /
+ * decryptWith, both kdfCk steps taken in one call).
+ *
+ * SECURITY PROPERTY. One-half compromise: an adversary holding the classical
+ * contribution chain (ec_cks1, the DH private key and the roots) does not obtain
+ * the message key of a message the victim sends in that epoch, because the
+ * post-quantum contribution is still secret.
+ *
+ * THIS FILE (base) - both halves combined.
+ *   EXPECTED: not attacker(payloadA) is TRUE   (classical half disclosed only)
+ *             not attacker(payloadB) is TRUE   (post-quantum half disclosed only)
+ *             not attacker(payloadC) is FALSE  (control: both halves disclosed)
+ *
+ * pv-i4-ctl-hybrid-onehalf-mutant.pv performs exactly ONE change: the hybrid
+ * combiner is reduced to the classical half alone (`mk1 = ec_mk1`).
+ *   EXPECTED there: not attacker(payloadA) is FALSE
+ *
+ * payloadC is the oracle gauge: it proves the model can hand over a message key
+ * when it has enough material, so payloadA/payloadB cannot be true by infirmity.
+ *************************************************************)
+
+type G.
+type exponent.
+
+const g: G [data].
+fun exp(G, exponent): G.
+equation forall x: exponent, y: exponent; exp(exp(g, x), y) = exp(exp(g, y), x).
+
+free c: channel.
+
+fun h(bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+free payloadA: bitstring [private].
+free payloadB: bitstring [private].
+free payloadC: bitstring [private].
+free l_start: bitstring.
+free l_rk: bitstring.
+free l_ck: bitstring.
+free l_send: bitstring.
+free l_mk: bitstring.
+free l_hyb: bitstring.
+
+query attacker(payloadA).
+query attacker(payloadB).
+query attacker(payloadC).
+
+process
+  (* (A) classical half disclosed only; the post-quantum contribution is intact *)
+  !(
+    new skEc: bitstring;
+    new skPq: bitstring;
+    new a: exponent;
+    new b: exponent;
+    new ss1: bitstring;
+    let dh1 = exp(exp(g, b), a) in
+    let ec_rk1 = h((skEc, dh1, l_rk)) in
+    let ec_cks1 = h((skEc, dh1, l_ck)) in
+    let ec_mk1 = h((ec_cks1, l_mk)) in
+    let pq_root1 = h((ss1, h((skPq, l_start)), l_rk)) in
+    let pq_cks1 = h((pq_root1, l_send)) in
+    let pq_mk1 = h((pq_cks1, l_mk)) in
+    let mk1 = h((ec_mk1, pq_mk1, l_hyb)) in
+    out(c, (ec_rk1, ec_cks1, ec_mk1, a));
+    out(c, senc(payloadA, mk1))
+  )
+  |
+  (* (B) post-quantum half disclosed only; the classical contribution is intact *)
+  !(
+    new skEc: bitstring;
+    new skPq: bitstring;
+    new a: exponent;
+    new b: exponent;
+    new ss1: bitstring;
+    let dh1 = exp(exp(g, b), a) in
+    let ec_rk1 = h((skEc, dh1, l_rk)) in
+    let ec_cks1 = h((skEc, dh1, l_ck)) in
+    let ec_mk1 = h((ec_cks1, l_mk)) in
+    let pq_root1 = h((ss1, h((skPq, l_start)), l_rk)) in
+    let pq_cks1 = h((pq_root1, l_send)) in
+    let pq_mk1 = h((pq_cks1, l_mk)) in
+    let mk1 = h((ec_mk1, pq_mk1, l_hyb)) in
+    out(c, (pq_root1, pq_cks1, pq_mk1));
+    out(c, senc(payloadB, mk1))
+  )
+  |
+  (* (C) ORACLE CONTROL: both contributions disclosed, so the key is derivable *)
+  !(
+    new skEc: bitstring;
+    new skPq: bitstring;
+    new a: exponent;
+    new b: exponent;
+    new ss1: bitstring;
+    let dh1 = exp(exp(g, b), a) in
+    let ec_rk1 = h((skEc, dh1, l_rk)) in
+    let ec_cks1 = h((skEc, dh1, l_ck)) in
+    let ec_mk1 = h((ec_cks1, l_mk)) in
+    let pq_root1 = h((ss1, h((skPq, l_start)), l_rk)) in
+    let pq_cks1 = h((pq_root1, l_send)) in
+    let pq_mk1 = h((pq_cks1, l_mk)) in
+    let mk1 = h((ec_mk1, pq_mk1, l_hyb)) in
+    out(c, (ec_mk1, pq_mk1));
+    out(c, senc(payloadC, mk1))
+  )
