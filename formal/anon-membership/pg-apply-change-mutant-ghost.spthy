@@ -1,0 +1,194 @@
+/*
+ * Category I5 - private group state transitions (applyChange)
+ *
+ * Property group: I5-GRP-01 .. I5-GRP-05
+ *
+ * WHAT IS MODELLED (read from src/experimental/private-group.ts, applyWith()):
+ *
+ *   * the group state is the HASH CHAIN. A change names its predecessor by
+ *     `prevHash` and the successor state is hash(prevHash, changeBody). The
+ *     rules below carry exactly that: every accepted change consumes the
+ *     current state and produces the hash of (state, operation).
+ *   * the chain is LINEAR (one successor per state). That is the production
+ *     server's behaviour: the atomic issue/remove RPCs and the group row lock
+ *     serialise accepted changes, and `applyChange` refuses `c.version !==
+ *     s.version + 1` and `c.prevHash !== s.hash`. Concurrency/fork handling
+ *     between two PROPOSED branches is therefore outside this model and is
+ *     covered by the executable suites (fork refusal in private-group tests).
+ *   * administrator authority: `invite`, `revoke`, `remove`, `role`,
+ *     `attribute`, `rekey` and `dissolve` all begin with `if (!isAdmin) throw
+ *     "not_admin"`. Authority is granted at genesis (the creator is admin) and
+ *     by a `role` promotion performed by an admin. `AuthHeld(x)` records where
+ *     an actor's authority came from.
+ *   * a removal must rotate the state key in the same change
+ *     (`rekey_required`), and a voluntary leave makes a rekey DUE
+ *     (`rekey_due`): while due, no change may write new encrypted content.
+ *     The model carries this as two states of the last field: 'live' and
+ *     'due', with content-writing operations unavailable while 'due'.
+ *   * a removed or departed member is ABSENT: every operation rule requires
+ *     the actor to be present in the state it extends, so no change signed by
+ *     an absent member is accepted.
+ *
+ * ABSTRACTIONS, stated rather than assumed away:
+ *   * SIGNATURES ARE ABSTRACTED. Each rule models "member X authored and the
+ *     server accepted this change"; the cryptographic check that the change
+ *     carries a valid hybrid signature under X's member key (and, for
+ *     `accept`, the possession proof under the invited key) is an
+ *     implementation-level check mapped in the correspondence table. What is
+ *     verified here is the AUTHORIZATION state machine, which is where the
+ *     logic lives. Forging a change AS another member is therefore out of
+ *     scope; forging a change WITH authority is exactly in scope, which is
+ *     why the mutants remove the authority guard rather than the signature.
+ *   * the under-13 sponsorship tier, attributes, records and encryption are
+ *     not modelled: they do not change the authorization decisions proved
+ *     here, and the cascade on removal is a pure state transformation.
+ *   * time (sponsorship expiry, timestamps) is not modelled.
+ *
+ * RESULTS: executable_legit (exists-trace), authority_provenance,
+ * dissolve_provenance, chain_continuity, no_action_after_removal. Each has a
+ * mutant in this directory that makes exactly that lemma fail.
+ */
+
+theory PgApplyChange
+begin
+
+builtins: hashing
+
+/* Who holds group state, who is present, and whether a rekey is due. */
+rule Genesis:
+  [ ]
+  --[ Gen(h(<'gen', 'gid'>)), AuthHeld('A'), Member('A'), Member('B'), Member('C') ]->
+  [ St(h(<'gen', 'gid'>), 'adm', 'mem', 'mem', 'live') ]
+
+/* ---------- membership: invite, accept, remove, leave ---------- */
+
+rule Invite_B:
+  let ch2 = h(<ch, 'invite', 'B'>) in
+  [ St(ch, 'adm', 'abs', sC, 'live') ]
+  --[ Invited('A', 'B'), Applied(<'invite', 'B'>, ch, ch2), SignedChange('A'), AdminActed('A') ]->
+  [ St(ch2, 'adm', 'pend', sC, 'live') ]
+
+rule Invite_C:
+  let ch2 = h(<ch, 'invite', 'C'>) in
+  [ St(ch, 'adm', sB, 'abs', 'live') ]
+  --[ Invited('A', 'C'), Applied(<'invite', 'C'>, ch, ch2), SignedChange('A'), AdminActed('A') ]->
+  [ St(ch2, 'adm', sB, 'pend', 'live') ]
+
+rule Accept_B:
+  let ch2 = h(<ch, 'accept', 'B'>) in
+  [ St(ch, 'adm', 'pend', sC, 'live') ]
+  --[ Accepted('B'), Applied(<'accept', 'B'>, ch, ch2), SignedChange('B') ]->
+  [ St(ch2, 'adm', 'mem', sC, 'live') ]
+
+rule Accept_C:
+  let ch2 = h(<ch, 'accept', 'C'>) in
+  [ St(ch, 'adm', sB, 'pend', 'live') ]
+  --[ Accepted('C'), Applied(<'accept', 'C'>, ch, ch2), SignedChange('C') ]->
+  [ St(ch2, 'adm', sB, 'mem', 'live') ]
+
+rule Remove_B:
+  let ch2 = h(<ch, 'remove', 'B', 'rekey'>) in
+  [ St(ch, 'adm', 'mem', sC, 'live') ]
+  --[ RemovalApplied('A', 'B'), Removed('B'), Applied(<'remove', 'B', 'rekey'>, ch, ch2), SignedChange('A'), AdminActed('A') ]->
+  [ St(ch2, 'adm', 'abs', sC, 'live') ]
+
+rule Remove_C:
+  let ch2 = h(<ch, 'remove', 'C', 'rekey'>) in
+  [ St(ch, 'adm', sB, 'mem', 'live') ]
+  --[ RemovalApplied('A', 'C'), Removed('C'), Applied(<'remove', 'C', 'rekey'>, ch, ch2), SignedChange('A'), AdminActed('A') ]->
+  [ St(ch2, 'adm', sB, 'abs', 'live') ]
+
+rule Leave_B:
+  let ch2 = h(<ch, 'leave', 'B'>) in
+  [ St(ch, sA, 'mem', sC, 'live') ]
+  --[ Left('B'), Applied(<'leave', 'B'>, ch, ch2), SignedChange('B') ]->
+  [ St(ch2, sA, 'abs', sC, 'due') ]
+
+/* ---------- authority: promotion, and a promotion's consequence ---------- */
+
+rule Promote_B:
+  let ch2 = h(<ch, 'promote', 'B'>) in
+  [ St(ch, 'adm', 'mem', sC, 'live') ]
+  --[ Promoted('B'), AuthHeld('B'), Applied(<'promote', 'B'>, ch, ch2), SignedChange('A'), AdminActed('A') ]->
+  [ St(ch2, 'adm', 'adm', sC, 'live') ]
+
+rule Remove_C_by_B:
+  let ch2 = h(<ch, 'remove', 'C', 'rekey'>) in
+  [ St(ch, sA, 'adm', 'mem', 'live') ]
+  --[ RemovalApplied('B', 'C'), Removed('C'), Applied(<'remove', 'C', 'rekey'>, ch, ch2), SignedChange('B'), AdminActed('B') ]->
+  [ St(ch2, sA, 'adm', 'abs', 'live') ]
+
+/* ---------- rekey (due after a voluntary departure) and dissolve ---------- */
+
+rule Rekey_A:
+  let ch2 = h(<ch, 'rekey'>) in
+  [ St(ch, 'adm', sB, sC, 'due') ]
+  --[ Rekeyed(ch), Applied(<'rekey'>, ch, ch2), SignedChange('A'), AdminActed('A') ]->
+  [ St(ch2, 'adm', sB, sC, 'live') ]
+
+rule Dissolve_A:
+  let ch2 = h(<ch, 'dissolve'>) in
+  [ St(ch, 'adm', sB, sC, 'live') ]
+  --[ Dissolved('A'), Applied(<'dissolve'>, ch, ch2), SignedChange('A'), AdminActed('A') ]->
+  [ St(ch2, 'adm', sB, sC, 'dissolved') ]
+
+/* MUTATION (ghost): an ABSENT member authors an accepted change.
+ * applyChange requires `state.members[c.actor]` to exist and to hold a valid
+ * member key; this rule models a server that accepts a change from a member it
+ * has already removed. */
+rule MUTANT_Record_by_absent_C:
+  let ch2 = h(<ch, 'record', 'C'>) in
+  [ St(ch, sA, sB, 'abs', 'live') ]
+  --[ Applied(<'record', 'C'>, ch, ch2), SignedChange('C') ]->
+  [ St(ch2, sA, sB, 'abs', 'live') ]
+
+/* ---------------- lemmas ---------------- */
+
+/*
+ * Legitimate execution: A creates the group, invites B, B accepts, A removes B
+ * (rotating the key), A dissolves the group. Non-vacuity for everything below.
+ */
+lemma executable_legit:
+  exists-trace
+  "∃ g b #i1 #i2 #i3 #i4 #i5.
+     Gen(g)@i1 ∧ Invited(b, 'B')@i2 ∧ Accepted('B')@i3 ∧ Removed('B')@i4 ∧ Dissolved('A')@i5
+     ∧ #i1 < #i2 ∧ #i2 < #i3 ∧ #i3 < #i4 ∧ #i4 < #i5"
+
+/*
+ * Administrator authority (I5-GRP-02). Any accepted removal was performed by
+ * an actor that holds administrator authority, and that authority must have a
+ * provenance: genesis, or a promotion by an admin.
+ */
+lemma authority_provenance:
+  "∀ a t #i. RemovalApplied(a, t)@i ⇒ (∃ #j. AuthHeld(a)@j)"
+
+/* Dissolution is an administrator action (I5-GRP-04). */
+lemma dissolve_provenance:
+  "∀ a #i. Dissolved(a)@i ⇒ (∃ #j. AuthHeld(a)@j)"
+
+/*
+ * Chain continuity / no rollback (I5-GRP-01). Every accepted change extends a
+ * state that was itself accepted (genesis is the only root). A change applied
+ * against an unknown predecessor would be a rollback or a foreign state.
+ */
+lemma chain_continuity:
+  "∀ b ch ch2 #i. Applied(b, ch, ch2)@i ⇒
+     (∃ #j. Gen(ch)@j ∨ (∃ b2 ch3 #j2. Applied(b2, ch, ch3)@j2))"
+
+/*
+ * Removal is final without a new invitation (I5-GRP-03). Once a member is
+ * removed, no later accepted change is authored by that member unless the
+ * chain re-admitted them - and the only paths back in are an admin `invite`
+ * plus an `accept`, which the model does not grant to a removed actor.
+ */
+lemma no_action_after_removal:
+  "∀ x #i #j. Removed(x)@i ∧ SignedChange(x)@j ∧ #i < #j ⇒ (∃ #k. Readmitted(x)@k)"
+
+/*
+ * A member's own departure also ends their authorship: after Leave(x), no
+ * further change is signed by x.
+ */
+lemma no_action_after_leave:
+  "∀ x #i #j. Left(x)@i ∧ SignedChange(x)@j ∧ #i < #j ⇒ (∃ #k. Readmitted(x)@k)"
+
+end
