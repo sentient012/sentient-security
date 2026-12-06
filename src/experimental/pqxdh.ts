@@ -142,7 +142,37 @@ export type PrekeyStore = {
    */
   retired?: { spks: { id: string; priv: string; retiredAt: string }[]; pqspks: { id: string; dk: string; seed?: string; retiredAt: string }[] };
 };
-const MAX_SEEN_INITIAL = 10000;
+/**
+ * Last-resort replay-cache lifecycle (finding I3C-F1, consolidated remediation).
+ *
+ * Before: one FIFO of 10,000 digests; the 10,001st last-resort acceptance under a still-live signed prekey EVICTED
+ * the oldest digest, after which that earlier initial message was accepted again (replay -> duplicate session /
+ * state reset for its genuine sender). A replay record could therefore expire while the key it needs was still live.
+ *
+ * Now a digest is NEVER evicted while its signed prekey is live; it is dropped only together with its SPK
+ * (pruneRetiredPrekeys, audit E-8). Resources stay bounded by refusing instead of evicting:
+ *   - at most MAX_SEEN_INITIAL_PER_SPK accepted last-resort initial messages per signed prekey, and
+ *   - at most MAX_SEEN_INITIAL across all live signed prekeys.
+ * A refusal is PqxdhError("replay_capacity") and happens before any one-time or signed prekey material is used;
+ * the remedy is rotateSignedPrekeys (a fresh SPK has a fresh budget; the exhausted one keeps opening nothing new
+ * and is pruned after its grace period). One-time-prekey sessions are unaffected (OPK deletion is their replay
+ * protection). Reaching the bound legitimately would need 10,000 last-resort sessions on one SPK inside its
+ * lifetime; reaching it is treated as abuse and fails closed.
+ */
+export const MAX_SEEN_INITIAL_PER_SPK = 10000;
+export const MAX_SEEN_INITIAL = 30000;
+
+function assertLastResortCapacity(store: PrekeyStore, spkId: string) {
+  if (store.seenInitial.length >= MAX_SEEN_INITIAL) {
+    throw new PqxdhError("replay_capacity", "Last-resort replay records are full; rotate the signed prekeys.");
+  }
+  const prefix = `${spkId}|`;
+  let n = 0;
+  for (const entry of store.seenInitial) if (entry.startsWith(prefix)) n += 1;
+  if (n >= MAX_SEEN_INITIAL_PER_SPK) {
+    throw new PqxdhError("replay_capacity", "Last-resort replay records for this signed prekey are full; rotate the signed prekeys.");
+  }
+}
 /** Default grace period for a rotated signed prekey: initial messages addressed to it are accepted this long. */
 export const SIGNED_PREKEY_GRACE_MS = 14 * 24 * 60 * 60 * 1000;
 /** Recommended rotation interval for signed prekeys (the app schedules rotateSignedPrekeys). */
@@ -453,6 +483,7 @@ export function respond(params: {
   const digest = `${m.spkId}|${bytesToHex(sha256(canonicalBytes(unsigned)))}`;
   const lastResortOnly = !m.opkId && m.pqpkKind === "mlkem768-signed";
   if (lastResortOnly && store.seenInitial.includes(digest)) throw new PqxdhError("replay", "Initial message replayed.");
+  if (lastResortOnly) assertLastResortCapacity(store, m.spkId);
 
   let opkPriv: Uint8Array | undefined;
   if (m.opkId) {
@@ -486,8 +517,8 @@ export function respond(params: {
   const state = initResponder({ skEc, skPq, ratchetKeyPair: { pub: x25519.getPublicKey(spkPriv), priv: spkPriv }, ad, pqEpochInterval: params.pqEpochInterval });
   const opened = decrypt(state, m.first, params.rand);
   if (lastResortOnly) {
+    // Never evicted while the SPK is live (I3C-F1); capacity was checked before any key material was used.
     store.seenInitial.push(digest);
-    while (store.seenInitial.length > MAX_SEEN_INITIAL) store.seenInitial.shift();
   }
   return { state: opened.state as RatchetState, store, plaintext: opened.plaintext };
 }
@@ -529,8 +560,38 @@ async function signMessageAsync(self: DeviceIdentitySecrets, message: Uint8Array
   return { ed25519: toB64(ed25519.sign(message, keys.ed25519PrivateKey)), mlDsa: toB64(mlDsa) };
 }
 
-/** Generic hybrid signing with an identity for other modules (device lists, KT, call bindings). */
+/**
+ * Contexts the GENERIC signing API may sign under (finding I3C-F2, consolidated remediation).
+ *
+ * The device identity keys also sign the PQXDH prekeys, the initial message and the identity binding. The I3
+ * results P6 / P3-t / P4 assume no other component signs attacker-influenced data under those contexts with the
+ * same keys (PV-P6-CTX). Before this list, `signHybridWithIdentityAsync` and the `signHybrid` secret-op accepted
+ * ANY caller-chosen context, so that separation was a property of today's callers, not of the API. It is now
+ * enforced here: only these explicitly reviewed protocol contexts are accepted, and the PQXDH-reserved prefix is
+ * refused unconditionally. A new caller must add its own constant, protocol-unique context to this list (and to
+ * the context-separation review), never reuse another protocol's.
+ *   - device-list statements:  `${DEVICE_LIST_PROTOCOL}/statement` (device-list.ts:43)
+ *   - call key binding:        CALL_KEY_BINDING (sentient-app lib/e2ee-session/engine.ts:110)
+ * The PQXDH module itself signs through the private `signHybridAsync`, which this check does not affect.
+ */
+export const GENERIC_SIGNING_CONTEXTS: ReadonlySet<string> = new Set([
+  "sentient-device-list-v0-experimental/statement",
+  "sentient-call-key-binding-v0-experimental",
+]);
+const RESERVED_CONTEXT_PREFIX = `${PQXDH_PROTOCOL}/`;
+
+export function assertGenericSigningContext(context: unknown): asserts context is string {
+  if (typeof context !== "string" || context.startsWith(RESERVED_CONTEXT_PREFIX) || context === PQXDH_PROTOCOL) {
+    throw new PqxdhError("signing_context_reserved", "This signing context is reserved for PQXDH.");
+  }
+  if (!GENERIC_SIGNING_CONTEXTS.has(context)) {
+    throw new PqxdhError("signing_context_not_permitted", "This signing context is not permitted for generic identity signing.");
+  }
+}
+
+/** Generic hybrid signing with an identity for other modules (device lists, call bindings). Context-restricted. */
 export async function signHybridWithIdentityAsync(context: string, fields: Record<string, unknown>, self: DeviceIdentitySecrets) {
+  assertGenericSigningContext(context);
   return signHybridAsync(context, fields, self);
 }
 
@@ -801,6 +862,7 @@ export async function respondAsync(params: Parameters<typeof respond>[0]): Promi
   const digest = `${m.spkId}|${bytesToHex(sha256(canonicalBytes(unsigned)))}`;
   const lastResortOnly = !m.opkId && m.pqpkKind === "mlkem768-signed";
   if (lastResortOnly && store.seenInitial.includes(digest)) throw new PqxdhError("replay", "Initial message replayed.");
+  if (lastResortOnly) assertLastResortCapacity(store, m.spkId);
   let opkPriv: string | undefined; // vault handle or raw base64
   if (m.opkId) {
     const k = store.opks[m.opkId];
@@ -835,8 +897,8 @@ export async function respondAsync(params: Parameters<typeof respond>[0]): Promi
   wipe(skEc, skPq);
   const opened = await decryptAsync(state, m.first, params.rand);
   if (lastResortOnly) {
+    // Never evicted while the SPK is live (I3C-F1); capacity was checked before any key material was used.
     store.seenInitial.push(digest);
-    while (store.seenInitial.length > MAX_SEEN_INITIAL) store.seenInitial.shift();
   }
   // Consumed one-time keys (and pruned retired keys) stay in the vault until the CALLER has persisted the returned
   // store, then it calls releaseVaultKeys(oldStore, newStore): a crash in between never loses a needed key.

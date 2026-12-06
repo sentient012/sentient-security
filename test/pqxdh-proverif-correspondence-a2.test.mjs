@@ -23,6 +23,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import * as X from "../dist/experimental/pqxdh.js";
+import { signHybrid as rawSignHybrid } from "../dist/business/core.js";
+
+/*
+ * Consolidated remediation (I3C-F2): the generic API signHybridWithIdentityAsync no longer signs under arbitrary
+ * contexts, so it can no longer serve as these tests' signing oracle. The oracle is now the raw primitive with the
+ * device's own signing keys — exactly the capability the authcore model grants its adversary — and PV-P6-CTX
+ * additionally asserts that the generic API REFUSES every PQXDH-reserved or unlisted context.
+ */
+const oracleSign = async (context, fields, device) => rawSignHybrid(context, fields, X.signingKeysOf(device));
 
 const PROTO = "sentient-pqxdh-v0-experimental";
 const KINDS = ["x25519-signed", "mlkem768-signed", "x25519-one-time", "mlkem768-one-time"];
@@ -44,12 +53,12 @@ test("PV-P6-STMT: the signed prekey statement is (PROTO, kind, id, key, user, de
     assert.equal(X.verifySignedPrekey(idB, pk, kind), true, `genuine ${kind}`);
     // rebuild the model statement independently and sign it under the prekey context: the code accepts it
     const fields = { v: PROTO, kind, id: pk.id, pub: pk.pub, userId: "bob", deviceId: "b1" };
-    const sig = await X.signHybridWithIdentityAsync(`${PROTO}/prekey`, fields, bob);
+    const sig = await oracleSign(`${PROTO}/prekey`, fields, bob);
     assert.equal(X.verifySignedPrekey(idB, { ...pk, signature: sig }, kind), true, `model statement for ${kind}`);
     // every field of the statement is bound: re-sign with ONE field changed; the code must refuse it
     for (const f of ["v", "kind", "id", "pub", "userId", "deviceId"]) {
       const bad = { ...fields, [f]: f === "pub" ? bundle.spk.pub === pk.pub ? bundle.pqspk.pub : bundle.spk.pub : fields[f] + "x" };
-      const s2 = await X.signHybridWithIdentityAsync(`${PROTO}/prekey`, bad, bob);
+      const s2 = await oracleSign(`${PROTO}/prekey`, bad, bob);
       assert.equal(X.verifySignedPrekey(idB, { ...pk, signature: s2 }, kind), false, `${kind}: field ${f} not bound`);
     }
     // both halves are required (hybrid AND)
@@ -75,11 +84,18 @@ test("PV-P6-CTX: the device's signature on the same fields under any other conte
   const pk = bundle.spk;
   const fields = { v: PROTO, kind: pk.kind, id: pk.id, pub: pk.pub, userId: "bob", deviceId: "b1" };
   for (const ctx of [`${PROTO}/initial-message`, `${PROTO}/identity-binding`, `${PROTO}/capabilities`, "some-other-protocol/v1", ""]) {
-    const sig = await X.signHybridWithIdentityAsync(ctx, fields, bob);
+    const sig = await oracleSign(ctx, fields, bob);
     assert.equal(X.verifySignedPrekey(idB, { ...pk, signature: sig }, pk.kind), false, `context ${JSON.stringify(ctx)} accepted as prekey`);
   }
-  const ok = await X.signHybridWithIdentityAsync(`${PROTO}/prekey`, fields, bob);
+  const ok = await oracleSign(`${PROTO}/prekey`, fields, bob);
   assert.equal(X.verifySignedPrekey(idB, { ...pk, signature: ok }, pk.kind), true, "control: prekey context");
+  // I3C-F2: the generic signing API enforces the separation itself — reserved and unlisted contexts are refused.
+  for (const ctx of [`${PROTO}/prekey`, `${PROTO}/initial-message`, `${PROTO}/identity-binding`, `${PROTO}/capabilities`, PROTO]) {
+    await assert.rejects(X.signHybridWithIdentityAsync(ctx, fields, bob), /signing_context_reserved/, `generic API signed under ${ctx}`);
+  }
+  for (const ctx of ["some-other-protocol/v1", "", "sentient-witness-v0-experimental/cosignature"]) {
+    await assert.rejects(X.signHybridWithIdentityAsync(ctx, fields, bob), /signing_context_not_permitted|signing_context_reserved/, `generic API signed under ${JSON.stringify(ctx)}`);
+  }
 });
 
 test("PV-P6-DEVICE: a genuine prekey of (bob,b1) does not verify for another device of bob or another user", () => {

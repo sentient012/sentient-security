@@ -16,8 +16,10 @@
  *   PV-BODY            the signed transcript has exactly the model's body fields and each is bound.
  *   PV-PIN             expectedResponder / expectedInitiator are compared on all five identity fields.
  *   ST-*               the stateful model's transitions: OPK deletion, last-resort cache, prune.
- *   ST-EVICT           documents finding I3C-F1: the bounded seenInitial cache (10,000, FIFO) is NOT
- *                      the unbounded cache of the Tamarin model; an evicted digest is replayable.
+ *   ST-EVICT           finding I3C-F1. Originally documented that the bounded FIFO cache evicted a live SPK's
+ *                      digest (replay accepted). Since the consolidated remediation it asserts the corrected
+ *                      lifecycle: no eviction while the SPK is live; a full per-SPK budget REFUSES new
+ *                      last-resort messages (replay_capacity); rotation restores service; prune drops records.
  *
  * This is implementation evidence, not a proof. Run: node --test test/pqxdh-proverif-correspondence.test.mjs
  * (uses the existing dist/ build; it does not rebuild anything).
@@ -57,6 +59,7 @@ function establish({ oneTime = true } = {}) {
   return { alice, bob, pre, bundle, a, ekPriv };
 }
 
+const clone = (o) => JSON.parse(JSON.stringify(o));
 const strip = (p) => ({ userId: p.userId, deviceId: p.deviceId, ik: p.ik, ed: p.ed25519_public_key, mldsa: p.ml_dsa_public_key });
 const modelAd = (idA, idB) => canonicalBytes({ v: X.PQXDH_PROTOCOL, initiator: strip(idA), responder: strip(idB) });
 
@@ -198,18 +201,39 @@ test("ST-*: the stateful model's transitions are the code's", async (t) => {
     assert.throws(() => X.respond({ self: ctx.bob, store, message: ctx.a.message, expectedInitiator: idA,
       now: new Date(t0.getTime() + X.SIGNED_PREKEY_GRACE_MS + 1000) }), /unknown_spk|expired/i);
   });
-  await t.test("ST-EVICT (finding I3C-F1): the production cache is bounded at 10,000 FIFO", () => {
+  await t.test("ST-EVICT (finding I3C-F1, corrected): no eviction while the SPK is live; full budget refuses, rotation recovers", () => {
     const src = readFileSync(new URL("../src/experimental/pqxdh.ts", import.meta.url), "utf8");
-    assert.match(src, /const MAX_SEEN_INITIAL = 10000;/);
+    assert.doesNotMatch(src, /seenInitial\.shift\(\)/, "FIFO eviction is back");
+    assert.equal(X.MAX_SEEN_INITIAL_PER_SPK, 10000);
+    assert.equal(X.MAX_SEEN_INITIAL, 30000);
     const ctx = establish({ oneTime: false });
     const idA = X.publicIdentity(ctx.alice);
+    const idB = X.publicIdentity(ctx.bob);
     const r1 = X.respond({ self: ctx.bob, store: ctx.pre.store, message: ctx.a.message, expectedInitiator: idA });
-    // 10,000 later last-resort acceptances under the same live SPK (stand-ins for their digests)
-    const store = JSON.parse(JSON.stringify(r1.store));
-    for (let i = 0; i < 10000; i++) store.seenInitial.push(`${ctx.a.message.spkId}|${i.toString(16).padStart(64, "0")}`);
-    store.seenInitial.splice(0, store.seenInitial.length - 10000); // what the production loop leaves after them
-    const replay = X.respond({ self: ctx.bob, store, message: ctx.a.message, expectedInitiator: idA });
-    assert.equal(replay.plaintext, "pv-correspondence",
-      "an evicted last-resort digest is accepted again while its SPK is live — the Tamarin model's unbounded cache does not cover this");
+    const spkId = ctx.a.message.spkId;
+    // Fill this SPK's budget with 9,999 further accepted last-resort digests (stand-ins): 10,000 in total.
+    const full = clone(r1.store);
+    for (let i = 0; i < 9999; i++) full.seenInitial.push(`${spkId}|${i.toString(16).padStart(64, "0")}`);
+    // 1. The original message stays refused as a replay (the old FIFO would have evicted it here).
+    assert.throws(() => X.respond({ self: ctx.bob, store: full, message: ctx.a.message, expectedInitiator: idA }), /replay/);
+    // 2. A NEW genuine last-resort message under the exhausted SPK is refused, not accepted by evicting.
+    const carol = X.newDeviceIdentity("carol", "c1");
+    const c = X.initiate({ self: carol, bundle: ctx.pre.bundle(), expectedResponder: idB, plaintext: "carol" });
+    assert.throws(() => X.respond({ self: ctx.bob, store: full, message: c.message, expectedInitiator: X.publicIdentity(carol) }), /replay_capacity/);
+    assert.equal(full.seenInitial.length, 10000, "a refusal must not mutate the store");
+    // 3. Rotation restores service: a last-resort message to the NEW signed prekey is accepted, and the old
+    //    SPK's records are kept while it is retired-but-live.
+    const t0 = new Date();
+    const rot = X.rotateSignedPrekeys(ctx.bob, full, { now: t0 });
+    const bundle2 = { ...ctx.pre.bundle(), spk: rot.spk, pqspk: rot.pqspk };
+    const c2 = X.initiate({ self: carol, bundle: bundle2, expectedResponder: idB, plaintext: "carol-2" });
+    const ok = X.respond({ self: ctx.bob, store: rot.store, message: c2.message, expectedInitiator: X.publicIdentity(carol), now: new Date(t0.getTime() + 1000) });
+    assert.equal(ok.plaintext, "carol-2");
+    assert.throws(() => X.respond({ self: ctx.bob, store: ok.store, message: ctx.a.message, expectedInitiator: idA, now: new Date(t0.getTime() + 2000) }), /replay/,
+      "the retired SPK's replay record must survive rotation");
+    // 4. Prune after the grace period drops the old SPK and its records together (bounded storage).
+    const pruned = X.pruneRetiredPrekeys(ok.store, new Date(t0.getTime() + X.SIGNED_PREKEY_GRACE_MS + 1000));
+    assert.equal(pruned.seenInitial.filter((e) => e.startsWith(`${spkId}|`)).length, 0);
+    assert.equal(pruned.seenInitial.length, 1, "only the new SPK's record remains");
   });
 });
