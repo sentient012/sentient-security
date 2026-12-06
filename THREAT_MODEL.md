@@ -88,6 +88,23 @@ specification and claimed properties. In brief:
 > project, and no independent witness, relay or rollback-anchor operator is enrolled. Historical
 > statements in this file are left as written and superseded by this note rather than rewritten.
 
+> **2026-12-06 — deniability trade-off (I13-AUD-17, Category I9).** The PQXDH-style establishment
+> has the *initiator* hybrid-sign (Ed25519 + ML-DSA-65) the initial message under the
+> `sentient-pqxdh` signing context. That buys **post-quantum initiator authentication**: a responder
+> knows the first message came from the holder of the initiator's identity keys even against an
+> adversary who can later break X25519. It costs **offline deniability for the initiator**: the
+> responder (or anyone the responder shares the transcript with, or anyone who compromises the
+> responder's device) holds a transferable signature proving the initiator's identity key signed that
+> initial message at least once. Message *contents* after the first message are authenticated with
+> symmetric ratchet keys and are not signed, so the signature covers session establishment, not the
+> conversation. Signal's X3DH/PQXDH does **not** sign the initial message and offers offline
+> deniability of that kind; Sentient deliberately does not match that property today. If deniability
+> becomes a product goal, the candidates are a designated-verifier or ring signature over the initial
+> message, or KEM-based implicit initiator authentication (as in post-quantum deniable AKE proposals);
+> none is implemented, and any of them needs an independent cryptographic review before adoption.
+> The Signal comparison in `audit-reports` (Category I9 Signal-comparability assessment) records the
+> same trade-off.
+
 ## sentient-hybrid-v1 (consumer direct messages, compatibility)
 
 Used by Sentient 4.2.0 only to exchange messages with devices still on Sentient
