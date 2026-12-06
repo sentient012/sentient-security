@@ -1,0 +1,141 @@
+(*************************************************************
+ * Category I5 - I5-TOK-01 - DEDICATED SYMBOLIC MODEL OF anon-token-v1  (part 1)
+ *
+ * Read from src/experimental/anon-token.ts:
+ *
+ *   ISSUANCE. A client the server has decided is entitled sends BLINDED inputs;
+ *   the server evaluates them under the key of (purpose, epoch) and returns a
+ *   batched DLEQ proof. The server never sees the inputs.
+ *   REDEMPTION. The token is the input plus the unblinded output. The server
+ *   recomputes the PRF under the key of (purpose, epoch), compares the output, and
+ *   the caller records spentId = SHA-256(input) atomically.
+ *   INPUT = canonical {v, purpose, epoch, binding, nonce}; `binding` is revealed
+ *   at redemption and must equal what the redeemer proves there.
+ *   KEYS. One key per (purpose, epoch); clients pin the public key per pair.
+ *
+ * WHAT THIS FILE PROVES:
+ *   T1 UNFORGEABILITY (symbolic). For an attacker-chosen, never-issued input, the
+ *      adversary cannot produce the PRF image under the (purpose, epoch) key, so
+ *      it cannot redeem a token it did not obtain from the issuer.
+ *   T2 PER-(PURPOSE, EPOCH) KEY PINNING. A token obtained under one
+ *      (purpose, epoch) is refused under another: replay across a key boundary
+ *      does not redeem.
+ *   T3 BINDING-FIELD INTEGRITY. A token issued for one binding is refused when
+ *      redeemed for another.
+ *   T4 NON-VACUITY. A legitimate redemption really is accepted.
+ *
+ * WHAT THIS FILE DOES NOT PROVE, stated exactly:
+ *   * BLINDNESS / unlinkability is in pv-i5-token-blind.pv, because it needs an
+ *     adversary that HOLDS the issuer key, which would make T1 vacuous here.
+ *   * T1 is a statement about the ABSTRACT PRF. It does not model
+ *     ristretto255-SHA512 algebra, the DLEQ proof, or the hardness of the
+ *     one-more-VOPRF problem: those are COMPUTATIONAL results about RFC 9497
+ *     that this model CITES and does not establish.
+ *   * SINGLE USE is not modelled: verifyToken explicitly does not check double
+ *     spending; the spent set is an atomic store outside the protocol function.
+ *     That is the credential gate's job and the database's unique constraint,
+ *     recorded as implementation-enforced, not symbolically proved.
+ *   * Not post-quantum unforgeable (ristretto255); the blinding IS perfectly
+ *     hiding, which is what pv-i5-token-blind.pv abstracts as a secret factor.
+ *
+ * ASSUMPTION THAT MAKES T1 MEANINGFUL (stated, because it is a real limit).
+ *   The issuance exchange runs on a PRIVATE channel: the issuer evaluates blinded
+ *   elements only for the entitled client it is serving, and the adversary here is
+ *   NOT an entitled client, so it gets no evaluations. That is the standard
+ *   "no evaluation oracle" setting for PRF unforgeability. The property that this
+ *   assumption steps over - one-more unforgeability, i.e. N evaluations give N
+ *   tokens and not N+1 - is a COMPUTATIONAL property of VOPRF (RFC 9497 security
+ *   analysis) and is NOT established by this model. An entitled client with an
+ *   evaluation oracle can legitimately obtain a token for any input it blinds;
+ *   that is issuance, not forgery, and a first version of this probe (with a
+ *   public issuance oracle) duly reported a "leak" that was exactly that.
+ *
+ * EXPECTED: T1 secret, T2 secret, T3 secret, T4 leaks.
+ *************************************************************)
+
+free c: channel.
+free pv: channel [private].
+
+type key.
+
+fun h(bitstring): bitstring.
+fun tokeninput(bitstring, bitstring, bitstring, bitstring, bitstring): bitstring.
+
+fun blind(bitstring, bitstring): bitstring.
+fun unblind(bitstring, bitstring): bitstring.
+fun prf(bitstring, key): bitstring.
+equation forall x: bitstring, r: bitstring, kk: key; unblind(prf(blind(x, r), kk), r) = prf(x, kk).
+
+(* RFC 9497 DeriveKeyPair, from the server master secret. Private: a client can
+   pin a public key but cannot derive the secret key of any (purpose, epoch). *)
+fun derive(bitstring, bitstring): key [private].
+fun pubof(key): bitstring [private].
+
+free master: bitstring [private].
+free p1: bitstring.
+free e1: bitstring.
+free b1: bitstring.
+free b2: bitstring.
+free targetInput: bitstring.
+
+free redeemedPayload: bitstring [private].
+free forgedPayload: bitstring [private].
+free crossKeyPayload: bitstring [private].
+free crossBindingPayload: bitstring [private].
+
+event Redeemed(bitstring).
+
+(* T4 - a legitimate redemption is accepted *)
+query attacker(redeemedPayload).
+(* T1 - an unissued, attacker-chosen input cannot be redeemed *)
+query attacker(forgedPayload).
+(* T2 - a token does not redeem across a (purpose, epoch) boundary *)
+query attacker(crossKeyPayload).
+(* T3 - a token does not redeem across a binding boundary *)
+query attacker(crossBindingPayload).
+
+process
+  out(c, targetInput)
+  |
+  (* MUTATION: the issuer discloses the key of (p1, e1) *)
+  out(c, derive(master, (p1, e1)))
+  |
+  (* ISSUER: evaluates a blinded element under the key of (purpose, epoch). *)
+  !( in(pv, (pu: bitstring, ep: bitstring, bl: bitstring));
+     out(pv, prf(bl, derive(master, (pu, ep)))) )
+  |
+  (* CLIENT: one token for (p1, e1, b1), blinded, unblinded, redeemed. *)
+  !( new r: bitstring;
+     new nonce: bitstring;
+     let inp = tokeninput(p1, e1, b1, nonce, h((p1, e1, b1, nonce))) in
+     out(pv, (p1, e1, blind(inp, r)));
+     in(pv, ev: bitstring);
+     let tok = unblind(ev, r) in
+     out(c, (p1, e1, b1, nonce, tok)) )
+  |
+  (* REDEEMER for the legitimate (p1, e1, b1): acceptance releases the payload. *)
+  !( in(c, (pu: bitstring, ep: bitstring, bi: bitstring, no: bitstring, raw: bitstring));
+     let inp = tokeninput(pu, ep, bi, no, h((pu, ep, bi, no))) in
+     if raw = prf(inp, derive(master, (pu, ep))) then
+       event Redeemed(inp);
+       out(c, redeemedPayload) )
+  |
+  (* T1 PROBE: the adversary supplies an output for a chosen, never-issued input
+     under the real (p1, e1) key. *)
+  !( in(c, raw: bitstring);
+     let inp = tokeninput(p1, e1, b1, targetInput, h((p1, e1, b1, targetInput))) in
+     if raw = prf(inp, derive(master, (p1, e1))) then
+       out(c, forgedPayload) )
+  |
+  (* T2 PROBE: a token that redeemed under (p1, e1) is replayed under (p1, eX). *)
+  !( new eX: bitstring;
+     in(c, (bi: bitstring, no: bitstring, raw: bitstring));
+     let inpX = tokeninput(p1, eX, bi, no, h((p1, eX, bi, no))) in
+     if raw = prf(inpX, derive(master, (p1, eX))) then
+       out(c, crossKeyPayload) )
+  |
+  (* T3 PROBE: a token issued for b1 is redeemed for b2. *)
+  !( in(c, (no: bitstring, raw: bitstring));
+     let inpY = tokeninput(p1, e1, b2, no, h((p1, e1, b2, no))) in
+     if raw = prf(inpY, derive(master, (p1, e1))) then
+       out(c, crossBindingPayload) )

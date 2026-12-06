@@ -1,0 +1,106 @@
+(*************************************************************
+ * Category I5 - I5-TOK-03 - DEDICATED SYMBOLIC MODEL OF anon-token-v1 (part 3)
+ *                      PER-(PURPOSE, EPOCH) KEY PINNING
+ *
+ * WHY THIS FILE EXISTS. pv-i5-token.pv claims "per-(purpose, epoch) key
+ * pinning", but what its T2 query actually decides is CROSS-KEY REPLAY: a token
+ * that validated under the key of (p1, e1) does not validate under the key of
+ * (p1, eX), because the verifier recomputes the PRF under the requested key and
+ * the two keys are distinct terms. That is a property of the SERVER's
+ * recomputation and is decided structurally; no implementation-plausible
+ * mutation of the client's pin store can move it. Pinning is a CLIENT-side rule:
+ * the client records the issuer public key for (purpose, epoch) on first use and
+ * refuses a response announcing a different key for the same pair. The T2 probe
+ * models no pin, so it is not a control for pinning.
+ *
+ * A previous attempt to use T2 as that control could not move, for the reason
+ * above, and was WITHDRAWN rather than reported as a sensitivity result. This
+ * file supplies the missing model rather than weakening the requirement.
+ *
+ * THE PROPERTY (I5-TOK-03). A client that has pinned the issuer public key of
+ * (purpose, epoch) never accepts a redemption response that announces a
+ * DIFFERENT public key for that same (purpose, epoch) - even when the response's
+ * evaluation verifies under the key it announces.
+ *
+ * THE MODEL. An honest issuer and an EQUIVOCATING issuer both answer blinded
+ * elements; the second holds a different master secret, so its key and public
+ * key for the same (purpose, epoch) differ. A client blinds an input, sends it,
+ * and accepts a response (pk, raw) only when pk is its pin and the response
+ * verifies under pk. `crossKeyPayload` is released exactly on the branch where
+ * acceptance happens under the ROGUE key; `honestPayload` on the pinned key, and
+ * is the non-vacuity signal (the accepting path really is reachable).
+ *
+ * MODELLING CHOICE, stated because it is a real abstraction. The client's pin is
+ * written as `pubof(derive(master, (p1, b1)))`: the value the client obtained
+ * from the honest issuer when it pinned. The client never outputs anything
+ * derived from the master secret, so this does not give the adversary the key;
+ * it only gives the process the public value it is supposed to hold. A version
+ * in which the client receives the pin over a private channel was tried first
+ * and made ProVerif return "cannot be proved" for every query (private-channel
+ * correlation defeats trace reconstruction), which is an inconclusive verdict
+ * and not evidence either way.
+ *
+ * `verify(raw, blindedInput, pk)` reduces to ok() only when raw is the PRF image
+ * of the blinded input under the key whose public image is pk: the symbolic
+ * content of RFC 9497 DLEQ verification, which is checked against the blinded
+ * element. The algebraic soundness of DLEQ and the hardness of one-more VOPRF are
+ * COMPUTATIONAL results about ristretto255-SHA512 that this model CITES and does
+ * not establish. Single use (the spent set) is outside the protocol function and
+ * is not modelled here.
+ *
+ * EXPECTED (base):           honestPayload LEAKS, crossKeyPayload SECRET.
+ * EXPECTED (-nopin mutant):  crossKeyPayload LEAKS - removing the comparison is
+ *                            the only change, and it is exactly the failure the
+ *                            property forbids.
+ *************************************************************)
+
+free c: channel.
+
+type key.
+
+fun prf(bitstring, key): bitstring.
+fun blind(bitstring, bitstring): bitstring.
+
+(* RFC 9497 DeriveKeyPair. Private: a client can pin a public key but cannot
+   derive the secret key of any (purpose, epoch). *)
+fun derive(bitstring, bitstring): key [private].
+fun pubof(key): bitstring.
+
+fun ok(): bitstring.
+(* DLEQ verification, abstracted: it succeeds only for the evaluation the
+   announced public key commits to. *)
+reduc forall x: bitstring, k: key; verify(prf(x, k), x, pubof(k)) = ok().
+
+free master: bitstring [private].   (* the honest issuer's master secret *)
+free rogue: bitstring [private].    (* the equivocating issuer's master secret *)
+free p1: bitstring.                 (* purpose *)
+free b1: bitstring.                 (* epoch *)
+
+free honestPayload: bitstring [private].
+free crossKeyPayload: bitstring [private].
+
+(* Non-vacuity: acceptance under the pinned key releases its payload. *)
+query attacker(honestPayload).
+(* The property: no acceptance under a key that is not the pin. *)
+query attacker(crossKeyPayload).
+
+process
+  (* HONEST ISSUER. Answers a blinded element with the evaluation and the public
+     key it used. *)
+  !( in(c, (pu: bitstring, ep: bitstring, bl: bitstring));
+     out(c, (pubof(derive(master, (pu, ep))), prf(bl, derive(master, (pu, ep))))) )
+  |
+  (* EQUIVOCATING ISSUER. Same (purpose, epoch), a different key. *)
+  !( in(c, (pu: bitstring, ep: bitstring, bl: bitstring));
+     out(c, (pubof(derive(rogue, (pu, ep))), prf(bl, derive(rogue, (pu, ep))))) )
+  |
+  (* CLIENT. Pins the honest key for (p1, b1) at first use, then redeems. *)
+  !( new r: bitstring;
+     let pin = pubof(derive(master, (p1, b1))) in
+     let rogueKey = pubof(derive(rogue, (p1, b1))) in
+     let bl = blind(b1, r) in
+     out(c, (p1, b1, bl));
+     in(c, (pk: bitstring, raw: bitstring));
+     (* MUTATION: the client no longer compares the announced key with its pin *)
+     if verify(raw, bl, pk) = ok() then
+       if pk = rogueKey then out(c, crossKeyPayload) else out(c, honestPayload) )
