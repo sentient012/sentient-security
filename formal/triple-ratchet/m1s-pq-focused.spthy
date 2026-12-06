@@ -1,0 +1,372 @@
+theory sentient_tr_v1_pq_focused
+begin
+
+/*
+  ============================================================================
+  Category I4 model M1s - the POST-QUANTUM ratchet, FOCUSED.
+  Properties: I4-FS-PQ-01 (forward secrecy) and I4-PCS-PQ-01
+  (post-compromise security).
+  ============================================================================
+
+  This file replaces m1-scka-epochs.spthy as the PROOF artifact. That file
+  (sha256 b0d2ca00..., 18757 bytes) remains the FIDELITY REFERENCE: two epochs
+  in both directions, deferred adoption (pendingSend), AEAD delivery, chain fuel
+  and a retention window. It parses, is well formed, and returned no verdict in
+  173 s solo / 239 s contended. The ledger's section 10.8 prescribed shrinking
+  the model rather than raising the timeout; this is that shrinkage.
+
+  ---------------------------------------------------------------------------
+  1. WHAT IS INCLUDED / WHAT IS EXCLUDED
+  ---------------------------------------------------------------------------
+
+  INCLUDED (the minimum that can exhibit either property):
+    - the post-quantum root chain: root_0 from skPq, root_e from (ss_e, root_e-1)
+    - the per-epoch auth key derivation, because it is persisted state and is
+      part of what a compromise discloses
+    - the per-epoch sending and receiving chains and their kdfCk advance
+    - ONE send in epoch 1 and ONE send in epoch 2, per party that needs them
+    - the epoch-1 -> epoch-2 transition in both roles, with the erasure that
+      advance(adoptSend = true) performs and the retention the window performs
+    - the three compromise points (epoch-1 state, epoch-2 state, pending
+      decapsulation secret)
+
+  EXCLUDED (deliberately, each with the reason):
+    - TRANSITION AUTHENTICATION. No ek/ct MAC is modelled here. Neither
+      property's antecedent mentions authenticity: both are statements about
+      which keys are derivable from a disclosed state, and the disclosed state
+      contains the auth key either way. Transition authentication, the "auth is
+      not rotated on the responder's advance" finding, and the consequences of
+      a leaked auth key are modelled in m1-scka-epochs.spthy (the fidelity
+      reference) and analysed in the continuation report. Adding the MAC
+      patterns here multiplies the search without changing either verdict.
+    - AEAD payload delivery, skipped-key windows, chunked framing, the deferred
+      adoption of an epoch sending chain (pendingSend) as a *timing* device,
+      and epoch counts above two.
+    - Anything about how skPq was established: that is I3.
+
+  ---------------------------------------------------------------------------
+  2. THE KEM ABSTRACTION, AND WHY IT IS NOT PUBLIC-KEY ENCRYPTION
+  ---------------------------------------------------------------------------
+
+  M1 modelled ML-KEM-768 as aenc(ss, ek) under the asymmetric-encryption
+  builtin. Under that builtin the adversary can construct aenc(x, ek) for any x
+  it knows and any public ek, so it can make a victim "decapsulate" to a shared
+  secret OF ITS OWN CHOOSING, and therefore know the next root. ML-KEM does not
+  behave that way: encapsulation draws its own randomness, and the shared secret
+  is pseudorandom to everyone but the encapsulator, including an adversary that
+  chose ek.
+
+  An aenc-based model would therefore report a post-compromise FAILURE that is
+  an artefact of the abstraction - the exact error class this category forbids.
+  The KEM is modelled instead through the interface it actually has:
+
+      encapsulator: draw fresh ss, publish ct, hand ss to the decapsulator
+      decapsulator: recover ss; nobody else can
+
+  The hand-off is the linear fact `SSh(sid, ss)`. It is never placed on the
+  wire, it is the only way a decapsulation rule obtains a shared secret, and
+  the adversary can neither read nor forge it. A forged ciphertext therefore
+  yields no known shared secret, which matches ML-KEM implicit rejection (the
+  forger obtains a value it cannot compute).
+
+  GIVEN UP by this abstraction: availability. A forged ct would in reality
+  desynchronise the victim; here the epoch simply does not advance. No lemma in
+  this file is about availability, and the limit is recorded in the report.
+
+  The compensating control is `Reveal_B_seed2`: an adversary holding the
+  decapsulation secret for a pending proposal really does recover ss from the
+  ct, and SSh(sid, ss) is exactly that secret, so the rule hands it over.
+  Without that rule the model would under-state the adversary;
+  `control_seed2_reveal_defeats_recovery` is the measurement that it does not.
+
+  ---------------------------------------------------------------------------
+  3. KEY LIFECYCLE, RE-READ FROM src/experimental/ratchet.ts
+  ---------------------------------------------------------------------------
+
+    root_0  = HKDF(skPq, 0^32, SCKA_INIT_INFO)   ->  h(<skPq, 'start'>)
+    auth_e  = HKDF(root_e, SCKA_AUTH_INFO)       ->  h(<root_e, 'auth'>)
+    send_e  = HKDF(root_e, SCKA_CHAINS_INFO, 64) split by role
+                                                 ->  h(<root_e, 'send', role>)
+    root_e  = HKDF(ss_e, salt root_{e-1})        ->  h(<ss_e, root_{e-1}, 'rk'>)
+    kdfCk(ck) = (mk 0x01, ck 0x02)               ->  (h(<ck,'mk'>), h(<ck,'ck'>))
+
+  ERASURE at advance(adoptSend = true): `pq.root` is overwritten and `pq.send`
+  is replaced, so the previous epoch's SENDING chain is dropped. `pq.recv[e]` is
+  kept, and only chains older than `epoch - PQ_RECV_EPOCHS_RETAINED` (= 3) are
+  deleted, so the receiving chain is modelled as RETAINED.
+
+  `retention_recv_chain_exposed` is a positive control that MUST verify. If it
+  stopped verifying, this model would have invented an erasure the
+  implementation does not perform, and every forward-secrecy verdict here would
+  be suspect.
+
+  The sending-chain erasure is what makes forward secrecy possible, and the
+  receiving-chain retention is a REAL production limitation: a compromise of
+  the epoch-e state still yields every remaining key of the retained epoch-e-1
+  receiving chain. It is stated, not hidden.
+
+  ---------------------------------------------------------------------------
+  4. ONE MODEL, TWO PROPERTIES - and why the compromise budget is sound
+  ---------------------------------------------------------------------------
+
+  Forward secrecy and post-compromise security are two orderings of the same
+  three events, so one model decides both. They need OPPOSITE compromise
+  points: FS compromises AFTER the message, PCS BEFORE the epoch transition. A
+  session that did both would be compromised before the send, and the FS claim
+  would then be false for a legitimate reason. The compromise therefore has a
+  single linear budget, `RevOnce(sid)`: exactly ONE of `Reveal_B1`,
+  `Reveal_B2`, `Reveal_B_seed2` fires per session.
+
+  That restriction is sound here and is not an evasion: a second disclosure of
+  a state the adversary already holds adds no power to a Dolev-Yao adversary,
+  and a disclosure at BOTH epoch 1 and epoch 2 either repeats the epoch-1
+  knowledge (no gain for FS, whose antecedent is the epoch-2 reveal) or the
+  epoch-2 knowledge (no gain for PCS, whose antecedent is the epoch-1 reveal).
+  It is recorded as a scoping assumption in the report rather than presented as
+  a free theorem.
+
+  ---------------------------------------------------------------------------
+  5. SCOPE OF ANY RESULT OBTAINED HERE
+  ---------------------------------------------------------------------------
+
+  Two epochs, one initiator, one responder, one message per direction. This is
+  NOT an unbounded proof: the 3-epoch retention window is not unfolded and
+  arbitrary epoch counts are not covered. A verdict here is a result about this
+  model, and the report states it that way.
+
+  Session binding: every fact and wire term carries a fresh session id, so two
+  sessions cannot share epoch material and a cross-session counterexample
+  cannot stand in for a property.
+
+  Initial session (the I3 contract): skPq is the post-quantum shared secret
+  PQXDH hands to the ratchet and both parties hold it. No rule reveals it.
+  Every verdict here is CONDITIONAL on I3.
+*/
+
+builtins: hashing, symmetric-encryption
+
+// ---------------------------------------------------------------------------
+// Establishment (the I3 contract, assumed and never proved here)
+// ---------------------------------------------------------------------------
+
+rule PQ_Init:
+  [ Fr(~sid), Fr(~skPq) ]
+  --[ PQSession(~sid) ]->
+  [ A_E0(~sid, h(<~skPq, 'start'>))
+  , B_E0(~sid, h(<~skPq, 'start'>))
+  ]
+
+// ---------------------------------------------------------------------------
+// Epoch 1 - proposed by A, encapsulated by B, decapsulated by A
+// ---------------------------------------------------------------------------
+
+rule E1_Propose:
+  [ Fr(~ek1), A_E0(sid, root0) ]
+  --[ Propose('1', 'A') ]->
+  [ A_Prop1(sid, root0, ~ek1)
+  , Out(<'ek', sid, '1', ~ek1>)
+  ]
+
+// B encapsulates. adoptSend = false: B holds the epoch-1 receiving chain and
+// keeps its epoch-0 auth key, which is the state a responder-side compromise
+// would disclose.
+rule E1_Encap:
+  [ Fr(~ss1), B_E0(sid, root0), In(<'ek', sid, '1', ek>) ]
+  --[ Encap('1', 'B') ]->
+  [ B_R1(sid, h(<~ss1, root0, 'rk'>))
+  , B_S1(sid, h(<h(<~ss1, root0, 'rk'>), 'send', 'B'>))
+  , B_C1(sid, h(<h(<~ss1, root0, 'rk'>), 'send', 'A'>))
+  , B_A1(sid, h(<h(<~ss1, root0, 'rk'>), 'auth'>))
+  , RevOnce(sid)
+  , SSh(sid, ~ss1)
+  , Out(<'ct', sid, '1', h(<~ss1, 'ct1'>)>)
+  ]
+
+// A decapsulates. adoptSend = true: it adopts the epoch-1 sending chain and
+// auth_1, and does not retain the decapsulation secret.
+rule E1_Decap:
+  [ A_Prop1(sid, root0, ek), SSh(sid, ss), In(<'ct', sid, '1', ct>) ]
+  --[ Decap('1', 'A') ]->
+  [ A_R1(sid, h(<ss, root0, 'rk'>))
+  , A_S1(sid, h(<h(<ss, root0, 'rk'>), 'send', 'A'>))
+  , A_C1(sid, h(<h(<ss, root0, 'rk'>), 'send', 'B'>))
+  , A_A1(sid, h(<h(<ss, root0, 'rk'>), 'auth'>))
+  ]
+
+// ---------------------------------------------------------------------------
+// Epoch-1 messaging. One send is all either property needs, and one send is
+// what makes the erased chain an ADVANCED chain rather than a fresh one.
+// ---------------------------------------------------------------------------
+
+rule B_Send1:
+  [ B_S1(sid, ck) ]
+  --[ Sent('B', 'm1'), MsgKey(h(<ck, 'mk'>), 'B', '1', 'send') ]->
+  [ B_S1b(sid, h(<ck, 'ck'>))
+  , Out(<'msg', sid, '1', senc('m1', h(<ck, 'mk'>))>)
+  ]
+
+// ---------------------------------------------------------------------------
+// Epoch 2 - proposed by B (proposerOf(2) = responder), encapsulated by A
+// ---------------------------------------------------------------------------
+
+rule E2_Propose:
+  [ Fr(~ek2), B_S1b(sid, cks1), B_A1(sid, auth1) ]
+  --[ Propose('2', 'B') ]->
+  [ B_S1b(sid, cks1)
+  , B_Prop2(sid, auth1, ~ek2)
+  , Out(<'ek', sid, '2', ~ek2>)
+  ]
+
+// A encapsulates with fresh ss_2 and advances with adoptSend = false.
+rule E2_Encap:
+  [ Fr(~ss2), A_R1(sid, root1), A_A1(sid, auth1), In(<'ek', sid, '2', ek2>) ]
+  --[ Encap('2', 'A') ]->
+  [ A_R2(sid, h(<~ss2, root1, 'rk'>))
+  , A_Pend2(sid, h(<h(<~ss2, root1, 'rk'>), 'send', 'A'>))
+  , A_C2(sid, h(<h(<~ss2, root1, 'rk'>), 'send', 'B'>))
+  , A_A2(sid, h(<h(<~ss2, root1, 'rk'>), 'auth'>))
+  , SSh(sid, ~ss2)
+  , Out(<'ct', sid, '2', h(<~ss2, 'ct2'>)>)
+  ]
+
+// B decapsulates: adoptSend = true. THE ERASURE EVENT.
+//   root_1 consumed, not reproduced      -> pq.root overwritten
+//   B_S1b (the ADVANCED epoch-1 sending chain) consumed, NOT reproduced
+//   B_C1 retained as B_C1r               -> PQ_RECV_EPOCHS_RETAINED = 3
+//   auth_1 replaced by auth_2
+rule E2_Decap:
+  [ B_Prop2(sid, auth1, ek2), B_S1b(sid, cks1), B_R1(sid, root1)
+  , B_C1(sid, ckr1), SSh(sid, ss2), In(<'ct', sid, '2', ct2>) ]
+  --[ Decap('2', 'B') ]->
+  [ B_R2(sid, h(<ss2, root1, 'rk'>))
+  , B_S2(sid, h(<h(<ss2, root1, 'rk'>), 'send', 'B'>))
+  , B_C2(sid, h(<h(<ss2, root1, 'rk'>), 'send', 'A'>))
+  , B_A2(sid, h(<h(<ss2, root1, 'rk'>), 'auth'>))
+  , B_C1r(sid, ckr1)
+  ]
+
+rule B_Send2:
+  [ B_S2(sid, ck) ]
+  --[ Sent('B', 'm2'), MsgKey(h(<ck, 'mk'>), 'B', '2', 'send') ]->
+  [ B_S2b(sid, h(<ck, 'ck'>))
+  , Out(<'msg', sid, '2', senc('m2', h(<ck, 'mk'>))>)
+  ]
+
+// ---------------------------------------------------------------------------
+// Compromise. Each rule COPIES what it discloses so the session stays
+// executable, and each consumes the single RevOnce(sid) budget.
+// ---------------------------------------------------------------------------
+
+// The persisted epoch-1 state BEFORE the epoch-1 send: root_1, auth_1 and the
+// UN-ADVANCED sending chain. The strongest epoch-1 disclosure, so the most
+// demanding starting point for a recovery claim.
+rule Reveal_B1:
+  [ B_S1(sid, cks1), B_C1(sid, ckr1), B_A1(sid, auth1), B_R1(sid, root1)
+  , RevOnce(sid) ]
+  --[ StateReveal('B1') ]->
+  [ B_S1(sid, cks1), B_C1(sid, ckr1), B_A1(sid, auth1), B_R1(sid, root1)
+  , Out(<'stB1', sid, root1, auth1, cks1, ckr1>)
+  ]
+
+// The persisted epoch-2 state, after the erasure.
+rule Reveal_B2:
+  [ B_S2(sid, cks2), B_C2(sid, ckr2), B_C1r(sid, ckr1)
+  , B_A2(sid, auth2), B_R2(sid, root2)
+  , RevOnce(sid) ]
+  --[ StateReveal('B2'), Retained(ckr1) ]->
+  [ B_S2(sid, cks2), B_C2(sid, ckr2), B_C1r(sid, ckr1)
+  , B_A2(sid, auth2), B_R2(sid, root2)
+  , Out(<'stB2', sid, root2, auth2, cks2, ckr2, ckr1>)
+  ]
+
+// The decapsulation secret for B's pending proposal: seed + ct -> ss. The
+// control that the KEM abstraction is not under-stating the adversary. It
+// exists to be DETECTED, not to be proved.
+rule Reveal_B_seed2:
+  [ B_Prop2(sid, auth1, ek2), SSh(sid, ss2), RevOnce(sid) ]
+  --[ StateReveal('Bseed2') ]->
+  [ B_Prop2(sid, auth1, ek2), Out(<'stBseed2', sid, ss2>) ]
+
+// ---------------------------------------------------------------------------
+// Non-vacuity. Each ordering a property depends on must be reachable.
+// ---------------------------------------------------------------------------
+
+lemma executable_epoch2_complete:
+  exists-trace
+  "Ex #p #e #d.
+     Propose('2', 'B') @ p & Encap('2', 'A') @ e & Decap('2', 'B') @ d
+     & #p < #e & #e < #d"
+
+lemma executable_fs_order:
+  exists-trace
+  "Ex mk #i #j.
+     MsgKey(mk, 'B', '1', 'send') @ i & StateReveal('B2') @ j & #i < #j"
+
+lemma executable_pcs_order:
+  exists-trace
+  "Ex mk #j #e #d #i.
+     StateReveal('B1') @ j & Encap('2', 'A') @ e & Decap('2', 'B') @ d
+     & MsgKey(mk, 'B', '2', 'send') @ i
+     & #j < #e & #e < #d & #d < #i"
+
+// ---------------------------------------------------------------------------
+// POST-QUANTUM FORWARD SECRECY  (property I4-FS-PQ-01)
+//
+// A message key of B's epoch-1 sending chain is never known, even to an
+// adversary that later holds B's complete epoch-2 state. The formal
+// counterpart of advance() replacing state.pq.send.
+// ---------------------------------------------------------------------------
+
+lemma fs_pq_send_B:
+  "All mk #i #j.
+     MsgKey(mk, 'B', '1', 'send') @ i & StateReveal('B2') @ j & #i < #j
+     ==> not (Ex #k. K(mk) @ k)"
+
+// ---------------------------------------------------------------------------
+// POST-QUANTUM POST-COMPROMISE SECURITY  (property I4-PCS-PQ-01)
+//
+// Recovery condition, stated exactly: the compromise of B's epoch-1 state must
+// precede A's encapsulation into epoch 2 (the drawing of the fresh ss_2), and
+// the epoch must then COMPLETE at B. Recovery is claimed neither immediately on
+// compromise nor immediately on decapsulation alone.
+// ---------------------------------------------------------------------------
+
+lemma pcs_pq:
+  "All mk #j #e #d #i.
+     MsgKey(mk, 'B', '2', 'send') @ i
+     & StateReveal('B1') @ j & Encap('2', 'A') @ e & Decap('2', 'B') @ d
+     & #j < #e & #e < #d & #d < #i
+     ==> not (Ex #k. K(mk) @ k)"
+
+// ---------------------------------------------------------------------------
+// Controls. The first two are reachability claims and MUST VERIFY. The third is
+// a secrecy claim and MUST BE FALSIFIED.
+// ---------------------------------------------------------------------------
+
+// (1) The retention window is real: the epoch-1 receiving chain survives the
+//     advance, so an adversary holding the epoch-2 state derives further keys
+//     from it. A documented production limitation, not a model defect.
+lemma retention_recv_chain_exposed:
+  exists-trace
+  "Ex ckr #j #k. Retained(ckr) @ j & K(ckr) @ k & #j < #k"
+
+// (2) A key B sends in epoch 1 AFTER its epoch-1 state was revealed is
+//     readable. If this did not hold, the reveal would disclose nothing and
+//     `pcs_pq` would be true by emptiness.
+lemma control_epoch1_send_after_reveal_readable:
+  exists-trace
+  "Ex mk #j #i #k.
+     StateReveal('B1') @ j & MsgKey(mk, 'B', '1', 'send') @ i
+     & #j < #i & K(mk) @ k"
+
+// (3) When the adversary ALSO holds the decapsulation secret for B's pending
+//     proposal there is no recovery. It bounds `pcs_pq` to the case where the
+//     fresh encapsulation was not exposed.
+lemma control_seed2_reveal_defeats_recovery:
+  "All mk #j #d #i.
+     MsgKey(mk, 'B', '2', 'send') @ i
+     & StateReveal('Bseed2') @ j & Decap('2', 'B') @ d
+     & #j < #d & #d < #i
+     ==> not (Ex #k. K(mk) @ k)"
+
+end

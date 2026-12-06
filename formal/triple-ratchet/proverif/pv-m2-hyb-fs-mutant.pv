@@ -1,0 +1,69 @@
+(*************************************************************
+ * Category I4 - M2 / ProVerif - SENSITIVITY CONTROL for
+ * I4-FS-HYB-01 hybrid forward secrecy.
+ *
+ * Identical to pv-m2-hyb-fs.pv except for ONE invariant: NEITHER ratchet
+ * erases its old sending chain, so the epoch-2 disclosure still carries
+ * ec_cks_1 and pq_cks_1.
+ *
+ * This is the mutation of advance()/the DH step failing to replace the
+ * sending chain in either half. It must be DETECTED. If it were not, the
+ * baseline verdict would be attributable to the encoding rather than to the
+ * erasure the protocol actually performs, and the claim would be worthless.
+ *
+ * EXPECTED: not attacker(payload[]) is false.
+ *************************************************************)
+
+type G.
+type exponent.
+
+const g: G [data].
+fun exp(G, exponent): G.
+equation forall x: exponent, y: exponent; exp(exp(g, x), y) = exp(exp(g, y), x).
+
+free c: channel.
+
+fun h(bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+free payload: bitstring [private].
+free l_start: bitstring.
+free l_rk: bitstring.
+free l_ck: bitstring.
+free l_auth: bitstring.
+free l_sendA: bitstring.
+free l_sendB: bitstring.
+free l_mk: bitstring.
+free l_hyb: bitstring.
+
+query attacker(payload).
+
+process
+  !(
+    new skEc: bitstring;
+    new skPq: bitstring;
+    new a: exponent;
+    new b: exponent;
+    new ss1: bitstring;
+    let dh1 = exp(exp(g, b), a) in
+    let ec_rk1 = h((skEc, dh1, l_rk)) in
+    let ec_cks1 = h((skEc, dh1, l_ck)) in
+    let ec_mk1 = h((ec_cks1, l_mk)) in
+    let pq_root0 = h((skPq, l_start)) in
+    let pq_root1 = h((ss1, pq_root0, l_rk)) in
+    let pq_cks1 = h((pq_root1, l_sendB)) in
+    let pq_mk1 = h((pq_cks1, l_mk)) in
+    let mk1 = h((ec_mk1, pq_mk1, l_hyb)) in
+    out(c, senc(payload, mk1));
+    new a2: exponent;
+    new ss2: bitstring;
+    let dh2 = exp(exp(g, b), a2) in
+    let ec_rk2 = h((ec_rk1, dh2, l_rk)) in
+    let ec_cks2 = h((ec_rk2, l_sendB)) in
+    let pq_root2 = h((ss2, pq_root1, l_rk)) in
+    let pq_cks2 = h((pq_root2, l_sendB)) in
+    let pq_ckr1 = h((pq_root1, l_sendA)) in
+    (* MUTANT: neither old sending chain was erased. *)
+    out(c, (ec_rk2, ec_cks2, pq_root2, pq_cks2, pq_ckr1, a2, ec_cks1, pq_cks1))
+  )

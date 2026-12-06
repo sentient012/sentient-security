@@ -1,0 +1,90 @@
+(*************************************************************
+ * Category I4 - M2 / ProVerif - HYBRID FORWARD SECRECY
+ * Property I4-FS-HYB-01
+ *
+ * THE COMPOSITION POINT. M0a establishes classical sending-chain forward
+ * secrecy, and pv-m1s-pq-fs.pv establishes the post-quantum one. Neither
+ * says anything about the composed message key, and individually verified
+ * components do not compose for free. This file is the composition, built
+ * from the same abstractions so the results are comparable:
+ *
+ *     ec_mk = h((ec_cks, l_mk))        ec_cks' = h((ec_rk, dh, l_ck))
+ *     pq_mk = h((pq_cks, l_mk))        pq_cks' = h((pq_root, l_sendB))
+ *     mk    = h((ec_mk, pq_mk, l_hyb))
+ *
+ * The last line is production's kdfHybrid:
+ *   HKDF-SHA-256(ikm = ec_mk, salt = pq_mk, info = TR_INFO)
+ * verified in src/experimental/ratchet.ts encryptWith, where both kdfCk steps
+ * are taken in the same call - which is why BOTH contribution chains advance
+ * per message and why both must be erased for forward secrecy to hold.
+ *
+ * Double Ratchet over X25519 uses the shipped ProVerif DH idiom
+ * (examples/pitype/choice/dh-fs.pv), the same one used by
+ * proverif/dh-fs-control.pv.
+ *
+ * WHAT THE ADVERSARY GETS AFTER THE MESSAGE: the epoch-2 state of BOTH
+ * halves - the advanced classical root and sending chain, the advanced
+ * post-quantum root and sending chain, the retained post-quantum receiving
+ * chain, and A's CURRENT DH private key. That last one matters: with a
+ * classical-only guarantee, holding the current DH private key and the root
+ * is enough to derive the next chain, so disclosing it is the demanding case.
+ *
+ * RESULT: not attacker(payload[]) is true - the first hybrid message key
+ * survives a compromise of the complete later state.
+ *************************************************************)
+
+type G.
+type exponent.
+
+const g: G [data].
+fun exp(G, exponent): G.
+equation forall x: exponent, y: exponent; exp(exp(g, x), y) = exp(exp(g, y), x).
+
+free c: channel.
+
+fun h(bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+free payload: bitstring [private].
+free l_start: bitstring.
+free l_rk: bitstring.
+free l_ck: bitstring.
+free l_auth: bitstring.
+free l_sendA: bitstring.
+free l_sendB: bitstring.
+free l_mk: bitstring.
+free l_hyb: bitstring.
+
+query attacker(payload).
+
+process
+  !(
+    new skEc: bitstring;
+    new skPq: bitstring;
+    new a: exponent;
+    new b: exponent;
+    new ss1: bitstring;
+    (* epoch 1: classical root from DH, post-quantum root from ss_1 *)
+    let dh1 = exp(exp(g, b), a) in
+    let ec_rk1 = h((skEc, dh1, l_rk)) in
+    let ec_cks1 = h((skEc, dh1, l_ck)) in
+    let ec_mk1 = h((ec_cks1, l_mk)) in
+    let pq_root0 = h((skPq, l_start)) in
+    let pq_root1 = h((ss1, pq_root0, l_rk)) in
+    let pq_cks1 = h((pq_root1, l_sendB)) in
+    let pq_mk1 = h((pq_cks1, l_mk)) in
+    let mk1 = h((ec_mk1, pq_mk1, l_hyb)) in
+    out(c, senc(payload, mk1));
+    (* BOTH ratchets advance. *)
+    new a2: exponent;
+    new ss2: bitstring;
+    let dh2 = exp(exp(g, b), a2) in
+    let ec_rk2 = h((ec_rk1, dh2, l_rk)) in
+    let ec_cks2 = h((ec_rk2, l_sendB)) in
+    let pq_root2 = h((ss2, pq_root1, l_rk)) in
+    let pq_cks2 = h((pq_root2, l_sendB)) in
+    let pq_ckr1 = h((pq_root1, l_sendA)) in
+    (* The complete epoch-2 state of both halves, plus A's current DH key. *)
+    out(c, (ec_rk2, ec_cks2, pq_root2, pq_cks2, pq_ckr1, a2))
+  )

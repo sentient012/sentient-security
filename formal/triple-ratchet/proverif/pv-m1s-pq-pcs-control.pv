@@ -1,0 +1,50 @@
+(*************************************************************
+ * Category I4 - M1s / ProVerif - CONTROL bounding I4-PCS-PQ-01
+ *
+ * Identical to pv-m1s-pq-pcs.pv except that the adversary ALSO obtains the
+ * fresh shared secret ss_2, i.e. the decapsulation secret for the pending
+ * proposal was compromised along with the epoch-1 state.
+ *
+ * This is the control that makes the recovery claim meaningful. If this file
+ * also came back "true", then `pcs_pq` would be true for a reason unrelated to
+ * fresh randomness - the model would simply not be able to use ss_2 - and the
+ * recovery claim would be vacuous.
+ *
+ * EXPECTED: not attacker(payload[]) is false.
+ *************************************************************)
+
+free c: channel.
+
+fun h(bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+free payload: bitstring [private].
+free l_start: bitstring.
+free l_rk: bitstring.
+free l_auth: bitstring.
+free l_sendA: bitstring.
+free l_sendB: bitstring.
+free l_mk: bitstring.
+
+query attacker(payload).
+
+process
+  !(
+    new skPq: bitstring;
+    new ss1: bitstring;
+    let root0 = h((skPq, l_start)) in
+    let root1 = h((ss1, root0, l_rk)) in
+    let auth1 = h((root1, l_auth)) in
+    let cks1 = h((root1, l_sendB)) in
+    let ckr1 = h((root1, l_sendA)) in
+    out(c, (root1, auth1, cks1, ckr1));
+    new ss2: bitstring;
+    let root2 = h((ss2, root1, l_rk)) in
+    let auth2 = h((root2, l_auth)) in
+    let cks2 = h((root2, l_sendB)) in
+    let mk2 = h((cks2, l_mk)) in
+    out(c, senc(payload, mk2));
+    (* CONTROL: the fresh decapsulation secret is disclosed too. *)
+    out(c, ss2)
+  )

@@ -1,0 +1,63 @@
+(*************************************************************
+ * Category I4 - M0d / ProVerif - CLASSICAL RESPONDER FORWARD SECRECY
+ * Property I4-FS-EC-02
+ *
+ * The historically falsified `fs_ec_responder` is settled here by the same
+ * method as the other properties: state the smallest model that can exhibit
+ * it and record what the tool says.
+ *
+ * SCENARIO. B receives a message on its epoch-1 receiving chain. Decryption
+ * advances the chain BEFORE the key is handed out (`decryptWith` sets
+ * state.ckr to the next kdfCk value), so the persisted state holds the
+ * ADVANCED chain, never the chain that produced the message key. Then both
+ * ratchets advance and B's epoch-2 state is disclosed.
+ *
+ * THIS FILE IS THE FAVOURABLE CASE: the epoch-1 receiving chain is assumed to
+ * have aged out of PQ_RECV_EPOCHS_RETAINED, so it is gone from the epoch-2
+ * state. The companion file pv-m0d-fs-responder-retention.pv removes that
+ * assumption, and that pair is the point: the two verdicts together locate the
+ * guarantee exactly at the retention window instead of implying that responder
+ * forward secrecy simply holds.
+ *
+ * Note the structural difference from the sending chain: an epoch's receiving
+ * chain is derived from the epoch root (hkdf(root, SCKA_CHAINS_INFO)), so a
+ * compromise that includes root_1 yields ckr_1 outright. What protects a
+ * received message is therefore the ROOT being overwritten at the epoch
+ * boundary - not the chain being advanced. That is why the retention window,
+ * and not the kdfCk advance, is what decides this property.
+ *
+ * RESULT: not attacker(payload[]) is true.
+ *************************************************************)
+
+free c: channel.
+
+fun h(bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+free payload: bitstring [private].
+free l_rk: bitstring.
+free l_recv: bitstring.
+free l_send: bitstring.
+free l_ck: bitstring.
+free l_mk: bitstring.
+
+query attacker(payload).
+
+process
+  !(
+    new skEc: bitstring;
+    new ss1: bitstring;
+    let rk1 = h((skEc, ss1, l_rk)) in
+    let ckr1 = h((rk1, l_recv)) in
+    let mk1 = h((ckr1, l_mk)) in
+    (* B receives this message, then decryptWith advances ckr1. *)
+    out(c, senc(payload, mk1));
+    let ckr1_advanced = h((ckr1, l_ck)) in
+    (* Epoch boundary: root_1 is overwritten by root_2. *)
+    new ss2: bitstring;
+    let rk2 = h((ss2, rk1, l_rk)) in
+    let cks2 = h((rk2, l_send)) in
+    (* The epoch-2 state. The epoch-1 receiving chain has aged out. *)
+    out(c, (rk2, cks2, ckr1_advanced))
+  )

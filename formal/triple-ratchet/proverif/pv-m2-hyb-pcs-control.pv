@@ -1,0 +1,77 @@
+(*************************************************************
+ * Category I4 - M2 / ProVerif - CONTROL bounding I4-PCS-HYB-01
+ *
+ * Identical to pv-m2-hyb-pcs.pv except that the adversary ALSO obtains the
+ * two fresh secrets the recovery depends on: the new DH private key a1 and
+ * the fresh post-quantum shared secret ss2.
+ *
+ * This is the control that makes the hybrid recovery claim meaningful. If this
+ * file came back "true", the recovery result would be true for a reason
+ * unrelated to fresh randomness - the model simply could not use the new
+ * material - and `pcs_hyb` would be vacuous. Because both halves are exposed
+ * here, this control also demonstrates that neither half is load-bearing on
+ * its own in this model: leaking either one alone would still leave the hybrid
+ * key unreachable.
+ *
+ * EXPECTED: not attacker(payload[]) is false.
+ *************************************************************)
+
+type G.
+type exponent.
+
+const g: G [data].
+fun exp(G, exponent): G.
+equation forall x: exponent, y: exponent; exp(exp(g, x), y) = exp(exp(g, y), x).
+
+free c: channel.
+
+fun h(bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+free payload: bitstring [private].
+free l_start: bitstring.
+free l_rk: bitstring.
+free l_ck: bitstring.
+free l_auth: bitstring.
+free l_sendA: bitstring.
+free l_sendB: bitstring.
+free l_mk: bitstring.
+free l_hyb: bitstring.
+
+query attacker(payload).
+
+process
+  !(
+    new skEc: bitstring;
+    new skPq: bitstring;
+    new a0: exponent;
+    new b0: exponent;
+    new ss1: bitstring;
+    let dh1 = exp(exp(g, b0), a0) in
+    let rk1 = h((skEc, dh1, l_rk)) in
+    let cks1 = h((rk1, l_ck)) in
+    let pq_root1 = h((ss1, h((skPq, l_start)), l_rk)) in
+    let pq_auth1 = h((pq_root1, l_auth)) in
+    let pq_cks1 = h((pq_root1, l_sendB)) in
+    let pq_ckr1 = h((pq_root1, l_sendA)) in
+    out(c, (rk1, cks1, a0, pq_root1, pq_auth1, pq_cks1, pq_ckr1));
+    out(c, exp(g, b0));
+    new b1: exponent;
+    out(c, exp(g, b1));
+    let dh = exp(exp(g, b1), a0) in
+    let rk2 = h((rk1, dh, l_rk)) in
+    new a1: exponent;
+    let dh2 = exp(exp(g, b1), a1) in
+    let cks2 = h((rk2, dh2, l_ck)) in
+    let ec_mk2 = h((cks2, l_mk)) in
+    new ss2: bitstring;
+    let pq_root2 = h((ss2, pq_root1, l_rk)) in
+    let pq_cks2 = h((pq_root2, l_sendB)) in
+    let pq_mk2 = h((pq_cks2, l_mk)) in
+    let mk2 = h((ec_mk2, pq_mk2, l_hyb)) in
+    out(c, senc(payload, mk2));
+    (* CONTROL: both fresh secrets are disclosed. *)
+    out(c, a1);
+    out(c, ss2)
+  )

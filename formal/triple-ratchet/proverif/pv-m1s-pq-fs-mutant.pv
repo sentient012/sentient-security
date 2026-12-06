@@ -1,0 +1,50 @@
+(*************************************************************
+ * Category I4 - M1s / ProVerif - SENSITIVITY CONTROL for
+ * I4-FS-PQ-01 post-quantum forward secrecy.
+ *
+ * Identical to pv-m1s-pq-fs.pv except for ONE invariant: the epoch
+ * transition does not erase the epoch-1 sending chain. The persisted
+ * epoch-2 disclosure therefore carries cks_1 instead of the retained
+ * receiving chain ckr_1.
+ *
+ * This is the mutation of `advance(state, e, ss, adoptSend)` failing to
+ * replace `state.pq.send`. If the baseline's "true" verdict were an artefact
+ * of the encoding - a hash the adversary simply never needed - this file
+ * would still come back true. It must come back FALSE, and the payload must
+ * leak, because h/1 is a public constructor and cks_1 yields mk_1 directly.
+ *
+ * EXPECTED: not attacker(payload[]) is false.
+ *************************************************************)
+
+free c: channel.
+
+fun h(bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+free payload: bitstring [private].
+free l_start: bitstring.
+free l_rk: bitstring.
+free l_auth: bitstring.
+free l_sendA: bitstring.
+free l_sendB: bitstring.
+free l_mk: bitstring.
+
+query attacker(payload).
+
+process
+  !(
+    new skPq: bitstring;
+    new ss1: bitstring;
+    let root0 = h((skPq, l_start)) in
+    let root1 = h((ss1, root0, l_rk)) in
+    let cks1 = h((root1, l_sendB)) in
+    let mk1 = h((cks1, l_mk)) in
+    out(c, senc(payload, mk1));
+    new ss2: bitstring;
+    let root2 = h((ss2, root1, l_rk)) in
+    let auth2 = h((root2, l_auth)) in
+    let cks2 = h((root2, l_sendB)) in
+    (* MUTANT: the un-erased epoch-1 sending chain is disclosed. *)
+    out(c, (root2, auth2, cks2, cks1))
+  )

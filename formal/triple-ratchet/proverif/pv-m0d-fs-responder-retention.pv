@@ -1,0 +1,60 @@
+(*************************************************************
+ * Category I4 - M0d / ProVerif - RESPONDER FORWARD SECRECY INSIDE THE
+ * RETENTION WINDOW  (measured limitation, not a defect claim)
+ *
+ * Identical to pv-m0d-fs-responder.pv except that the epoch-2 disclosure also
+ * carries the RETAINED epoch-1 receiving chain, which production keeps for
+ * PQ_RECV_EPOCHS_RETAINED = 3 epochs:
+ *
+ *     advance(): for (const key of Object.keys(state.pq.recv))
+ *                  if (Number(key) < epoch - PQ_RECV_EPOCHS_RETAINED) delete ...
+ *
+ * EXPECTED: not attacker(payload[]) is FALSE.
+ *
+ * Why this is recorded rather than suppressed. The pairing of this file with
+ * the favourable one is the actual result: classical responder forward secrecy
+ * is delivered only for receiving chains that have aged out of the retention
+ * window. Inside the window - three epochs - a device compromise still hands
+ * over the chain keys of recently received messages. That is a genuine,
+ * bounded, documented property of the construction and it belongs in the
+ * matrix, not in a footnote. It also independently corroborates
+ * `retention_recv_chain_exposed`, the positive control in the Tamarin model
+ * m1s-pq-focused.spthy, from a second verifier.
+ *
+ * This is deliberately NOT reported as a protocol defect: retaining recent
+ * receiving chains is required to decrypt reordered or delayed messages, and
+ * the window bounds the exposure. Whether that bound is acceptable is a
+ * product decision for the consolidated remediation phase, not a verification
+ * result.
+ *************************************************************)
+
+free c: channel.
+
+fun h(bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+free payload: bitstring [private].
+free l_rk: bitstring.
+free l_recv: bitstring.
+free l_send: bitstring.
+free l_ck: bitstring.
+free l_mk: bitstring.
+
+query attacker(payload).
+
+process
+  !(
+    new skEc: bitstring;
+    new ss1: bitstring;
+    let rk1 = h((skEc, ss1, l_rk)) in
+    let ckr1 = h((rk1, l_recv)) in
+    let mk1 = h((ckr1, l_mk)) in
+    out(c, senc(payload, mk1));
+    let ckr1_advanced = h((ckr1, l_ck)) in
+    new ss2: bitstring;
+    let rk2 = h((ss2, rk1, l_rk)) in
+    let cks2 = h((rk2, l_send)) in
+    (* INSIDE THE WINDOW: the epoch-1 receiving chain is still on the device. *)
+    out(c, (rk2, cks2, ckr1_advanced, ckr1))
+  )

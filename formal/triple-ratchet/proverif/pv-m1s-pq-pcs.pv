@@ -1,0 +1,72 @@
+(*************************************************************
+ * Category I4 - M1s / ProVerif - POST-QUANTUM POST-COMPROMISE SECURITY
+ * Property I4-PCS-PQ-01
+ *
+ * WHY ProVerif. Same reason as I4-FS-PQ-01: the recovery guarantee is a
+ * statement about hash-chain derivation from a disclosed state, not about
+ * event ordering. ProVerif decides it with unbounded sessions, unbounded
+ * messages and an active adversary.
+ *
+ * RECOVERY CONDITION, STATED EXACTLY (this is the part that must not be
+ * over-claimed):
+ *
+ *   The adversary holds B's ENTIRE epoch-1 post-quantum state - root_1,
+ *   auth_1, the epoch-1 sending chain AND the epoch-1 receiving chain. It
+ *   then does NOT recover, because epoch 2's root is
+ *       root_2 = HKDF(ss_2, salt = root_1)
+ *   and ss_2 comes from a FRESH encapsulation that happened after the
+ *   compromise. Recovery is therefore a consequence of fresh randomness, not
+ *   of the compromise being "forgotten".
+ *
+ *   Recovery is claimed neither at the moment of compromise (the adversary
+ *   holds everything at epoch 1, including every remaining key of both
+ *   epoch-1 chains) nor at the moment of decapsulation alone; it is claimed
+ *   for messages sent in epoch 2 after the transition completes.
+ *
+ * WHAT THIS DOES NOT CLAIM. It does not claim security during a CONTINUING
+ * endpoint compromise: an adversary that keeps reading the device gets
+ * root_2 as well, and nothing here says otherwise. It also says nothing
+ * about availability - an adversary that holds auth_1 can authenticate a
+ * forged transition (see the finding recorded in the continuation report,
+ * measured in m1-scka-epochs.spthy) and can desynchronise the victim, but it
+ * still cannot compute ss_2, so it learns no epoch-2 key. That distinction is
+ * exactly what `control_seed2_reveal_defeats_recovery` bounds.
+ *
+ * RESULT: not attacker(payload[]) is true.
+ *************************************************************)
+
+free c: channel.
+
+fun h(bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+free payload: bitstring [private].
+free l_start: bitstring.
+free l_rk: bitstring.
+free l_auth: bitstring.
+free l_sendA: bitstring.
+free l_sendB: bitstring.
+free l_mk: bitstring.
+
+query attacker(payload).
+
+process
+  !(
+    new skPq: bitstring;
+    new ss1: bitstring;
+    let root0 = h((skPq, l_start)) in
+    let root1 = h((ss1, root0, l_rk)) in
+    let auth1 = h((root1, l_auth)) in
+    let cks1 = h((root1, l_sendB)) in
+    let ckr1 = h((root1, l_sendA)) in
+    (* COMPROMISE of the whole epoch-1 state, before any epoch-2 randomness. *)
+    out(c, (root1, auth1, cks1, ckr1));
+    (* The epoch-2 transition draws ss_2 after the compromise. *)
+    new ss2: bitstring;
+    let root2 = h((ss2, root1, l_rk)) in
+    let auth2 = h((root2, l_auth)) in
+    let cks2 = h((root2, l_sendB)) in
+    let mk2 = h((cks2, l_mk)) in
+    out(c, senc(payload, mk2))
+  )

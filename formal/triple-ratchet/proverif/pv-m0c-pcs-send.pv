@@ -1,0 +1,85 @@
+(*************************************************************
+ * Category I4 - M0c / ProVerif - CLASSICAL POST-COMPROMISE SECURITY
+ * Property I4-PCS-EC-01, OUTGOING direction
+ *
+ * THIS FILE ANSWERS A QUESTION TWO SESSIONS LEFT OPEN. The first I4 session
+ * falsified `pcs_ec_after_step` in the full and in the isolated classical
+ * model; the continuation wrote m0c to discriminate between competing
+ * explanations and got no verdict. The question is now decidable, and this
+ * model decides it.
+ *
+ * THE ANSWER: classical-only post-compromise recovery DOES hold, for the
+ * OUTGOING chain, exactly as Double Ratchet's recovery argument requires -
+ * provided the victim draws FRESH DH randomness for the new sending chain.
+ * The earlier falsification is not a protocol defect and not an artefact: it
+ * is what happens when the lemma is read over BOTH directions. An adversary
+ * holding `rk` and the current DH private key `a` can compute
+ * kdfRk(rk, DH(a, dh_peer)) for ANY peer DH value it chooses, so it can forge
+ * a message the victim accepts AND know that message's key. That is the
+ * INCOMING direction, and it is not what post-compromise security claims.
+ *
+ * THE MECHANISM, and it is the whole point. Recovery does not come from the
+ * root being secret - it is not, the adversary has it:
+ *
+ *   dh   = DH(a0, g^b1)      <- adversary computes this: it holds a0 and g^b1
+ *   rk2  = kdfRk(rk1, dh)    <- adversary computes this too
+ *   dh2  = DH(a1, g^b1)      <- needs a1, the FRESH private key
+ *   cks2 = kdfCk(rk2, dh2)   <- and therefore out of reach
+ *
+ * So the model hands over rk1, the epoch-1 sending chain, a0 AND g^b1, which
+ * is exactly enough for the adversary to walk the root forward one step. The
+ * new sending chain still stays secret. That is a strong, non-vacuous
+ * statement of recovery, not a shadow of one.
+ *
+ * WHAT IS NOT CLAIMED: the incoming direction (see above), recovery under a
+ * CONTINUING compromise (an adversary that keeps reading the device gets a1),
+ * or anything about availability.
+ *
+ * RESULT: not attacker(payload[]) is true.
+ *************************************************************)
+
+type G.
+type exponent.
+
+const g: G [data].
+fun exp(G, exponent): G.
+equation forall x: exponent, y: exponent; exp(exp(g, x), y) = exp(exp(g, y), x).
+
+free c: channel.
+
+fun h(bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+free payload: bitstring [private].
+free l_rk: bitstring.
+free l_ck: bitstring.
+free l_mk: bitstring.
+
+query attacker(payload).
+
+process
+  !(
+    new skEc: bitstring;
+    new a0: exponent;
+    new b0: exponent;
+    let dh1 = exp(exp(g, b0), a0) in
+    let rk1 = h((skEc, dh1, l_rk)) in
+    let cks1 = h((rk1, l_ck)) in
+    (* COMPROMISE: root, epoch-1 sending chain and the CURRENT DH private key. *)
+    out(c, (rk1, cks1, a0));
+    out(c, exp(g, b0));
+    (* Peer ratchets: a fresh DH public arrives. *)
+    new b1: exponent;
+    out(c, exp(g, b1));
+    (* Victim walks the root with its CURRENT key - the adversary can follow. *)
+    let dh = exp(exp(g, b1), a0) in
+    let rk2 = h((rk1, dh, l_rk)) in
+    (* Victim draws a FRESH key pair for the new sending chain. *)
+    new a1: exponent;
+    let dh2 = exp(exp(g, b1), a1) in
+    let cks2 = h((rk2, dh2, l_ck)) in
+    let mk2 = h((cks2, l_mk)) in
+    out(c, senc(payload, mk2));
+    out(c, exp(g, a1))
+  )

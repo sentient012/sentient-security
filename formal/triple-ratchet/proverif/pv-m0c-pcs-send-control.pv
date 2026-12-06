@@ -1,0 +1,60 @@
+(*************************************************************
+ * Category I4 - M0c / ProVerif - CONTROL bounding I4-PCS-EC-01
+ *
+ * Identical to pv-m0c-pcs-send.pv except for ONE invariant: the victim does
+ * NOT draw a fresh DH key pair for the new sending chain, so dh2 is computed
+ * with the COMPROMISED key a0 instead of a fresh a1.
+ *
+ * That is precisely the mutation of step 4 of the Double Ratchet
+ * "DH Ratchet Step" - the generation of a new DH key pair - being skipped.
+ * Recovery must fail here. If it did not, `pcs_ec_send` would be true because
+ * the model could not follow the root forward, not because fresh randomness
+ * protects the new chain.
+ *
+ * This is also the honest statement of the classical limitation: the root
+ * walks with a key the adversary already holds, so what protects the next
+ * chain is the new key pair and nothing else.
+ *
+ * EXPECTED: not attacker(payload[]) is false.
+ *************************************************************)
+
+type G.
+type exponent.
+
+const g: G [data].
+fun exp(G, exponent): G.
+equation forall x: exponent, y: exponent; exp(exp(g, x), y) = exp(exp(g, y), x).
+
+free c: channel.
+
+fun h(bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+free payload: bitstring [private].
+free l_rk: bitstring.
+free l_ck: bitstring.
+free l_mk: bitstring.
+
+query attacker(payload).
+
+process
+  !(
+    new skEc: bitstring;
+    new a0: exponent;
+    new b0: exponent;
+    let dh1 = exp(exp(g, b0), a0) in
+    let rk1 = h((skEc, dh1, l_rk)) in
+    let cks1 = h((rk1, l_ck)) in
+    out(c, (rk1, cks1, a0));
+    out(c, exp(g, b0));
+    new b1: exponent;
+    out(c, exp(g, b1));
+    let dh = exp(exp(g, b1), a0) in
+    let rk2 = h((rk1, dh, l_rk)) in
+    (* MUTANT: no fresh key pair; the new chain is keyed by the old private key. *)
+    let dh2 = exp(exp(g, b1), a0) in
+    let cks2 = h((rk2, dh2, l_ck)) in
+    let mk2 = h((cks2, l_mk)) in
+    out(c, senc(payload, mk2))
+  )

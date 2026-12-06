@@ -1,0 +1,88 @@
+(*************************************************************
+ * Category I4 - M1s / ProVerif - POST-QUANTUM FORWARD SECRECY
+ * Property I4-FS-PQ-01
+ *
+ * WHY ProVerif FOR THIS PROPERTY. The post-quantum ratchet's forward
+ * secrecy is a statement about which keys a state-holding adversary can
+ * derive from hash-chain material. It has no interesting state-machine
+ * structure: the guarantee is "root_e is overwritten and the epoch-e-1
+ * sending chain is dropped". Tamarin is the right tool for explicit state
+ * evolution and event ordering; it is the wrong tool for this, and the
+ * Tamarin models M1 and M1s exhausted their budgets without a verdict,
+ * because an unbounded adversary message space forces infinitely many
+ * instantiations. ProVerif decides exactly this question in well under a
+ * second, with UNBOUNDED sessions and UNBOUNDED messages, and with an
+ * ACTIVE adversary on the public channel.
+ *
+ * MODEL (read from src/experimental/ratchet.ts):
+ *
+ *   root_0  = HKDF(skPq, 0^32, SCKA_INIT_INFO)  ->  h((skPq, l_start))
+ *   root_e  = HKDF(ss_e, salt root_{e-1})       ->  h((ss_e, root_{e-1}, l_rk))
+ *   auth_e  = HKDF(root_e, SCKA_AUTH_INFO)      ->  h((root_e, l_auth))
+ *   chains  = HKDF(root_e, SCKA_CHAINS_INFO) split by role, so the two
+ *             directions get independent labels:
+ *                 send chain ->  h((root_e, l_sendB))
+ *                 recv chain ->  h((root_e, l_sendA))
+ *   kdfCk(ck) = (mk 0x01, ck 0x02)              ->  mk = h((ck, l_mk))
+ *
+ *   advance(adoptSend = true):  `pq.root` is overwritten and `pq.send` is
+ *   replaced, so the epoch-1 SENDING chain does not survive into the
+ *   epoch-2 state. `pq.recv["1"]` is retained (PQ_RECV_EPOCHS_RETAINED = 3),
+ *   so the epoch-1 RECEIVING chain does survive, and the model discloses it.
+ *
+ * WHAT THE ADVERSARY GETS: everything on the public channel, plus the whole
+ * persisted epoch-2 state - root_2, auth_2, the epoch-2 sending chain and the
+ * RETAINED epoch-1 receiving chain. That is the strongest realistic epoch-2
+ * disclosure, and the retained chain is included precisely because production
+ * keeps it.
+ *
+ * THE KEM. ss_1 and ss_2 are fresh names. That is the ML-KEM guarantee
+ * stated at the level the ratchet actually relies on: the shared secret is
+ * pseudorandom and is NOT choosable by an adversary, even one that chose the
+ * encapsulation key. Modelling ML-KEM as public-key encryption instead would
+ * hand the adversary a shared secret of its own choosing and manufacture a
+ * failure that the real construction does not have - the abstraction error
+ * that the I4 continuation had to correct in the Tamarin model.
+ *
+ * WHAT IS NOT CLAIMED: lattice hardness, unbounded epoch counts (two epochs
+ * are modelled), or anything about how skPq was established (that is I3).
+ *
+ * RESULT: not attacker(payload[]) is true - the epoch-1 message key is not
+ * derivable from the epoch-2 state.
+ *************************************************************)
+
+free c: channel.
+
+fun h(bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+free payload: bitstring [private].
+free l_start: bitstring.
+free l_rk: bitstring.
+free l_auth: bitstring.
+free l_sendA: bitstring.
+free l_sendB: bitstring.
+free l_mk: bitstring.
+
+query attacker(payload).
+
+process
+  !(
+    new skPq: bitstring;
+    new ss1: bitstring;
+    let root0 = h((skPq, l_start)) in
+    let root1 = h((ss1, root0, l_rk)) in
+    let cks1 = h((root1, l_sendB)) in
+    let mk1 = h((cks1, l_mk)) in
+    (* B sends in epoch 1 and the adversary sees the ciphertext. *)
+    out(c, senc(payload, mk1));
+    (* advance(2, ss2, adoptSend = true) *)
+    new ss2: bitstring;
+    let root2 = h((ss2, root1, l_rk)) in
+    let auth2 = h((root2, l_auth)) in
+    let cks2 = h((root2, l_sendB)) in
+    let ckr1 = h((root1, l_sendA)) in
+    (* The persisted epoch-2 state, including the retained epoch-1 recv chain. *)
+    out(c, (root2, auth2, cks2, ckr1))
+  )

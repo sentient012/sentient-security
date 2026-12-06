@@ -1,0 +1,114 @@
+(*************************************************************
+ * Category I4 - M2 / ProVerif - ONE-HALF COMPROMISE OF THE HYBRID KEY
+ * Composition evidence for I4-COMP-01
+ *
+ * THREE INDEPENDENT GAUGES, each with its own payload so the queries cannot
+ * influence one another:
+ *
+ *   (A) classical half compromised  -> hybrid key must SURVIVE
+ *   (B) post-quantum half compromised -> hybrid key must SURVIVE
+ *   (C) both halves compromised     -> hybrid key must LEAK  (control)
+ *
+ * Why this matters. mk = h((ec_mk, pq_mk, l_hyb)) needs BOTH contributions.
+ * The interesting claim about the composition is not just that the whole key
+ * is secret, but that compromising EITHER half alone does not hand over a
+ * message key the victim produces in that epoch. (C) is what makes (A) and
+ * (B) mean anything: without it they could be true because the model cannot
+ * construct the key at all.
+ *
+ * This is a SECRECY statement about a one-half compromise. It is NOT a
+ * post-compromise recovery claim - that is pv-m2-hyb-pcs.pv - and the two
+ * must not be conflated.
+ *
+ * EXPECTED: (A) true, (B) true, (C) false.
+ *************************************************************)
+
+type G.
+type exponent.
+
+const g: G [data].
+fun exp(G, exponent): G.
+equation forall x: exponent, y: exponent; exp(exp(g, x), y) = exp(exp(g, y), x).
+
+free c: channel.
+
+fun h(bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+free payloadA: bitstring [private].
+free payloadB: bitstring [private].
+free payloadC: bitstring [private].
+free l_start: bitstring.
+free l_rk: bitstring.
+free l_ck: bitstring.
+free l_auth: bitstring.
+free l_sendA: bitstring.
+free l_sendB: bitstring.
+free l_mk: bitstring.
+free l_hyb: bitstring.
+
+query attacker(payloadA).
+query attacker(payloadB).
+query attacker(payloadC).
+
+process
+  (* (A) Classical half disclosed only; the post-quantum chain is intact. *)
+  !(
+    new skEc: bitstring;
+    new skPq: bitstring;
+    new a: exponent;
+    new b: exponent;
+    new ss1: bitstring;
+    let dh1 = exp(exp(g, b), a) in
+    let ec_rk1 = h((skEc, dh1, l_rk)) in
+    let ec_cks1 = h((skEc, dh1, l_ck)) in
+    let ec_mk1 = h((ec_cks1, l_mk)) in
+    let pq_root0 = h((skPq, l_start)) in
+    let pq_root1 = h((ss1, pq_root0, l_rk)) in
+    let pq_cks1 = h((pq_root1, l_sendB)) in
+    let pq_mk1 = h((pq_cks1, l_mk)) in
+    let mk1 = h((ec_mk1, pq_mk1, l_hyb)) in
+    out(c, (ec_rk1, ec_cks1, a));
+    out(c, senc(payloadA, mk1))
+  )
+  |
+  (* (B) Post-quantum half disclosed only; the classical chain is intact. *)
+  !(
+    new skEc: bitstring;
+    new skPq: bitstring;
+    new a: exponent;
+    new b: exponent;
+    new ss1: bitstring;
+    let dh1 = exp(exp(g, b), a) in
+    let ec_rk1 = h((skEc, dh1, l_rk)) in
+    let ec_cks1 = h((skEc, dh1, l_ck)) in
+    let ec_mk1 = h((ec_cks1, l_mk)) in
+    let pq_root0 = h((skPq, l_start)) in
+    let pq_root1 = h((ss1, pq_root0, l_rk)) in
+    let pq_cks1 = h((pq_root1, l_sendB)) in
+    let pq_mk1 = h((pq_cks1, l_mk)) in
+    let mk1 = h((ec_mk1, pq_mk1, l_hyb)) in
+    out(c, (pq_root1, pq_cks1));
+    out(c, senc(payloadB, mk1))
+  )
+  |
+  (* (C) CONTROL: both halves disclosed, so the hybrid key leaks. *)
+  !(
+    new skEc: bitstring;
+    new skPq: bitstring;
+    new a: exponent;
+    new b: exponent;
+    new ss1: bitstring;
+    let dh1 = exp(exp(g, b), a) in
+    let ec_rk1 = h((skEc, dh1, l_rk)) in
+    let ec_cks1 = h((skEc, dh1, l_ck)) in
+    let ec_mk1 = h((ec_cks1, l_mk)) in
+    let pq_root0 = h((skPq, l_start)) in
+    let pq_root1 = h((ss1, pq_root0, l_rk)) in
+    let pq_cks1 = h((pq_root1, l_sendB)) in
+    let pq_mk1 = h((pq_cks1, l_mk)) in
+    let mk1 = h((ec_mk1, pq_mk1, l_hyb)) in
+    out(c, (ec_rk1, ec_cks1, a, pq_root1, pq_cks1));
+    out(c, senc(payloadC, mk1))
+  )
