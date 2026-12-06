@@ -3,14 +3,14 @@
 
 Rules: a lemma counts only from its verbatim tamarin summary line. TIMEOUT / missing line = INCONCLUSIVE.
 A mutant is refused unless its find-text occurs exactly once and the output differs from the baseline.
-Usage: run-stateful.py <outdir> [timeout_s]
+Usage: run-stateful.py <outdir> [timeout_s] [spec.json]   (default spec: mutants.json)
 """
 import hashlib, json, pathlib, re, subprocess, sys, time
 
 HERE = pathlib.Path(__file__).resolve().parent
 OUT = pathlib.Path(sys.argv[1]).resolve(); OUT.mkdir(parents=True, exist_ok=True)
 TO = int(sys.argv[2]) if len(sys.argv) > 2 else 90
-spec = json.loads((HERE / "mutants.json").read_text())
+spec = json.loads((HERE / (sys.argv[3] if len(sys.argv) > 3 else "mutants.json")).read_text())   # optional spec file (amendment 2)
 base_text = (HERE / spec["baseline"]).read_text()
 LEMMAS = re.findall(r"^lemma (\w+)", base_text, re.M)
 

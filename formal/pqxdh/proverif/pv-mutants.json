@@ -293,6 +293,40 @@
      "    let pqspkId = kid(pqspkB) in\n"
     ]
    ]
+  },
+  {
+   "id": "pvM9b-no-initiator-signature-authcore",
+   "base": "focused/generated/authcore-tf-spk-nore.pv",
+   "target": "P3-t-Spk",
+   "purpose": "negative",
+   "removes": "respond(): verifyHybrid(INIT_CONTEXT, unsigned, signature, m.initiator).both - both branches (authcore has no DH1, so nothing masks it)",
+   "edits": [
+    [
+     "  if hverify(CTX_INIT, body, sig, edA, mlA) then                          (* initiator_signature *)\n",
+     ""
+    ],
+    [
+     "  if hverify(CTX_INIT, body, sig, edA, mlA) then\n",
+     ""
+    ]
+   ]
+  },
+  {
+   "id": "pvM9c-no-initiator-signature-authcore-first",
+   "base": "focused/generated/authcore-tf-first-fn-nore.pv",
+   "target": "P3-t-First",
+   "purpose": "negative",
+   "removes": "respond(): verifyHybrid(INIT_CONTEXT, ...) - both branches",
+   "edits": [
+    [
+     "  if hverify(CTX_INIT, body, sig, edA, mlA) then                          (* initiator_signature *)\n",
+     ""
+    ],
+    [
+     "  if hverify(CTX_INIT, body, sig, edA, mlA) then\n",
+     ""
+    ]
+   ]
   }
  ]
 }

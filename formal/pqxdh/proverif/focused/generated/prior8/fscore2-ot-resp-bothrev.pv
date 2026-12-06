@@ -1,0 +1,149 @@
+(* =============================================================================
+   Sentient PQXDH — FORWARD-SECRECY CORE 2 (composed with P6), one-time path, initiator side
+   (Category I3, amendment 2, Claude Code, 2026-12-06). Expanded by gen-fscore.py (fscore2-* scenarios).
+
+   Same property and phases as fscore.template.pv (P8-ot-init). Difference: prekey SIGNATURES are replaced by the
+   guarantee P6 already proved (authcore: P6-spk, P6-opk1, P6-pqopk; base, classical-only and PQ-only break):
+     an initiator that resolved (B,DB) to B's GENUINE identity accepts a prekey for (B,DB) only if device DB of B
+     published it, or (B,DB)'s long-term keys were compromised.
+   The initiator's genuine branch therefore either takes ANY of B's published prekeys (independently per kind, the
+   attacker choosing which — the mix-and-match P6-opk refutation showed this freedom is real), or, only after
+   CompromiseLT(B,DB), attacker-chosen prekeys. The dishonest branch (identity resolution failed) takes attacker-chosen
+   identity and prekeys, as before.
+
+   Composition soundness: P6 depends only on which CTX_PK signatures the attacker can obtain; they come only from a
+   device's publication or from its compromised keys, which DH-related knowledge cannot change, so P6 holds in this
+   model's attacker too. The initiator's CTX_INIT signature is dropped: a signature under a secret key yields nothing
+   to an attacker with no verifier to query, and nothing in this model verifies one.
+   ============================================================================= *)
+
+free c: channel.
+
+type user.
+type device.
+type exponent.
+type G.
+type S.
+type ksk.
+type kpk.
+type key.
+
+const PROTO: bitstring.
+const GENUINE: bitstring.
+const GENUINE_COMPROMISED: bitstring.
+
+fun pub(exponent): G.
+fun dh(G, exponent): S.
+equation forall x: exponent, y: exponent; dh(pub(x), y) = dh(pub(y), x).
+fun xid(G): bitstring [data].
+fun kid(kpk): bitstring [data].
+
+fun kempk(ksk): kpk.
+fun kemct(kpk, bitstring): bitstring.
+reduc forall k: ksk, s: bitstring; kemdec(k, kemct(kempk(k), s)) = s.
+
+fun kdf4(S, S, S, S, bitstring): bitstring.
+fun skEcOf(bitstring): key.
+fun skPqOf(bitstring): key.
+fun kfirst(key, key): key.
+fun aenc(key, bitstring, bitstring): bitstring.
+reduc forall k: key, ad: bitstring, m: bitstring; adec(k, ad, aenc(k, ad, m)) = m.
+
+fun ikOf(user, device): exponent [private].
+
+table spkT(user, device, G).
+table opkT(user, device, G).
+table pqopkT(user, device, kpk).
+table compromisedT(user, device).
+(* responder side (flag resp): what honest initiators sent, and each device's private prekey store *)
+table sentT(user, device, user, device, G, G, G, kpk, bitstring).
+table opkSecT(user, device, exponent).
+table pqopkSecT(user, device, ksk).
+
+event Dishonest(user, device).
+event CompromiseLT(user, device).
+event InitKey(user, device, key, key).
+event RespKey(user, device, key, key).
+
+query b: user, db: device, e: key, p: key;
+  (*@Q W-K expect=false *)
+  event(InitKey(b, db, e, p)) ==> event(Dishonest(b, db)) || event(CompromiseLT(b, db));
+  (*@Q P8-ot-init-ec expect=true *)
+  event(InitKey(b, db, e, p)) && attacker(e) phase 1 ==> event(Dishonest(b, db)) || event(CompromiseLT(b, db));
+  (*@Q P8-ot-init-pq expect=true *)
+  event(InitKey(b, db, e, p)) && attacker(p) phase 1 ==> event(Dishonest(b, db)) || event(CompromiseLT(b, db));
+(* P8-ot-resp: B's keys from an acceptance of honest, phase-0-uncompromised A survive the phase-1 reveal *)
+  (*@Q W-RK expect=false *)
+  event(RespKey(b, db, e, p)) ==> event(Dishonest(b, db)) || event(CompromiseLT(b, db));
+  (*@Q P8-ot-resp-ec expect=true *)
+  event(RespKey(b, db, e, p)) && attacker(e) phase 1 ==> event(Dishonest(b, db)) || event(CompromiseLT(b, db));
+  (*@Q P8-ot-resp-pq expect=true *)
+  event(RespKey(b, db, e, p)) && attacker(p) phase 1 ==> event(Dishonest(b, db)) || event(CompromiseLT(b, db));
+  (*@Q SENTINEL expect=true *)
+  event(Dishonest(b, db)) ==> event(Dishonest(b, db)).
+
+let Core(A: user, DA: device, B: user, DB: device, ikB: G, spkB: G, opkB: G, pqopkB: kpk,
+         ek: exponent, ss: bitstring, m1: bitstring) =
+  let ikA = ikOf(A, DA) in
+  let k = kdf4(dh(spkB, ikA), dh(ikB, ek), dh(spkB, ek), dh(opkB, ek), ss) in
+  let skEc = skEcOf(k) in
+  let skPq = skPqOf(k) in
+  let ct = kemct(pqopkB, ss) in
+  let ad = (PROTO, (A, DA, pub(ikA)), (B, DB, ikB)) in
+  let first = aenc(kfirst(skEc, skPq), ad, m1) in
+  event InitKey(B, DB, skEc, skPq);
+  insert sentT(A, DA, B, DB, pub(ek), spkB, opkB, pqopkB, ct);
+  out(c, ((PROTO, (A, DA, pub(ikA)), (B, DB, ikB), pub(ek), xid(spkB), xid(opkB), kid(pqopkB), ct, first)))
+  .
+
+let Initiator(A: user, DA: device) =
+  new ek: exponent; new ss: bitstring; new m1: bitstring;
+  in(c, (B: user, DB: device, mode: bitstring));
+  if mode = GENUINE then
+    (* genuine identity, prekeys as P6 guarantees: published by (B,DB), any combination *)
+    get spkT(=B, =DB, spkB) in get opkT(=B, =DB, opkB) in get pqopkT(=B, =DB, pqopkB) in
+    Core(A, DA, B, DB, pub(ikOf(B, DB)), spkB, opkB, pqopkB, ek, ss, m1)
+  else if mode = GENUINE_COMPROMISED then
+    (* genuine identity, (B,DB) compromised: the attacker can sign any prekey *)
+    get compromisedT(=B, =DB) in
+    in(c, (spkB: G, opkB: G, pqopkB: kpk));
+    Core(A, DA, B, DB, pub(ikOf(B, DB)), spkB, opkB, pqopkB, ek, ss, m1)
+  else
+    ( in(c, (ikB: G, spkB: G, opkB: G, pqopkB: kpk)); event Dishonest(B, DB);
+      Core(A, DA, B, DB, ikB, spkB, opkB, pqopkB, ek, ss, m1) )
+  .
+
+let Device(U: user, D: device) =
+  new spk: exponent;
+  insert spkT(U, D, pub(spk));
+  out(c, pub(spk));
+  ( ( ! new opk: exponent; new pqopk: ksk;
+        insert opkT(U, D, pub(opk)); insert pqopkT(U, D, kempk(pqopk));
+        insert opkSecT(U, D, opk); insert pqopkSecT(U, D, pqopk);
+        out(c, (pub(opk), kempk(pqopk)))
+        ; phase 1; out(c, (opk, pqopk))
+    )
+  | ( phase 1; out(c, spk) )
+  (* respond() for a message an honest initiator sent (P3-t: an accepted message of an honest, uncompromised A is
+     exactly what A signed; messages of dishonest/compromised initiators are excluded by the property and a responder
+     outputs nothing, so they add no attacker knowledge). The OPK and PQOPK secrets are looked up independently, as
+     the code looks them up by id in its store. Phase 0 only (a key derived in phase 1 is not "initial" FS). *)
+  | ( ! get sentT(A, DA, =U, =D, ekA, =pub(spk), opkPub, pqPub, ct) in
+        get opkSecT(=U, =D, opk) suchthat pub(opk) = opkPub in
+        get pqopkSecT(=U, =D, pqk) suchthat kempk(pqk) = pqPub in
+        let k = kdf4(dh(pub(ikOf(A, DA)), spk), dh(ekA, ikOf(U, D)), dh(ekA, spk), dh(ekA, opk), kemdec(pqk, ct)) in
+        event RespKey(A, DA, skEcOf(k), skPqOf(k)) )
+  ).
+
+let CompromiseDevice =
+  ! in(c, (U: user, D: device));
+  event CompromiseLT(U, D);
+  insert compromisedT(U, D);
+  out(c, ikOf(U, D)).
+
+let LateReveal =
+  phase 1; ! in(c, (U: user, D: device)); out(c, ikOf(U, D)).
+
+process
+  ( ! in(c, (U: user, D: device)); ( ( ! Device(U, D) ) | ( ! Initiator(U, D) ) ) )
+  | CompromiseDevice | LateReveal

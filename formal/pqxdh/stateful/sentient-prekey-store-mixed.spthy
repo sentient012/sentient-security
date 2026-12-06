@@ -1,0 +1,83 @@
+theory SentientPrekeyStoreMixed
+begin
+
+/*
+  Category I3, amendment 2 (Claude Code, 2026-12-06) — stateful model of INDEPENDENT one-time-key consumption.
+
+  Extends (does not replace) sentient-prekey-store.spthy, which is unchanged and keeps its verified results.
+  Production respond() (src/experimental/pqxdh.ts ~455-470) looks the one-time keys up INDEPENDENTLY by id:
+      if (m.opkId)  { k = store.opks[m.opkId];  ...; delete store.opks[m.opkId]; }
+      if (m.pqpkKind === "mlkem768-one-time") { k = store.pqopks[m.pqpkId]; ...; delete store.pqopks[m.pqpkId]; }
+      else { signed PQSPK, not deleted }
+  so four one-time-relevant message shapes are accepted (last-resort = no OPK + signed PQSPK is modelled in the
+  original theory):
+      OT   : OPK + PQOPK, ANY pairing of B's keys (they are signed independently; see the P6-opk-pair refutation)
+      MX1  : OPK + signed PQSPK
+      MX2  : no OPK + PQOPK
+  The OPK and the PQOPK are separate linear facts; each acceptance consumes exactly the one-time facts it uses.
+  The digest d is of the whole unsigned message <spk, opkPart, pqKind, pqKey, body>, as production's
+  `${spkId}|sha256(canonical(unsigned))`. Cryptography is abstracted exactly as in the original theory.
+  Same stated limits: respond() atomic on the store; no concurrent respond() over one snapshot.
+*/
+
+builtins: hashing
+
+rule NewSpk:
+  [ Fr(~spk) ] --[ SpkCurrent(~spk) ]-> [ Spk(~spk), Out(~spk) ]
+
+rule NewPqspk:              /* the signed ML-KEM prekey: reused, never deleted on acceptance */
+  [ Fr(~pq) ] --[ PqspkPublished(~pq) ]-> [ !Pqspk(~pq), Out(~pq) ]
+
+rule NewOpk:
+  [ Fr(~opk) ] --[ OpkPublished(~opk) ]-> [ Opk(~opk), Out(~opk) ]
+
+rule NewPqopk:              /* independent of any OPK */
+  [ Fr(~q) ] --[ PqopkPublished(~q) ]-> [ Pqopk(~q), Out(~q) ]
+
+rule AcceptOT:
+  let d = h(<spk, opk, 'one-time', q, body>) in
+  [ Spk(spk), Opk(opk), Pqopk(q), In(<spk, opk, 'one-time', q, body>) ]
+  --[ AcceptOne(d), AcceptOT(d), OpkUsed(opk), PqopkUsed(q) ]->
+  [ Spk(spk) ]
+
+rule AcceptMX1:
+  let d = h(<spk, opk, 'signed', pq, body>) in
+  [ Spk(spk), Opk(opk), !Pqspk(pq), In(<spk, opk, 'signed', pq, body>) ]
+  --[ AcceptOne(d), AcceptMX1(d), OpkUsed(opk) ]->
+  [ Spk(spk) ]
+
+rule AcceptMX2:
+  let d = h(<spk, 'no-opk', 'one-time', q, body>) in
+  [ Spk(spk), Pqopk(q), In(<spk, 'no-opk', 'one-time', q, body>) ]
+  --[ AcceptOne(d), AcceptMX2(d), PqopkUsed(q) ]->
+  [ Spk(spk) ]
+
+/* ============================ non-vacuity ============================ */
+
+lemma exec_accept_ot:
+  exists-trace "Ex d #i. AcceptOT(d) @ i"
+
+lemma exec_accept_mx1:
+  exists-trace "Ex d #i. AcceptMX1(d) @ i"
+
+lemma exec_accept_mx2:
+  exists-trace "Ex d #i. AcceptMX2(d) @ i"
+
+/* an OT acceptance with an OPK and a PQOPK published by different rules instances, followed by a second acceptance
+   using another key of each kind: independent consumption is reachable */
+lemma exec_two_ot_accepts:
+  exists-trace "Ex d1 d2 #i #j. AcceptOT(d1) @ i & AcceptOT(d2) @ j & not (d1 = d2)"
+
+/* ============================ properties ============================ */
+
+lemma opk_single_use:
+  "All opk #i #j. OpkUsed(opk) @ i & OpkUsed(opk) @ j ==> #i = #j"
+
+lemma pqopk_single_use:
+  "All q #i #j. PqopkUsed(q) @ i & PqopkUsed(q) @ j ==> #i = #j"
+
+/* every initial message that uses at least one one-time key is accepted at most once, whichever shape it has */
+lemma one_time_accept_unique:
+  "All d #i #j. AcceptOne(d) @ i & AcceptOne(d) @ j ==> #i = #j"
+
+end

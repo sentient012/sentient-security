@@ -1,0 +1,148 @@
+(* =============================================================================
+   Sentient PQXDH — FORWARD-SECRECY CORE model, one-time-prekey path, initiator side
+   (Category I3, amendment 2, Claude Code, 2026-12-06). Expanded by gen-fscore.py.
+
+   Property P8-ot-init: if A's device completes initiate() on the one-time branch with (B,DB), and (B,DB) is neither
+   dishonest (identity resolution failed) nor compromised during phase 0, then skEc / skPq stay secret after, in
+   phase 1, EVERY device's identity keys and EVERY retained signed prekey (SPK, PQSPK) are revealed. One-time
+   prekeys are deleted on use (production `delete store.opks[id]` / `store.pqopks[id]`) and never revealed.
+
+   Kept from the whole-protocol model: X25519 as the one-level DH equation dh(pub(x),y)=dh(pub(y),x); ML-KEM as
+   kemct/kemdec; HKDF as a free function of DH1..DH4 and ss in production order; prekey signatures under the pinned
+   responder identity on all three prekeys; identity pinning with adversarial resolution (Dishonest); long-term
+   compromise of any device during phase 0 (A's own compromise is allowed by the property); fresh ek per session.
+
+   Reductions (each sound for THIS initiator-side secrecy query):
+   (a) No responder: respond() never outputs, so the attacker's knowledge and the InitKey events are unchanged.
+   (b) One ideal signature instead of the hybrid pair: with no cryptanalytic break in this model both halves'
+       secrets are only ever revealed together (CompromiseLT, phase-1 reveal), so "both halves verify" holds exactly
+       when the single signature verifies. Not used for any family-break scenario.
+   (c) The signed initial-message body carries the fields that give the attacker knowledge (identities, peer, ek,
+       prekey ids, ct, first); the identity-binding / capability signatures are public statements about public keys
+       and are given to the attacker by the signing oracle (any context except the prekey context).
+   (d) Variant `ss_public` additionally hands the ML-KEM shared secret to the attacker: the result then rests on
+       DH4 alone (classical FS); it implies P8-ot. Variant `opk_revealed` reveals the OPK secrets in phase 1: the
+       result then rests on the ML-KEM half alone (PQ FS). Variant `both_revealed` reveals OPK and PQOPK: CONTROL,
+       expected false.
+   ============================================================================= *)
+
+(* ProVerif setting (amendment 2): redundant-clause elimination off. It is an optimisation only (fewer clauses kept);
+   disabling it changes neither soundness nor the attacker model. Measured: authcore-tf-spk saturates in seconds with it
+   off and crawls at ~1 rule/s with it on. *)
+set redundancyElim = no.
+free c: channel.
+
+type user.
+type device.
+type exponent.
+type G.
+type S.
+type sk.
+type pk.
+type ksk.
+type kpk.
+type key.
+
+const PROTO: bitstring.
+const CTX_PK: bitstring.
+const CTX_INIT: bitstring.
+const K_SPK: bitstring.
+const K_OPK: bitstring.
+const K_PQOPK: bitstring.
+
+fun pub(exponent): G.
+fun dh(G, exponent): S.
+equation forall x: exponent, y: exponent; dh(pub(x), y) = dh(pub(y), x).
+fun xid(G): bitstring [data].
+fun kid(kpk): bitstring [data].
+
+fun spk_of(sk): pk.
+fun sign(bitstring, sk): bitstring.
+reduc forall m: bitstring, k: sk; ver(sign(m, k), m, spk_of(k)) = true.
+
+fun kempk(ksk): kpk.
+fun kemct(kpk, bitstring): bitstring.
+reduc forall k: ksk, s: bitstring; kemdec(k, kemct(kempk(k), s)) = s.
+
+fun kdf4(S, S, S, S, bitstring): bitstring.
+fun skEcOf(bitstring): key.
+fun skPqOf(bitstring): key.
+fun kfirst(key, key): key.
+fun aenc(key, bitstring, bitstring): bitstring.
+reduc forall k: key, ad: bitstring, m: bitstring; adec(k, ad, aenc(k, ad, m)) = m.
+
+fun ikOf(user, device): exponent [private].
+fun sigOf(user, device): sk [private].
+
+event Dishonest(user, device).
+event CompromiseLT(user, device).
+event InitKey(user, device, key, key).
+
+query b: user, db: device, e: key, p: key;
+  (*@Q W-K expect=false *)
+  event(InitKey(b, db, e, p)) ==> event(Dishonest(b, db)) || event(CompromiseLT(b, db));
+  (*@Q P8-ot-init-ec expect=true *)
+  event(InitKey(b, db, e, p)) && attacker(e) phase 1 ==> event(Dishonest(b, db)) || event(CompromiseLT(b, db));
+  (*@Q P8-ot-init-pq expect=true *)
+  event(InitKey(b, db, e, p)) && attacker(p) phase 1 ==> event(Dishonest(b, db)) || event(CompromiseLT(b, db));
+  (*@Q SENTINEL expect=true *)
+  event(Dishonest(b, db)) ==> event(Dishonest(b, db)).
+
+let InitCore(A: user, DA: device, B: user, DB: device, ikB: G, vkB: pk, ek: exponent, ss: bitstring, m1: bitstring) =
+  in(c, (spkB: G, spkSig: bitstring, opkB: G, opkSig: bitstring, pqopkB: kpk, pqopkSig: bitstring));
+  new ss: bitstring;               (* drawn after the bundle input, as in initiate(); removes the drawn-before-input slack *)
+  let spkId = xid(spkB) in
+  let opkId = xid(opkB) in
+  let pqopkId = kid(pqopkB) in
+  if ver(spkSig, (CTX_PK, (PROTO, K_SPK, spkId, spkB, B, DB)), vkB) then
+  if ver(opkSig, (CTX_PK, (PROTO, K_OPK, opkId, opkB, B, DB)), vkB) then
+  if ver(pqopkSig, (CTX_PK, (PROTO, K_PQOPK, pqopkId, pqopkB, B, DB)), vkB) then
+  let ikA = ikOf(A, DA) in
+  let k = kdf4(dh(spkB, ikA), dh(ikB, ek), dh(spkB, ek), dh(opkB, ek), ss) in
+  let skEc = skEcOf(k) in
+  let skPq = skPqOf(k) in
+  let ct = kemct(pqopkB, ss) in
+  let ad = (PROTO, (A, DA, pub(ikA), spk_of(sigOf(A, DA))), (B, DB, ikB, vkB)) in
+  let first = aenc(kfirst(skEc, skPq), ad, m1) in
+  let body = (PROTO, (A, DA, pub(ikA), spk_of(sigOf(A, DA))), (B, DB, ikB), pub(ek), spkId, opkId, pqopkId, ct, first) in
+  event InitKey(B, DB, skEc, skPq);
+  out(c, (body, sign((CTX_INIT, body), sigOf(A, DA))))
+  .
+
+(* ek, ss, m1 are drawn before any input (indexed by session only). ss is the ML-KEM shared secret the initiator
+   encapsulates; drawing it before the input is the over-approximation already used by base-ot-sec. *)
+let Initiator(A: user, DA: device) =
+  new ek: exponent; new ss: bitstring; new m1: bitstring;
+  in(c, (B: user, DB: device, genuine: bool));
+  if genuine then
+    InitCore(A, DA, B, DB, pub(ikOf(B, DB)), spk_of(sigOf(B, DB)), ek, ss, m1)
+  else
+    ( in(c, (ikB: G, vkB: pk)); event Dishonest(B, DB); InitCore(A, DA, B, DB, ikB, vkB, ek, ss, m1) ).
+
+let Device(U: user, D: device) =
+  new spk: exponent;
+  out(c, (pub(spk), sign((CTX_PK, (PROTO, K_SPK, xid(pub(spk)), pub(spk), U, D)), sigOf(U, D))));
+  ( ( ! new opk: exponent; new pqopk: ksk;
+        out(c, (pub(opk), sign((CTX_PK, (PROTO, K_OPK, xid(pub(opk)), pub(opk), U, D)), sigOf(U, D)),
+                kempk(pqopk), sign((CTX_PK, (PROTO, K_PQOPK, kid(kempk(pqopk)), kempk(pqopk), U, D)), sigOf(U, D))))
+        ; phase 1; out(c, opk)
+    )
+  | ( phase 1; out(c, spk) ) ).                    (* retained signed prekey revealed after the fact *)
+
+(* signing oracle: every non-prekey statement (initial messages of OTHER protocol runs, identity binding,
+   capabilities, any other context) — an over-approximation of all other uses of the signing key *)
+let SignOracle =
+  ! in(c, (U: user, D: device, ctx: bitstring, m: bitstring));
+  if ctx <> CTX_PK then out(c, sign((ctx, m), sigOf(U, D))).
+
+let CompromiseDevice =
+  ! in(c, (U: user, D: device));
+  event CompromiseLT(U, D);
+  out(c, (ikOf(U, D), sigOf(U, D))).
+
+let LateReveal =
+  phase 1; ! in(c, (U: user, D: device)); out(c, (ikOf(U, D), sigOf(U, D))).
+
+process
+  ( ! in(c, (U: user, D: device)); ( ( ! Device(U, D) ) | ( ! Initiator(U, D) ) ) )
+  | SignOracle | CompromiseDevice | LateReveal

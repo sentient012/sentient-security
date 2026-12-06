@@ -13,6 +13,9 @@ Evidence: `D:\Sentient\audit-reports\evidence-0.13.0-category-i3-claude-completi
 | `proverif/run-pv.py`, `collect-evidence.py` | — | runner / classifier; verdicts are re-derived from sealed logs, by model hash |
 | `proverif/mutate-pv.py`, `pv-mutants.json` | — | sensitivity mutants (exact-once application, hash-checked) |
 | `stateful/sentient-prekey-store.spthy`, `run-stateful.py`, `mutants.json` | Tamarin 1.12.0 | OPK consumption, last-resort replay cache, SPK prune |
+| `proverif/focused/authcore.template.pv` → `gen-authcore.py` | ProVerif 2.05 | **amendment 2**: authentication core (no DH/KDF, signing oracle) — P4-id-inj, P4-id-o, P3-id, P3-t by fields, P6 |
+| `proverif/focused/fscore2.template.pv`, `fscore.template.pv` → `gen-fscore.py` | ProVerif 2.05 | **amendment 2**: forward-secrecy cores — P8-ot (initiator and responder) |
+| `proverif/focused/generated/prior*/`, `proverif/generated/prior-a2/` | — | exact copies of models that ran before a template edit (looked up by sha256) |
 | `../../test/pqxdh-proverif-correspondence.test.mjs` | node | executable binding of model terms to the shipped code |
 | `*.spthy` at this level, `reach.spthy`, `scenario/`, `diagnostics/*.spthy`, `mutations/` | Tamarin | **historical**; whole-protocol Tamarin searches never terminated; no I3 result depends on them |
 
@@ -39,8 +42,23 @@ evidence `audit-reports/evidence-0.13.0-category-i3-claude-completion-amendment-
 REFUTED: original P5 (over-stated; corrected), P8-lr (no initial FS on the last-resort path — design limitation),
 both-break controls.
 
-INCONCLUSIVE: one-time-prekey branch whole-group runs and injective forms (P4-id-inj: `ot-light-P4-id-inj` TIMEOUT
-10800 s; P7-id-inj); P3 full, P3-t, P5 unconditional, P6, P8-ot.
+PROVED — amendment 2 (2026-12-06), focused models, evidence `audit-reports/evidence-0.13.0-category-i3-claude-completion-amendment-2/`
+(89 runs; restrictions and soundness in Deliverable 1 §9):
+* **P4-id-inj** (OT injective authentication / replay resistance): `authcore-p4inj2`, 5.7 s; pvM7c (OPK not deleted) detected.
+* **P6** per key — SPK, PQSPK, OPK, PQOPK: `authcore-p6`, `authcore-p6b`, `*-authcore-p6s-nore`; holds under classical-only
+  and PQ-only signature break; both-break refuted (control). The *pair* form of P6-opk was REFUTED (over-stated).
+* **P3-t** (transcript agreement, initiator honest): composition of seven proved field agreements `authcore-tf-*`
+  (base, classical-only, PQ-only break). The direct whole-transcript query remains INCONCLUSIVE.
+* **P8-ot** initial forward secrecy on the one-time path, initiator and responder side: `fscore2-ot[-resp]` (composed
+  with P6 / P3-t); also with ML-KEM secret public (DH4 alone) and with OPK revealed (ML-KEM alone); OPK+PQOPK revealed
+  refuted (control). Cross-check `fscore-ot-nd` (real signatures, no dishonest identities): PROVED, 1446 s.
+
+* Mixed one-time shapes (OPK+PQSPK, PQOPK alone, OT any pairing): Tamarin `stateful/sentient-prekey-store-mixed.spthy`
+  (per-key single use, one-time acceptance uniqueness; 3 mutants detected); `mx-authcore-*` (P3-id, P3-t fields);
+  `fscore2-mx1/-mx2` (initiator-side initial FS).
+
+INCONCLUSIVE: P7-id-inj (not re-run; follows from P4-id-inj + P7-id by the stated composition only); P3 full; P5
+unconditional; direct whole-transcript P3-t; whole-protocol forms of P4/P6/P8-ot.
 
 ## Tractability lessons (do not repeat)
 
@@ -49,3 +67,10 @@ INCONCLUSIVE: one-time-prekey branch whole-group runs and injective forms (P4-id
    only secret in a hybrid-break scenario (`ss_after_input`).
 3. One query group per run family; witnesses in every group.
 4. Never put 10-argument events (derived-key terms) in a correspondence conclusion: use light companion events.
+5. (amendment 2) Track only the events a query needs — ProVerif attaches every queried event to every later clause;
+   one property family per run turned 30-min timeouts into seconds.
+6. (amendment 2) An injective query plus witnesses over the SAME events can stall in witness-trace reconstruction:
+   put the injective query first and witness with non-injective companion events.
+7. (amendment 2) If saturation crawls at ~1 rule/s with a small queue, try `set redundancyElim = no.` (optimisation only).
+8. (amendment 2) Compose: replace a mechanism already proved (prekey signatures → P6; message source → P3-t) by its
+   guarantee in the next model, and say so.

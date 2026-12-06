@@ -26,6 +26,12 @@
        expected false.
    ============================================================================= *)
 
+(*#IF nore*)
+(* ProVerif setting (amendment 2): redundant-clause elimination off. It is an optimisation only (fewer clauses kept);
+   disabling it changes neither soundness nor the attacker model. Measured: authcore-tf-spk saturates in seconds with it
+   off and crawls at ~1 rule/s with it on. *)
+set redundancyElim = no.
+(*#ENDIF*)
 free c: channel.
 
 type user.
@@ -118,7 +124,15 @@ let Initiator(A: user, DA: device) =
   if genuine then
     InitCore(A, DA, B, DB, pub(ikOf(B, DB)), spk_of(sigOf(B, DB)), ek, ss, m1)
   else
+(*#IFNOT no_dishonest*)
     ( in(c, (ikB: G, vkB: pk)); event Dishonest(B, DB); InitCore(A, DA, B, DB, ikB, vkB, ek, ss, m1) ).
+(*#ENDIF*)
+(*#IF no_dishonest*)
+    (* RESTRICTED (no_dishonest): identity resolution never yields adversary-chosen keys. Sessions with a dishonest
+       peer are excluded by P8 itself; here they are also removed as a source of attacker knowledge. The attacker
+       still controls any number of REGISTERED devices through CompromiseLT (genuine identity, every secret known). *)
+    0.
+(*#ENDIF*)
 
 let Device(U: user, D: device) =
   new spk: exponent;

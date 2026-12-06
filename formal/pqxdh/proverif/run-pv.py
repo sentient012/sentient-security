@@ -34,14 +34,30 @@ OVERRIDES = {
     "bb-authcore-p6": {"P6-spk": "false-expected-control", "P6-pqspk": "false-expected-control",
                        "P6-opk": "false-expected-control"},
     "bb-authcore-p3t": {"P3-t": "false-expected-control"},
+    "bb-authcore-p3t-fn": {"P3-t": "false-expected-control"},
+    "bb-authcore-tf-spk": {"P3-t-Spk": "false-expected-control"},
+    "bb-authcore-tf-first-fn": {"P3-t-First": "false-expected-control"},
+    "bb-authcore-p6": {"P6-spk": "false-expected-control", "P6-pqspk": "false-expected-control", "P6-opk": "false-expected-control"},
     "bb-authcore-p6b": {"P6-opk1": "false-expected-control", "P6-pqopk": "false-expected-control"},
     "fscore-ot-bothrev": {"P8-ot-init-ec": "false-expected-control", "P8-ot-init-pq": "false-expected-control"},
+    "fscore-ot-bothrev-nd": {"P8-ot-init-ec": "false-expected-control", "P8-ot-init-pq": "false-expected-control"},
+    "fscore2-ot-bothrev": {"P8-ot-init-ec": "false-expected-control", "P8-ot-init-pq": "false-expected-control"},
+    "fscore2-mx1-opkrev": {"P8-ot-init-ec": "false-expected-control", "P8-ot-init-pq": "false-expected-control"},
+    "fscore2-mx2-bothrev": {"P8-ot-init-ec": "false-expected-control", "P8-ot-init-pq": "false-expected-control"},
+    "fscore2-ot-resp-bothrev": {"P8-ot-init-ec": "false-expected-control", "P8-ot-init-pq": "false-expected-control",
+                                "P8-ot-resp-ec": "false-expected-control", "P8-ot-resp-pq": "false-expected-control"},
     "bb-authcore-p6s": {"P6-spk": "false-expected-control", "P6-pqspk": "false-expected-control"},
+    # -nore variants carry the same expectations as their base scenario
+
 }
 
 
 def now():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _ovr(name):
+    return OVERRIDES.get(name) or OVERRIDES.get(name[:-5] if name.endswith("-nore") else name, {})
 
 
 def classify(name, labels, rc, body, model_text=""):
@@ -59,7 +75,7 @@ def classify(name, labels, rc, body, model_text=""):
             res.append((m.group(1), m.group(2), prev.strip() == "A trace has been found."))
     status = "COMPLETED" if len(res) == len(labels) else "MISMATCH"
     for idx, (lab, exp) in enumerate(labels):
-        exp = OVERRIDES.get(name, {}).get(lab, exp)
+        exp = _ovr(name).get(lab, exp)
         if lab == "N3" and (re.search(r"(^|-)lr(-|$)", name) or (model_text and "  event OpkUsed(" not in model_text)):
             exp = "n/a-no-opk-on-last-resort-path"
         if idx >= len(res):

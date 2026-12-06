@@ -40,6 +40,12 @@
    about the signature; the whole-protocol P3-id additionally has DH1).
    ============================================================================= *)
 
+(*#IF nore*)
+(* ProVerif setting (amendment 2): redundant-clause elimination off. It is an optimisation only (fewer clauses kept);
+   disabling it changes neither soundness nor the attacker model. Measured: authcore-tf-spk saturates in seconds with it
+   off and crawls at ~1 rule/s with it on. *)
+set redundancyElim = no.
+(*#ENDIF*)
 free c: channel.
 
 type user.
@@ -66,6 +72,10 @@ const K_PQOPK: bitstring.
 const NO_OPK: bitstring.
 const OT: bitstring.
 const LR: bitstring.
+(*#IF mixed*)
+const MX1: bitstring.             (* OPK + signed ML-KEM prekey *)
+const MX2: bitstring.             (* PQOPK without an OPK *)
+(*#ENDIF*)
 
 fun pub(exponent): G.
 fun xid(G): bitstring [data].
@@ -329,7 +339,14 @@ let InitCore(A: user, DA: device, B: user, DB: device, ikB: G, edB: pkey, mlB: m
     if hverify(CTX_PK, (PROTO, K_OPK, opkId, opkB, B, DB), opkSig, edB, mlB) then     (* opk_signature *)
     if hverify(CTX_PK, (PROTO, K_PQOPK, pqopkId, pqopkB, B, DB), pqopkSig, edB, mlB) then (* pqopk_signature *)
     let ct = kemct(pqopkB, ss) in
+(*#IFNOT first_nonce*)
     let first = aenc(kf, ad, m1) in
+(*#ENDIF*)
+(*#IF first_nonce*)
+    (* first_nonce: the first ratchet ciphertext as an opaque fresh value handed to the attacker (m1 is). No process of
+       this model inspects `first` (the responder does not decrypt, see (a)), so only its identity matters. *)
+    let first = m1 in
+(*#ENDIF*)
     let body = (PROTO, (idA, bindA), (B, DB, ikB), pub(ek), spkId, opkId, pqopkId, K_PQOPK, ct, first) in
     event InitPk(OT, A, DA, B, DB, spkB);
     event InitOpk(A, DA, B, DB, opkB, pqopkB);
@@ -349,6 +366,52 @@ let InitCore(A: user, DA: device, B: user, DB: device, ikB: G, edB: pkey, mlB: m
 (*#ENDIF*)
     out(c, (body, hsign(CTX_INIT, body, edskOf(A, DA), mlskOf(A, DA))));
     out(c, (ek, ss, m1, kf)) )                                    (* over-approximation (b) *)
+(*#IF mixed*)
+  else if br = MX1 then
+  ( in(c, (=PROTO, spkB: G, spkSig: bitstring, opkB: G, opkSig: bitstring, pqspkB: kpk, pqspkSig: bitstring));
+    let spkId = xid(spkB) in
+    let opkId = xid(opkB) in
+    let pqspkId = kid(pqspkB) in
+    if hverify(CTX_PK, (PROTO, K_SPK, spkId, spkB, B, DB), spkSig, edB, mlB) then
+    if hverify(CTX_PK, (PROTO, K_PQSPK, pqspkId, pqspkB, B, DB), pqspkSig, edB, mlB) then
+    if hverify(CTX_PK, (PROTO, K_OPK, opkId, opkB, B, DB), opkSig, edB, mlB) then
+    let ct = kemct(pqspkB, ss) in
+    let first = m1 in
+    let body = (PROTO, (idA, bindA), (B, DB, ikB), pub(ek), spkId, opkId, pqspkId, K_PQSPK, ct, first) in
+    event InitId(MX1, A, DA, B, DB, pub(ek));
+(*#IF tfields*)
+    event InitFBind(MX1, A, DA, B, DB, pub(ek), (idA, bindA));
+    event InitFPeer(MX1, A, DA, B, DB, pub(ek), (B, DB, ikB));
+    event InitFSpk(MX1, A, DA, B, DB, pub(ek), spkId);
+    event InitFOpk(MX1, A, DA, B, DB, pub(ek), opkId);
+    event InitFPq(MX1, A, DA, B, DB, pub(ek), (pqspkId, K_PQSPK));
+    event InitFCt(MX1, A, DA, B, DB, pub(ek), ct);
+    event InitFFirst(MX1, A, DA, B, DB, pub(ek), first);
+(*#ENDIF*)
+    out(c, (body, hsign(CTX_INIT, body, edskOf(A, DA), mlskOf(A, DA))));
+    out(c, (ek, ss, m1, kf)) )
+  else if br = MX2 then
+  ( in(c, (=PROTO, spkB: G, spkSig: bitstring, pqopkB: kpk, pqopkSig: bitstring));
+    let spkId = xid(spkB) in
+    let pqopkId = kid(pqopkB) in
+    if hverify(CTX_PK, (PROTO, K_SPK, spkId, spkB, B, DB), spkSig, edB, mlB) then
+    if hverify(CTX_PK, (PROTO, K_PQOPK, pqopkId, pqopkB, B, DB), pqopkSig, edB, mlB) then
+    let ct = kemct(pqopkB, ss) in
+    let first = m1 in
+    let body = (PROTO, (idA, bindA), (B, DB, ikB), pub(ek), spkId, NO_OPK, pqopkId, K_PQOPK, ct, first) in
+    event InitId(MX2, A, DA, B, DB, pub(ek));
+(*#IF tfields*)
+    event InitFBind(MX2, A, DA, B, DB, pub(ek), (idA, bindA));
+    event InitFPeer(MX2, A, DA, B, DB, pub(ek), (B, DB, ikB));
+    event InitFSpk(MX2, A, DA, B, DB, pub(ek), spkId);
+    event InitFOpk(MX2, A, DA, B, DB, pub(ek), NO_OPK);
+    event InitFPq(MX2, A, DA, B, DB, pub(ek), (pqopkId, K_PQOPK));
+    event InitFCt(MX2, A, DA, B, DB, pub(ek), ct);
+    event InitFFirst(MX2, A, DA, B, DB, pub(ek), first);
+(*#ENDIF*)
+    out(c, (body, hsign(CTX_INIT, body, edskOf(A, DA), mlskOf(A, DA))));
+    out(c, (ek, ss, m1, kf)) )
+(*#ENDIF*)
   else if br = LR then
   ( in(c, (=PROTO, spkB: G, spkSig: bitstring, pqspkB: kpk, pqspkSig: bitstring));
     let spkId = xid(spkB) in
@@ -356,7 +419,14 @@ let InitCore(A: user, DA: device, B: user, DB: device, ikB: G, edB: pkey, mlB: m
     if hverify(CTX_PK, (PROTO, K_SPK, spkId, spkB, B, DB), spkSig, edB, mlB) then     (* spk_signature *)
     if hverify(CTX_PK, (PROTO, K_PQSPK, pqspkId, pqspkB, B, DB), pqspkSig, edB, mlB) then (* pqspk_signature *)
     let ct = kemct(pqspkB, ss) in
+(*#IFNOT first_nonce*)
     let first = aenc(kf, ad, m1) in
+(*#ENDIF*)
+(*#IF first_nonce*)
+    (* first_nonce: the first ratchet ciphertext as an opaque fresh value handed to the attacker (m1 is). No process of
+       this model inspects `first` (the responder does not decrypt, see (a)), so only its identity matters. *)
+    let first = m1 in
+(*#ENDIF*)
     let body = (PROTO, (idA, bindA), (B, DB, ikB), pub(ek), spkId, NO_OPK, pqspkId, K_PQSPK, ct, first) in
     event InitPk(LR, A, DA, B, DB, spkB);
     event InitPqspk(A, DA, B, DB, pqspkB);
@@ -453,6 +523,41 @@ let RespondLR(U: user, D: device, spk: exponent, pqspk: ksk) =
     ( event Dishonest(A, DA);
       RespCoreLR(U, D, spkId, pqspkId, ver, idA, A, DA, edA, mlA, bindA, ekA, ct, first, sig) ).
 
+(*#IF mixed*)
+(* Mixed-shape responders. REPLICATED per key: the model does not enforce single use of the OPK / PQOPK here, so these
+   models are used ONLY for non-injective correspondences (more acceptances = sound). Single use and acceptance
+   uniqueness for the mixed shapes are the Tamarin results (stateful/sentient-prekey-store-mixed.spthy). The body's
+   `first` is the opaque first_nonce form (mixed models are generated with first_nonce). *)
+let RespCoreMX(U: user, D: device, br: bitstring, spkId: bitstring, opkPart: bitstring, pqId: bitstring, kind: bitstring,
+               ver: bitstring, idA: bitstring, A: user, DA: device, edA: pkey, mlA: mlpub, bindA: bitstring,
+               ekA: G, ct: bitstring, first: bitstring, sig: bitstring) =
+  let body = (ver, (idA, bindA), (U, D, pub(ikOf(U, D))), ekA, spkId, opkPart, pqId, kind, ct, first) in
+  if hverify(CTX_INIT, body, sig, edA, mlA) then
+  event RespId(br, A, DA, U, D, ekA);
+(*#IF tfields*)
+  event RespFBind(br, A, DA, U, D, ekA, (idA, bindA));
+  event RespFPeer(br, A, DA, U, D, ekA, (U, D, pub(ikOf(U, D))));
+  event RespFSpk(br, A, DA, U, D, ekA, spkId);
+  event RespFOpk(br, A, DA, U, D, ekA, opkPart);
+  event RespFPq(br, A, DA, U, D, ekA, (pqId, kind));
+  event RespFCt(br, A, DA, U, D, ekA, ct);
+  event RespFFirst(br, A, DA, U, D, ekA, first);
+(*#ENDIF*)
+  0.
+
+let RespondMX(U: user, D: device, br: bitstring, spkId: bitstring, opkPart: bitstring, pqId: bitstring, kind: bitstring) =
+  let ikU = pub(ikOf(U, D)) in
+  in(c, ((ver: bitstring, (idA: bitstring, bindA: bitstring), (=U, =D, =ikU), ekA: G, =spkId, =opkPart, =pqId,
+          =kind, ct: bitstring, first: bitstring), sig: bitstring));
+  if ver = PROTO then
+  let (A: user, DA: device, ikA: G, edA: pkey, mlA: mlpub) = idA in
+  if ikA = pub(ikOf(A, DA)) && edA = edpk(edskOf(A, DA)) && mlA = mlpk(mlskOf(A, DA)) then
+    RespCoreMX(U, D, br, spkId, opkPart, pqId, kind, ver, idA, A, DA, edA, mlA, bindA, ekA, ct, first, sig)
+  else
+    ( event Dishonest(A, DA);
+      RespCoreMX(U, D, br, spkId, opkPart, pqId, kind, ver, idA, A, DA, edA, mlA, bindA, ekA, ct, first, sig) ).
+
+(*#ENDIF*)
 let Device(U: user, D: device) =
   let ed = edskOf(U, D) in
   let ml = mlskOf(U, D) in
@@ -467,7 +572,14 @@ let Device(U: user, D: device) =
         event PqopkPub(U, D, kempk(pqopk));
         out(c, (pub(opk), hsign(CTX_PK, (PROTO, K_OPK, xid(pub(opk)), pub(opk), U, D), ed, ml),
                 kempk(pqopk), hsign(CTX_PK, (PROTO, K_PQOPK, kid(kempk(pqopk)), kempk(pqopk), U, D), ed, ml)));
+(*#IFNOT mixed*)
         RespondOT(U, D, spk, opk, pqopk) )
+(*#ENDIF*)
+(*#IF mixed*)
+        RespondOT(U, D, spk, opk, pqopk)
+        | ( ! RespondMX(U, D, MX1, xid(pub(spk)), xid(pub(opk)), kid(kempk(pqspk)), K_PQSPK) )
+        | ( ! RespondMX(U, D, MX2, xid(pub(spk)), NO_OPK, kid(kempk(pqopk)), K_PQOPK) ) )
+(*#ENDIF*)
   | ( ! RespondLR(U, D, spk, pqspk) ) ).
 
 (* over-approximation (c): every non-PQXDH-prekey, non-initial-message use of a device's signing keys *)

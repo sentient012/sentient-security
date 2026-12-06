@@ -1,0 +1,66 @@
+{
+ "_comment": "Amendment 2 (2026-12-06): negative controls for sentient-prekey-store-mixed.spthy; same rules as mutants.json.",
+ "baseline": "sentient-prekey-store-mixed.spthy",
+ "mutants": [
+  {
+   "id": "sPQOPK-not-deleted",
+   "lemma": "pqopk_single_use",
+   "removes": "delete store.pqopks[m.pqpkId] (the PQOPK becomes persistent)",
+   "edits": [
+    [
+     "[ Fr(~q) ] --[ PqopkPublished(~q) ]-> [ Pqopk(~q), Out(~q) ]",
+     "[ Fr(~q) ] --[ PqopkPublished(~q) ]-> [ !Pqopk(~q), Out(~q) ]"
+    ],
+    [
+     "[ Spk(spk), Pqopk(q), In(<spk, 'no-opk', 'one-time', q, body>) ]",
+     "[ Spk(spk), !Pqopk(q), In(<spk, 'no-opk', 'one-time', q, body>) ]"
+    ],
+    [
+     "[ Spk(spk), Opk(opk), Pqopk(q), In(<spk, opk, 'one-time', q, body>) ]",
+     "[ Spk(spk), Opk(opk), !Pqopk(q), In(<spk, opk, 'one-time', q, body>) ]"
+    ]
+   ],
+   "heuristic": "C"
+  },
+  {
+   "id": "sPQOPK-not-deleted-replay",
+   "lemma": "one_time_accept_unique",
+   "removes": "delete store.pqopks[m.pqpkId] - the MX2 shape (PQOPK only) becomes replayable",
+   "edits": [
+    [
+     "[ Fr(~q) ] --[ PqopkPublished(~q) ]-> [ Pqopk(~q), Out(~q) ]",
+     "[ Fr(~q) ] --[ PqopkPublished(~q) ]-> [ !Pqopk(~q), Out(~q) ]"
+    ],
+    [
+     "[ Spk(spk), Pqopk(q), In(<spk, 'no-opk', 'one-time', q, body>) ]",
+     "[ Spk(spk), !Pqopk(q), In(<spk, 'no-opk', 'one-time', q, body>) ]"
+    ],
+    [
+     "[ Spk(spk), Opk(opk), Pqopk(q), In(<spk, opk, 'one-time', q, body>) ]",
+     "[ Spk(spk), Opk(opk), !Pqopk(q), In(<spk, opk, 'one-time', q, body>) ]"
+    ]
+   ],
+   "heuristic": "C"
+  },
+  {
+   "id": "sOPK-not-deleted-mx1",
+   "lemma": "one_time_accept_unique",
+   "removes": "delete store.opks[m.opkId] - the MX1 shape (OPK + signed PQSPK) becomes replayable",
+   "edits": [
+    [
+     "[ Fr(~opk) ] --[ OpkPublished(~opk) ]-> [ Opk(~opk), Out(~opk) ]",
+     "[ Fr(~opk) ] --[ OpkPublished(~opk) ]-> [ !Opk(~opk), Out(~opk) ]"
+    ],
+    [
+     "[ Spk(spk), Opk(opk), !Pqspk(pq), In(<spk, opk, 'signed', pq, body>) ]",
+     "[ Spk(spk), !Opk(opk), !Pqspk(pq), In(<spk, opk, 'signed', pq, body>) ]"
+    ],
+    [
+     "[ Spk(spk), Opk(opk), Pqopk(q), In(<spk, opk, 'one-time', q, body>) ]",
+     "[ Spk(spk), !Opk(opk), Pqopk(q), In(<spk, opk, 'one-time', q, body>) ]"
+    ]
+   ],
+   "heuristic": "C"
+  }
+ ]
+}
