@@ -1,0 +1,126 @@
+(*************************************************************
+ * Category I6 - CONTROL: witness quorum 2-of-4 (split view IS reachable)
+ *
+ * Verification-sensitivity control for I6-WIT-01. It is the 3-of-4 model
+ * (pv-i6-witness-quorum.pv) with the quorum reduced to 2 and nothing else
+ * changed: same honest append-only witnesses, same single corrupt witness w4,
+ * same malicious log, same monitor, same marker, same queries.
+ *
+ * WHY IT MUST FAIL. With n = 4 and q = 2 the guaranteed intersection is
+ * max(0, 2q - n) = 0, so the quorums {w1,w2} and {w3,w4} are DISJOINT and can
+ * accept conflicting roots at one size with NO corrupt witness at all. ProVerif
+ * must therefore answer "is false" for `attacker(SPLIT)`, with a real trace.
+ * If it answered "is true" here, the 3-of-4 result would prove nothing, because
+ * a formulation that cannot fail cannot establish anything.
+ *
+ * This matches `analyzeQuorumPolicy`: q=2, n=4, f=1 gives 2q-n = 0, so
+ * preventsEquivocation is false.
+ *************************************************************)
+
+free c: channel.
+free ca: channel [private].
+
+fun hh(bitstring): bitstring.
+fun head(bitstring, bitstring): bitstring [data].
+
+free okprobe: bitstring.
+free s1: bitstring.
+free s2: bitstring.
+free rootA: bitstring.
+free rootB: bitstring.
+
+free k1: bitstring [private].
+free k2: bitstring [private].
+free k3: bitstring [private].
+free k4: bitstring [private].
+
+free SPLIT: bitstring [private].
+
+event Accepted(bitstring).
+event SplitSeen(bitstring).
+event LogSigned(bitstring, bitstring).
+
+(* Must be FALSIFIED here: a real split view is reachable at 2-of-4. *)
+query attacker(SPLIT).
+(* Non-vacuity still holds: an honest client does accept something. *)
+query event(Accepted(okprobe)).
+(* The log can equivocate. *)
+query event(LogSigned(s1, rootA)).
+query event(LogSigned(s1, rootB)).
+
+process
+  !(in(c, head(mm: bitstring, rr: bitstring));
+    event LogSigned(mm, rr);
+    out(c, head(mm, rr)))
+
+  | (
+      in(c, head(szA, qA: bitstring));
+      if szA = s1 then (
+        out(c, hh((head(szA, qA), k1)));
+        in(c, head(szB, qB: bitstring));
+        if szB = s2 then out(c, hh((head(szB, qB), k1)))
+      )
+    )
+  | (
+      in(c, head(szA_1, qA_1: bitstring));
+      if szA_1 = s1 then (
+        out(c, hh((head(szA_1, qA_1), k2)));
+        in(c, head(szB_1, qB_1: bitstring));
+        if szB_1 = s2 then out(c, hh((head(szB_1, qB_1), k2)))
+      )
+    )
+  | (
+      in(c, head(szA_2, qA_2: bitstring));
+      if szA_2 = s1 then (
+        out(c, hh((head(szA_2, qA_2), k3)));
+        in(c, head(szB_2, qB_2: bitstring));
+        if szB_2 = s2 then out(c, hh((head(szB_2, qB_2), k3)))
+      )
+    )
+  | (
+      in(c, head(szA_3, qA_3: bitstring));
+      if szA_3 = s1 then (
+        out(c, hh((head(szA_3, qA_3), k4)));
+        in(c, head(szB_3, qB_3: bitstring));
+        if szB_3 = s2 then out(c, hh((head(szB_3, qB_3), k4)))
+      )
+    )
+
+  (* ---- client, quorum {w1,w2} ---- *)
+  | !(in(c, head(mA, rA: bitstring));
+     in(c, sg1: bitstring); if sg1 = hh((head(mA, rA), k1)) then (
+     in(c, sg2: bitstring); if sg2 = hh((head(mA, rA), k2)) then (
+       event Accepted(okprobe);
+       out(ca, head(mA, rA))
+     )))
+
+  (* ---- client, quorum {w3,w4} ---- *)
+  | !(in(c, head(mC, rC: bitstring));
+     in(c, sg3c: bitstring); if sg3c = hh((head(mC, rC), k3)) then (
+     in(c, sg4c: bitstring); if sg4c = hh((head(mC, rC), k4)) then (
+       out(ca, head(mC, rC))
+     )))
+
+  (* ---- monitor: rootA then rootB at one size ---- *)
+  | !(in(ca, head(mM, rM: bitstring));
+     in(ca, head(mN, rN: bitstring));
+     if mM = mN then (
+       if rM = rootA then (
+         if rN = rootB then (
+           event SplitSeen(okprobe);
+           out(c, SPLIT)
+         )
+       )
+     ))
+
+  (* ---- monitor: the reverse order ---- *)
+  | !(in(ca, head(mP, rP: bitstring));
+     in(ca, head(mQ, rQ: bitstring));
+     if mP = mQ then (
+       if rP = rootB then (
+         if rQ = rootA then (
+           event SplitSeen(okprobe);
+           out(c, SPLIT)
+         )
+       )
+     ))

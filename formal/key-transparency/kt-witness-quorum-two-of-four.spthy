@@ -20,6 +20,9 @@ begin
 
 builtins: hashing, signing
 
+/* Size-successor constructor, declared so the file parses (see continuation-5). */
+functions: Succ/1
+
 rule Setup:
   [ Fr(~lk), Fr(~k1), Fr(~k2), Fr(~k3), Fr(~k4) ]
   --[ ]->
@@ -33,9 +36,9 @@ rule LogSign:
   [ Out(sign(<'head', m, r>, lk)) ]
 
 rule Cosign_Next:
-  [ Witness(w, m0), !WitKey(w, k), !LogKey(lk), In(sign(<'head', S(m0), r>, lk)) ]
-  --[ Cosigned(w, S(m0), r), LogSigned(S(m0), r) ]->
-  [ Witness(w, S(m0)), Out(sign(<'cosign', 'log1', S(m0), r>, k)) ]
+  [ Witness(w, m0), !WitKey(w, k), !LogKey(lk), In(sign(<'head', Succ(m0), r>, lk)) ]
+  --[ Cosigned(w, Succ(m0), r), LogSigned(Succ(m0), r) ]->
+  [ Witness(w, Succ(m0)), Out(sign(<'cosign', 'log1', Succ(m0), r>, k)) ]
 
 /* MUTATION: quorum 2 of 4. */
 
@@ -91,6 +94,6 @@ lemma executable_cosigned:
 
 lemma executable_conflict:
   exists-trace
-  "∃ m r1 r2 #i #j. LogSigned(m, r1)@i ∧ LogSigned(m, r2)@j ∧ r1 ≠ r2"
+  "∃ m r1 r2 #i #j. LogSigned(m, r1)@i ∧ LogSigned(m, r2)@j ∧ not(r1 = r2)"
 
 end
