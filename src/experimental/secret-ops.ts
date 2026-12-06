@@ -54,6 +54,29 @@ import { FRAME_CAPABILITY_RE, FRAME_PROVIDER_ID_RE, isVaultRef, keyVault, type K
 
 export const SEALED_ENVELOPE = "sentient-sealed-v1" as const;
 export const SECRET_OPS_HOST_PROTOCOL = "sentient-secret-ops-host-v1" as const;
+export type VaultReferenceCensus = {
+  name: "host-sealed-stores";
+  complete: boolean;
+  handles: string[];
+  stores: number;
+  refused: number;
+};
+
+/** Every vault handle referenced anywhere inside `value` (handles only, `vault:` prefix removed), bounded walk. */
+export function collectVaultHandles(value: unknown, into: Set<string> = new Set(), depth = 0): Set<string> {
+  if (depth > 32) throw new SecretOpsError("census_depth", "Store nesting exceeds the census bound.");
+  if (typeof value === "string") {
+    if (isVaultRef(value)) into.add(value.slice("vault:".length));
+  } else if (Array.isArray(value)) {
+    for (const entry of value) collectVaultHandles(entry, into, depth + 1);
+  } else if (value && typeof value === "object") {
+    for (const entry of Object.values(value as Record<string, unknown>)) collectVaultHandles(entry, into, depth + 1);
+  }
+  return into;
+}
+
+const MAX_CENSUS_STORES = 4096;
+
 export type SealedKind = "identity" | "prekeys" | "session" | "gchain" | "franking" | "sacholder" | "sacpending" | "saccred" | "backupkey" | "pgmcred" | "histkeys";
 export type SealedEnvelope = { v: typeof SEALED_ENVELOPE; k: SealedKind; s: string; g: number; m: Record<string, unknown>; n: string; c: string };
 export class SecretOpsError extends Error {
@@ -109,6 +132,13 @@ export interface SecretOps {
   addOneTimePrekeys(secrets: unknown, store: unknown, count: number): Promise<{ store: unknown; opks: unknown[]; pqopks: unknown[] }>;
   publicSignedPrekeys(secrets: unknown, store: unknown): Promise<{ spk: unknown; pqspk: unknown }>;
   releaseVaultKeys(before: unknown, after: unknown): Promise<number>;
+  /**
+   * Category I10 (I13-AUD-11): which key-vault handles the given stores reference. Read-only: opens (isolated host) or
+   * reads (direct) each store, collects every `vault:<32 hex>` string, and returns handles only — never key material,
+   * never store contents. `complete` is false when any supplied store could not be opened (rollback, wrong kind,
+   * foreign installation), so a planner treats the census as BLOCKED rather than as "nothing referenced".
+   */
+  vaultReferenceCensus(stores: unknown[]): Promise<VaultReferenceCensus>;
   openSealed(secrets: unknown, store: unknown, params: { envelope: unknown; roots: unknown[]; now: string; deviceId: string }): Promise<{ certificate: any; content: any }>;
 
   initiate(params: { self: unknown; bundle: unknown; expectedResponder: unknown; plaintext: SessionPlain }): Promise<{ state: unknown; message: unknown }>;
@@ -618,6 +648,13 @@ export function directSecretOps(): SecretOps {
     },
     publicSignedPrekeys: (s, store) => X.publicSignedPrekeysAsync(any(s), any(store)) as Promise<{ spk: unknown; pqspk: unknown }>,
     releaseVaultKeys: (before, after) => X.releaseVaultKeys(any(before), any(after)),
+    vaultReferenceCensus: async (stores) => {
+      // Direct (non-isolated) mode: stores are plain objects in this realm.
+      if (!Array.isArray(stores) || stores.length > MAX_CENSUS_STORES) throw new SecretOpsError("census_input");
+      const handles = new Set<string>();
+      for (const store of stores) collectVaultHandles(store, handles);
+      return { name: "host-sealed-stores", complete: true, handles: [...handles].sort(), stores: stores.length, refused: 0 };
+    },
     openSealed: async (s, store, p) => {
       const st = any(store);
       const pick = (e: any) => (e ? (String(e.seed || "").startsWith("vault:") ? e.seed : e.dk) : null);
@@ -805,6 +842,7 @@ const SPEC: Record<string, { in: Record<number, SealedKind | `${SealedKind}?` | 
   addOneTimePrekeys: { in: { 0: "identity", 1: "prekeys" }, out: { store: "prekeys" }, derive: "1" },
   publicSignedPrekeys: { in: { 0: "identity", 1: "prekeys" }, out: null },
   releaseVaultKeys: { in: { 0: "prekeys", 1: "prekeys" }, out: null },
+  vaultReferenceCensus: { in: {}, out: null },   // special-cased below: a list of sealed envelopes of any kind
   openSealed: { in: { 0: "identity", 1: "prekeys" }, out: null },
   initiate: { in: { 0: "plain" }, out: { state: "session" } },
   respond: { in: { 0: "plain" }, out: { state: "session", store: "prekeys" } },
@@ -851,6 +889,7 @@ const SPEC: Record<string, { in: Record<number, SealedKind | `${SealedKind}?` | 
   callMediaEnd: { in: {}, out: null },
 };
 export const SECRET_OPS = Object.keys(SPEC);
+const CENSUS_KINDS: readonly SealedKind[] = ["identity", "prekeys", "session", "gchain", "franking", "sacholder", "sacpending", "saccred", "backupkey", "pgmcred", "histkeys"];
 
 function metaOf(kind: SealedKind, obj: any): Record<string, unknown> {
   switch (kind) {
@@ -920,6 +959,24 @@ export function createIsolatedHost(env: HostEnv) {
       if (isSealed(plain)) return plain;
       const migrated = env.vault ? await ops.migrateIdentity(plain, String(req.args[1])).catch(() => plain) : plain;
       return seal("identity", migrated);
+    }
+    if (req.op === "vaultReferenceCensus") {
+      // Category I10 (I13-AUD-11). Every envelope is opened with the normal rollback check; a store that does not
+      // open is counted as refused and makes the census incomplete. Only handles leave this realm.
+      const stores = req.args[0];
+      if (!Array.isArray(stores) || stores.length > MAX_CENSUS_STORES) throw new SecretOpsError("census_input");
+      const handles = new Set<string>();
+      let refused = 0;
+      for (const envelope of stores) {
+        if (!isSealed(envelope) || !CENSUS_KINDS.includes(envelope.k)) { refused++; continue; }
+        try {
+          collectVaultHandles(open(envelope, envelope.k, counters), handles);
+        } catch {
+          refused++;
+        }
+      }
+      const census: VaultReferenceCensus = { name: "host-sealed-stores", complete: refused === 0, handles: [...handles].sort(), stores: stores.length, refused };
+      return census;
     }
     if (req.op === "adoptPlain") {
       const kind = req.args[0] as SealedKind;
