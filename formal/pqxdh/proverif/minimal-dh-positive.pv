@@ -1,0 +1,68 @@
+(* ===========================================================================
+   Minimal standalone Diffie-Hellman model — POSITIVE CONTROL
+   Category I3 §20: validate ProVerif's equational DH representation.
+
+   CORRECTION OF A PREVIOUS SESSION'S CONCLUSION.
+   A prior session concluded that "ProVerif 2.05 does not support
+   Diffie-Hellman" because it rejects `builtins: diffie-hellman, ...`.
+   That conclusion was WRONG on three counts, all verified this session:
+
+     1. `builtins` is TAMARIN syntax. ProVerif has never had a `builtins`
+        declaration. Searching all 369 shipped example files for the token
+        `builtins` returns ZERO matches. `grep -rl builtins examples/` = empty.
+     2. ProVerif expresses DH exactly the way this file does: a generator
+        constructor, an exponentiation function and the commutativity
+        equation. That is ProVerif's OWN shipped idiom, from
+        examples/pi/choice/dh-fs.pi and examples/pi/choice/ekedh.pi.
+     3. The shipped DH examples execute successfully against this very binary
+        (Proverif 2.05, D:\Sentient\tools\proverif\proverif2.05\proverif.exe):
+        dh-fs.pi -> "RESULT Observational equivalence is true." rc=0.
+
+   TWO INVOCATION FACTS discovered by measurement, which the previous
+   session's failed attempt did not account for:
+     * The `.pv` file extension does NOT select ProVerif's pi-calculus parser;
+       it selects a dialect in which `data` is a syntax error. This model is
+       the untyped pi-calculus dialect, so it MUST be run as  `-in pi`
+       (equivalently, with a `.pi` extension). The core model in this
+       directory is therefore invoked with an explicit `-in pi`.
+     * A top-level `process` block takes NO trailing period, and the untyped
+       dialect has no type annotations (`free x: bitstring [private]` is a
+       syntax error here).
+
+   Toolchain provenance: ProVerif 2.05, official binary archive
+   (proverifbin.tar.gz, 369 entries, GPL, no payment), documentation
+   docs/manual-untyped.pdf and docs/upgrade in the same tree.
+   =========================================================================== *)
+
+(* --- group algebra -------------------------------------------------------
+   `g` is the public generator; `exp` is exponentiation in multiplicative
+   notation; the single equation is exactly DH commutativity,
+   (g^x)^y = (g^y)^x. The private exponent is modelled implicitly: it is a
+   value that is never output on the public channel.                          *)
+data g/0.
+fun exp/2.
+equation exp(exp(g, x), y) = exp(exp(g, y), x).
+
+(* --- symmetric encryption under the agreed key ---------------------------- *)
+fun senc/2.
+reduc sdec(senc(x, y), y) = x.
+
+(* --- network and secrecy query ------------------------------------------- *)
+free c.
+private free secret.
+query attacker:secret.
+
+(* --- protocol ------------------------------------------------------------
+   A and B each choose a fresh exponent and publish only the group element.
+   Both sides then derive the same key by the commutativity equation.
+   Only the responder encrypts a secret under it.
+   EXPECTED: RESULT not attacker(secret[]) is true.                           *)
+process
+  new a;
+  new b;
+  let ga = exp(g, a) in
+  let gb = exp(g, b) in
+  out(c, ga);
+  out(c, gb);
+  let k = exp(ga, b) in
+  out(c, senc(secret, k))

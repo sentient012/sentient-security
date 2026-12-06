@@ -1,0 +1,42 @@
+(* ===========================================================================
+   Minimal standalone Diffie-Hellman model — NEGATIVE CONTROL
+   Category I3 §20: the same protocol with EXACTLY ONE change — the
+   initiator's private exponent is leaked on the public channel.
+
+   This is the discriminating experiment. If the positive control reports
+   `not attacker(secret[]) is true` and this file reports it is false, then
+   the model is genuinely proving Diffie-Hellman agreement rather than merely
+   parsing. Without this control a "true" result could not be distinguished
+   from a model that has no reachable protocol.
+
+   Everything except the single `out(c, a);` line is identical to
+   minimal-dh-positive.pv.
+   =========================================================================== *)
+
+data g/0.
+fun exp/2.
+equation exp(exp(g, x), y) = exp(exp(g, y), x).
+
+fun senc/2.
+reduc sdec(senc(x, y), y) = x.
+
+free c.
+private free secret.
+query attacker:secret.
+
+(* --- protocol ------------------------------------------------------------
+   ONLY difference from the positive control: `out(c, a)`.
+   The adversary now holds the exponent `a`, so from the published `gb` it
+   computes exp(gb, a) = exp(exp(g,b),a) = exp(exp(g,a),b), which is exactly
+   the key the responder used. Secrecy must therefore FAIL here.
+   EXPECTED: RESULT not attacker(secret[]) is false.                          *)
+process
+  new a;
+  new b;
+  out(c, a);
+  let ga = exp(g, a) in
+  let gb = exp(g, b) in
+  out(c, ga);
+  out(c, gb);
+  let k = exp(ga, b) in
+  out(c, senc(secret, k))
