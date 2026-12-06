@@ -1,0 +1,272 @@
+{
+  "schema": "sentient-i11-orchestrator-stages-v1",
+  "version": 1,
+  "_comment": "The I11 verification matrix (Part VII §24). Every stage names an EXISTING runner; nothing is re-implemented here. `mandatory` stages must pass for a development-verification pass. `external` stages are recorded as blocked-external: they need a physical device, an Apple toolchain, an independent auditor or a founder act. Placeholders {{candidate}}, {{candidateSha256}}, {{out}}, {{security}}, {{app}}, {{website}}, {{pg}}, {{evidence}} are substituted by the orchestrator.",
+  "stages": [
+    {
+      "id": "candidate-integrity",
+      "title": "The candidate archive is the artifact the generation receipt describes",
+      "category": "release-integrity",
+      "builtin": "candidate-integrity",
+      "mandatory": true
+    },
+    {
+      "id": "package-exports",
+      "title": "Every declared export and type declaration is present in the archive",
+      "category": "release-integrity",
+      "builtin": "package-exports",
+      "mandatory": true
+    },
+    {
+      "id": "security-library-regression",
+      "title": "Security library build and its own suite",
+      "category": "security-library",
+      "repo": "security",
+      "steps": [["npm", "run", "build"], ["node", "--test", "test"]],
+      "mandatory": true,
+      "timeoutSeconds": 1800
+    },
+    {
+      "id": "application-consumer-verification",
+      "title": "Application suite against its installed security package",
+      "category": "application",
+      "repo": "app",
+      "steps": [["node", "--test", "tests"]],
+      "mandatory": true,
+      "timeoutSeconds": 2400
+    },
+    {
+      "id": "website-consumer-verification",
+      "title": "Website suite",
+      "category": "website",
+      "repo": "website",
+      "steps": [["node", "--test", "tests"]],
+      "mandatory": true,
+      "timeoutSeconds": 1800
+    },
+    {
+      "id": "staged-application-lifecycle",
+      "title": "Staged runtime integration: the candidate really installed into the application",
+      "category": "staged-runtime",
+      "repo": "app",
+      "steps": [[
+        "node", "staging/0.13.0-runtime-integration/run.mjs",
+        "--candidate", "{{candidate}}",
+        "--expected-sha256", "{{candidateSha256}}",
+        "--receipt", "{{out}}/staged-lifecycle-receipt.json"
+      ]],
+      "requires": [{ "file": "{{candidate}}" }],
+      "mandatory": true,
+      "timeoutSeconds": 1800
+    },
+    {
+      "id": "transparency-regression",
+      "title": "Key-transparency regression",
+      "category": "transparency",
+      "repo": "app",
+      "files": { "dir": "tests", "patterns": ["*transparency*.test.cjs"] },
+      "mandatory": true,
+      "timeoutSeconds": 900
+    },
+    {
+      "id": "private-group-regression",
+      "title": "Private group regression",
+      "category": "private-group",
+      "repo": "app",
+      "files": { "dir": "tests", "patterns": ["*private-group*.test.cjs"] },
+      "mandatory": true,
+      "timeoutSeconds": 900
+    },
+    {
+      "id": "native-vault-regression",
+      "title": "Native vault regression (JVM/source-level, no APK or IPA build)",
+      "category": "native",
+      "repo": "app",
+      "files": { "dir": "tests", "patterns": ["vault-*.test.cjs", "i10-android-vault-*.test.cjs"] },
+      "mandatory": true,
+      "timeoutSeconds": 900
+    },
+    {
+      "id": "calling-and-protected-media-source-verification",
+      "title": "Calling and protected-media source verification (source level only)",
+      "category": "native",
+      "repo": "app",
+      "steps": [
+        ["node", "scripts/verify-android-calling.cjs"],
+        ["node", "scripts/verify-ios-calling.cjs"],
+        ["node", "scripts/verify-native-webrtc-patch.cjs"],
+        ["node", "scripts/verify-callkit-removal.cjs"],
+        ["node", "scripts/verify-ios-delegate-conformance.cjs"]
+      ],
+      "mandatory": true,
+      "timeoutSeconds": 600
+    },
+    {
+      "id": "worker-regression",
+      "title": "Website Worker suite",
+      "category": "worker",
+      "repo": "website",
+      "files": { "dir": "tests", "patterns": ["*worker*.test.js"] },
+      "mandatory": true,
+      "timeoutSeconds": 1200
+    },
+    {
+      "id": "database-authorization-verification",
+      "title": "Database authorization assertions against the preserved production catalogue",
+      "category": "database",
+      "repo": "pg",
+      "steps": [["node", "i8-admin-acl-baseline.cjs"]],
+      "requires": [{ "file": "D:/Sentient/backups/2026-10-31-predeploy-call-contention/prod-catalog-snapshot.json" }],
+      "mandatory": true,
+      "timeoutSeconds": 600
+    },
+    {
+      "id": "database-restoration-verification",
+      "title": "Disposable PostgreSQL migration chain and restored-object matrix",
+      "category": "database",
+      "repo": "pg",
+      "steps": [["node", "i8-migration-chain-restoration.cjs"]],
+      "mandatory": true,
+      "timeoutSeconds": 3600
+    },
+    {
+      "id": "operational-security-verification",
+      "title": "Operational drills and the four monitoring alert rules",
+      "category": "operational",
+      "repo": "security",
+      "steps": [
+        ["node", "tools/i8-operational-drills.mjs", "--out", "{{out}}/i8-operational-drills.json"],
+        ["node", "tools/i8-monitoring-alerts.mjs", "verify", "--out", "{{out}}/i8-monitoring-alerts.json"]
+      ],
+      "mandatory": true,
+      "timeoutSeconds": 1200
+    },
+    {
+      "id": "compatibility-manifest-verification",
+      "title": "The development compatibility manifest corresponds to the tested artifact and sources",
+      "category": "compatibility",
+      "builtin": "compatibility-manifest",
+      "mandatory": true
+    },
+    {
+      "id": "formal-evidence-correspondence",
+      "title": "Formal property / evidence correspondence gate",
+      "category": "formal",
+      "repo": "app",
+      "steps": [["node", "scripts/verify-device-matrix-correspondence.cjs"]],
+      "mandatory": true,
+      "timeoutSeconds": 600
+    },
+    {
+      "id": "release-gate-verification",
+      "title": "Category C development gate (must accept a coherent development candidate)",
+      "category": "release-gate",
+      "repo": "security",
+      "steps": [["node", "tools/category-c-gate.mjs", "--mode", "development", "--manifest", "{{manifest}}", "--candidate", "{{candidate}}"]],
+      "requires": [{ "file": "{{manifest}}" }],
+      "mandatory": true,
+      "timeoutSeconds": 900
+    },
+    {
+      "id": "release-gate-prepublication-refusal",
+      "title": "Category C prepublication gate must still refuse (no audit, no signature, no approval)",
+      "category": "release-gate",
+      "repo": "security",
+      "steps": [["node", "tools/category-c-gate.mjs", "--mode", "prepublication", "--manifest", "{{manifest}}", "--candidate", "{{candidate}}"]],
+      "requires": [{ "file": "{{manifest}}" }],
+      "expectExit": "nonzero",
+      "mandatory": true,
+      "timeoutSeconds": 900
+    },
+    {
+      "id": "operational-gate-development",
+      "title": "Category D3 development gate",
+      "category": "release-gate",
+      "repo": "security",
+      "steps": [["node", "tools/d3-operational-gate.mjs", "--mode", "development"]],
+      "mandatory": true,
+      "timeoutSeconds": 300
+    },
+    {
+      "id": "operational-gate-activation-refusal",
+      "title": "Category D3 activation gate must still refuse",
+      "category": "release-gate",
+      "repo": "security",
+      "steps": [["node", "tools/d3-operational-gate.mjs", "--mode", "activation"]],
+      "expectExit": "nonzero",
+      "mandatory": true,
+      "timeoutSeconds": 300
+    },
+    {
+      "id": "infrastructure-gate-development",
+      "title": "Category E development gate",
+      "category": "release-gate",
+      "repo": "security",
+      "steps": [["node", "tools/category-e-gate.mjs", "--mode", "development"]],
+      "mandatory": true,
+      "timeoutSeconds": 300
+    },
+    {
+      "id": "infrastructure-gate-activation-refusal",
+      "title": "Category E activation gate must still refuse",
+      "category": "release-gate",
+      "repo": "security",
+      "steps": [["node", "tools/category-e-gate.mjs", "--mode", "activation"]],
+      "expectExit": "nonzero",
+      "mandatory": true,
+      "timeoutSeconds": 300
+    },
+    {
+      "id": "sbom-security",
+      "title": "SBOM for the security candidate",
+      "category": "supply-chain",
+      "repo": "security",
+      "steps": [["node", "tools/release-manifest.mjs", "sbom", "{{security}}", "{{out}}/sbom-security-0.13.0-development.cdx.json"]],
+      "mandatory": true,
+      "timeoutSeconds": 300
+    },
+    {
+      "id": "sbom-consumers",
+      "title": "SBOMs for the two consuming repositories",
+      "category": "supply-chain",
+      "repo": "security",
+      "steps": [
+        ["node", "tools/release-manifest.mjs", "sbom", "{{app}}", "{{out}}/sbom-app-development.cdx.json"],
+        ["node", "tools/release-manifest.mjs", "sbom", "{{website}}", "{{out}}/sbom-website-development.cdx.json"]
+      ],
+      "mandatory": true,
+      "timeoutSeconds": 600
+    },
+    {
+      "id": "build-provenance",
+      "title": "Unsigned build provenance bound to the candidate, inputs and receipts",
+      "category": "supply-chain",
+      "builtin": "build-provenance",
+      "mandatory": true
+    },
+    {
+      "id": "physical-device-verification",
+      "title": "Physical-device matrix (Android and iOS hardware)",
+      "category": "native",
+      "external": true,
+      "externalReason": "requires physical Android and iOS devices and the founder's build pipeline; no automated run may substitute for it",
+      "mandatory": true
+    },
+    {
+      "id": "ios-toolchain-execution",
+      "title": "iOS compilation under the Apple toolchain",
+      "category": "native",
+      "external": true,
+      "externalReason": "requires macOS and Xcode; the native source-level checks are executed, compilation is not",
+      "mandatory": false
+    },
+    {
+      "id": "independent-audit",
+      "title": "Independent security audit of the final candidate",
+      "category": "assurance",
+      "external": true,
+      "externalReason": "an external auditor must assess the frozen candidate; this session may not initiate or claim one",
+      "mandatory": true
+    }
+  ]
+}
