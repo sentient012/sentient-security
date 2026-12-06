@@ -404,7 +404,15 @@ export function verifyManifest({ manifest, actual, mode, now = new Date(), maxRe
     pending(findings, "compat", "the compatibility manifest was not evaluated");
   }
 
-  const failures = findings.filter((f) => f.level === "fail");
+    // A development manifest is not release readiness, whatever the rest of the document measures.
+    const classification = manifest.classification ?? null;
+    if (classification?.development === true && PUBLICATION_MODES.has(mode)) {
+      fail(findings, "development-manifest", "a development manifest cannot be verified in a publication mode");
+    }
+    if (classification?.final === true && !manifest.approvals?.founder) {
+      pending(findings, "final-manifest-without-authorization", "the manifest claims to be final but records no founder authorization");
+    }
+    const failures = findings.filter((f) => f.level === "fail");
   return { ok: failures.length === 0, findings, mode, digest: manifestDigest(manifest) };
 }
 
@@ -542,7 +550,7 @@ function compatResult(gateMode) {
  * receipt digests are all read from disk, so the manifest cannot describe an artifact that was not measured. A receipt
  * that has no exit code on disk is recorded as incomplete rather than assumed to have passed.
  */
-function writeManifest({ candidatePath, receiptsDir, outPath }) {
+function writeManifest({ candidatePath, receiptsDir, outPath, development = false }) {
   const actual = measure(candidatePath);
   if (!actual.archive || !actual.archive.members) throw new Error("the candidate archive could not be read; refusing to write a manifest");
   // Type declarations: the `types` condition of every runtime export.
@@ -582,6 +590,20 @@ function writeManifest({ candidatePath, receiptsDir, outPath }) {
     schema: MANIFEST_SCHEMA,
     release: actual.archive.version,
     generatedAt: new Date().toISOString(),
+    // A development manifest is generated from measured state while the source is still moving. It is NOT the final
+    // release manifest: publication modes refuse it, so an interim candidate can never be presented as final readiness.
+    classification: development
+      ? {
+          development: true,
+          final: false,
+          statement: "Development manifest generated from measured local state while concurrent implementation continues. Not a final release manifest, not a signed claim, not publication authorization.",
+          generatedFrom: { security: actual.security.commit, app: actual.app.commit, website: actual.website.commit, archive: actual.archive.sha256 },
+        }
+      : {
+          development: false,
+          final: true,
+          statement: "Release manifest: the identities below are the frozen sources and the exact artifact under review.",
+        },
     payload: {
       security: {
         repo: SECURITY, branch: git(SECURITY, "rev-parse", "--abbrev-ref", "HEAD"), commit: actual.security.commit,
@@ -660,7 +682,7 @@ if (process.argv[1] && process.argv[1].endsWith("category-c-gate.mjs")) {
   }
   CANDIDATE_TGZ = candidatePath;
   if (args.includes("--write")) {
-    const result = writeManifest({ candidatePath, receiptsDir: opt("receipts", path.join(process.env.SENTIENT_AUDIT_DIR || "D:/Sentient/audit-reports/evidence-0.13.0-category-c/logs")), outPath: manifestPath });
+    const result = writeManifest({ candidatePath, receiptsDir: opt("receipts", path.join(process.env.SENTIENT_AUDIT_DIR || "D:/Sentient/audit-reports/evidence-0.13.0-category-c/logs")), outPath: manifestPath, development: args.includes("--development") });
     console.log(`wrote ${result.outPath}`);
     console.log(`members ${result.members}, exports ${result.exports}, receipts ${result.receipts}, digest ${result.digest}`);
     process.exit(0);
