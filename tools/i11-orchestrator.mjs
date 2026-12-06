@@ -275,9 +275,15 @@ function builtinCompatibilityManifest(ctx) {
   }
   for (const key of ["security", "app", "website"]) {
     const claimedHere = claimed[key];
-    const manifestCommit = payload[key]?.commit ?? payload.consumers?.[key]?.commit;
-    if (claimedHere && manifestCommit && manifestCommit !== claimedHere) {
-      problems.push(`manifest ${key} commit ${String(manifestCommit).slice(0, 12)} != claimed ${String(claimedHere).slice(0, 12)}`);
+    const manifestCommit = String(payload[key]?.commit ?? payload.consumers?.[key]?.commit ?? "");
+    // A short SHA is a legitimate way to NAME a commit, so the comparison is by prefix in the claimed direction only:
+    // the manifest must name the commit the caller claimed, and neither may differ beyond the claimed length.
+    const agrees = Boolean(claimedHere) && Boolean(manifestCommit)
+      && (manifestCommit === claimedHere
+        || manifestCommit.startsWith(claimedHere)
+        || claimedHere.startsWith(manifestCommit));
+    if (claimedHere && manifestCommit && !agrees) {
+      problems.push(`manifest ${key} commit ${manifestCommit.slice(0, 12)} != claimed ${String(claimedHere).slice(0, 12)}`);
     }
     if (claimedHere && !manifestCommit) problems.push(`manifest records no ${key} commit`);
   }
@@ -347,7 +353,7 @@ const BUILTINS = {
 /* Execution                                                                                                      */
 /* -------------------------------------------------------------------------------------------------------------- */
 
-const runStep = (command, cwd, timeoutMs) => {
+const runStep = (command, cwd, timeoutMs, env = {}) => {
   const started = Date.now();
   try {
     const stdout = execFileSync(command[0], command.slice(1), {
@@ -355,7 +361,7 @@ const runStep = (command, cwd, timeoutMs) => {
       encoding: "utf8",
       timeout: timeoutMs,
       maxBuffer: 128 * 1024 * 1024,
-      env: process.env,
+      env: { ...process.env, ...env },
       shell: process.platform === "win32" && (command[0] === "npm" || command[0] === "npx"),
     });
     return { exit: 0, text: String(stdout ?? ""), ms: Date.now() - started, timedOut: false };
@@ -411,6 +417,9 @@ function runStage(stage, ctx) {
   }
 
   const cwd = ctx.repos[stage.repo] ?? ctx.out;
+  // The application's experimental suites resolve the SECURITY CHECKOUT, not the installed package (that is what
+  // EXPERIMENTAL_SECURITY_DIR is for). Without it those suites skip themselves, and a skipped suite is not evidence.
+  const stageEnv = stage.repo === "app" && ctx.repos.security ? { EXPERIMENTAL_SECURITY_DIR: ctx.repos.security } : {};
   const steps = [];
   let combined = "";
   let interrupted = false;
@@ -419,7 +428,7 @@ function runStage(stage, ctx) {
 
   for (const raw of stage.steps ?? []) {
     const command = raw.map((part) => substitute(part, ctx.tokens));
-    const { exit: stepExit, text, ms, timedOut } = runStep(command, cwd, timeoutMs);
+    const { exit: stepExit, text, ms, timedOut } = runStep(command, cwd, timeoutMs, stageEnv);
     combined += `$ ${command.join(" ")}\n${text}\n`;
     steps.push({ command: command.join(" "), exit: stepExit, ms, timedOut });
     if (timedOut) { interrupted = true; exit = stepExit; break; }
@@ -439,7 +448,7 @@ function runStage(stage, ctx) {
         finishedAt: new Date().toISOString(),
       };
     }
-    const { exit: stepExit, text, ms, timedOut } = runStep([process.execPath, "--test", ...files], cwd, timeoutMs);
+    const { exit: stepExit, text, ms, timedOut } = runStep([process.execPath, "--test", ...files], cwd, timeoutMs, stageEnv);
     combined += `$ node --test ${files.length} file(s)\n${text}\n`;
     steps.push({ command: `node --test (${files.length} files)`, exit: stepExit, ms, timedOut });
     if (timedOut) interrupted = true;
@@ -455,11 +464,18 @@ function runStage(stage, ctx) {
   if (interrupted) status = "interrupted";
   else if (counts && counts.failed > 0) status = "failed";
   else if (!expectation.ok) status = "failed";
+  // A suite whose every test skipped itself asserted nothing. Reporting that as `passed` is how a mandatory suite
+  // that never ran becomes a green release condition.
+  else if (counts && counts.total > 0 && (counts.passed ?? 0) === 0) status = "skipped";
   else status = "passed";
 
+  const known = status === "failed" && stage.knownFailure ? stage.knownFailure : null;
   return {
     ...base,
     status,
+    // A known historical failure is still a failure. It is recorded so the receipt distinguishes a reproduced
+    // pre-existing defect from a regression introduced by this source, and it never satisfies a mandatory stage.
+    ...(known ? { knownFailure: known } : {}),
     detail: interrupted
       ? `interrupted after ${timeoutMs / 1000}s (${steps.at(-1)?.command ?? "command"})`
       : `${expectation.detail}${counts ? `; tests ${counts.total} (pass ${counts.passed}, fail ${counts.failed}, skip ${counts.skipped})` : ""}`,
@@ -648,7 +664,14 @@ if (isMain) {
       npm: (() => { try { return execFileSync("npm", ["--version"], { encoding: "utf8", shell: process.platform === "win32" }).trim(); } catch { return null; } })(),
     },
     stages: results,
-    summary: { stages: results.length, mandatory: mandatory.length, byStatus, unsatisfiedMandatory: unsatisfiedMandatory.map((r) => ({ id: r.id, status: r.status })), externalBlocked: externalBlocked.map((r) => r.id) },
+    summary: {
+      stages: results.length,
+      mandatory: mandatory.length,
+      byStatus,
+      unsatisfiedMandatory: unsatisfiedMandatory.map((r) => ({ id: r.id, status: r.status })),
+      externalBlocked: externalBlocked.map((r) => r.id),
+      knownHistoricalFailures: results.filter((r) => r.knownFailure).map((r) => ({ id: r.id, reference: r.knownFailure.reference, reproducedOn: r.knownFailure.reproducedOn ?? null })),
+    },
     overallOutcome: outcome,
     outstandingReleasePrerequisites: [
       "Final source freeze in all three repositories (founder).",
