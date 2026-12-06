@@ -1,0 +1,190 @@
+(*************************************************************
+ * Category I4 - composition: I3 establishment -> I4 ratchet
+ * Property I4-COMP-02 (composed initial session) and I4-COMP-03
+ * (composed post-compromise recovery)
+ *
+ * WHY THIS MODEL EXISTS. Category I4's composition category was PARTIAL for
+ * three sessions because every I4 result took (skEc, skPq, ad, SPK_B) as an
+ * INPUT, and every I3 result stopped at the boundary where the ratchet begins.
+ * Claude's I3 amendment-2 formally established A1, A2, A3 (existence and
+ * agreement-on-share), A5-injective, A6, A7, A8, transcript agreement and OT
+ * initial forward secrecy. This model is the one thing I3 could not deliver:
+ * a single model in which the establishment stage PRODUCES the ratchet's
+ * inputs and the ratchet then runs, so the composed claim is verified in one
+ * transition system instead of being summed from component verdicts.
+ *
+ * WHAT IS INSTANTIATED FROM I3, AND WHY THAT IS NOT CIRCULAR.
+ *   * Cross-role agreement is NOT re-proved here. I3 proved it (P3-t field
+ *     composition, P5-pin agreement-on-share, P6 prekey authenticity). This
+ *     model plays both roles in one process, which is exactly the
+ *     instantiation of "both sides hold the same skEc, skPq and ad".
+ *   * OT prekey erasure is I3's P8-ot input; here it is the structural fact
+ *     that `pqss` never leaves the process. Control (C) removes that erasure
+ *     and the composed FS property fails, so the erasure is load-bearing.
+ *   * The KEM is the IND-CCA interface: the encapsulator draws `pqss` and the
+ *     decapsulator obtains it. Modelling ML-KEM as public-key encryption would
+ *     let the adversary choose the victim's shared secret, which ML-KEM
+ *     prevents (the correction recorded in continuation-2 section 12.4).
+ *
+ * FOUR GAUGES, four payloads, independent processes:
+ *
+ *   (A) I4-COMP-02 - composed initial forward secrecy.
+ *       Establishment, then epoch-1 ratchet, then advance to epoch 2. The
+ *       phase-1 disclosure is deliberately harsh: every long-term secret the
+ *       responder retains (signed-prekey secret `ssk`), the initiator's
+ *       ephemeral DH exponent `ek`, BOTH epoch-1 ratchet DH exponents (a, b),
+ *       the epoch-1 RECEIVING chain, and the whole persisted epoch-2 state
+ *       (root2, auth2, cks2). The epoch-1 message key must survive, because
+ *       the one-time prekey secret was deleted at establishment and the
+ *       sending chain was dropped at advance.
+ *
+ *   (B) I4-COMP-03 - composed post-compromise recovery.
+ *       Everything in the epoch-1 state is disclosed - root1, both chains,
+ *       both DH exponents, the one-time prekey secret, the signed-prekey
+ *       secret and the initiator's ephemeral. A fresh epoch-2 DH exchange then
+ *       happens. The epoch-2 message key must be secret.
+ *
+ *   (C) CONTROL for (A): the one-time prekey secret is also disclosed (as if
+ *       it had been retained). Expected: payload leaks.
+ *   (D) CONTROL for (B): the epoch-2 step reuses the epoch-1 DH instead of a
+ *       fresh one. Expected: payload leaks.
+ *
+ * Non-vacuity. (C) and (D) are not decoration: they prove that this model can
+ * CONSTRUCT the epoch-1 and epoch-2 message keys at all. If (A) or (B) were
+ * secretly unbuildable, (C) or (D) could not leak.
+ *
+ * NOT CLAIMED. Computational security; unbounded epochs; anything about LR
+ * initialised sessions (I3 P8-lr is refuted by design, so composition here is
+ * stated for OT-established sessions only); state atomicity and rollback (I7).
+ *************************************************************)
+
+type G.
+type exponent.
+
+const g: G [data].
+fun exp(G, exponent): G.
+equation forall x: exponent, y: exponent; exp(exp(g, x), y) = exp(exp(g, y), x).
+
+free c: channel.
+
+fun h(bitstring): bitstring.
+fun senc(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring; sdec(senc(m, k), k) = m.
+
+free payloadA: bitstring [private].
+free payloadB: bitstring [private].
+free payloadC: bitstring [private].
+free payloadD: bitstring [private].
+
+free ad: bitstring.
+free l_init: bitstring.
+free l_rk: bitstring.
+free l_auth: bitstring.
+free l_sendB: bitstring.
+free l_sendA: bitstring.
+free l_mk: bitstring.
+
+query attacker(payloadA).
+query attacker(payloadB).
+query attacker(payloadC).
+query attacker(payloadD).
+
+process
+  (* ---------------------------------------------------------------------
+   * (A) I4-COMP-02: composed initial forward secrecy, OT-established.
+   * ------------------------------------------------------------------ *)
+  !(
+    new ek: exponent;             (* initiator ephemeral, I3 A1 *)
+    new ssk: exponent;            (* responder signed-prekey secret, RETAINED *)
+    new pqss: bitstring;          (* one-time prekey secret, DELETED on use *)
+    let skEc = exp(exp(g, ssk), ek) in
+    let rk0 = h((skEc, pqss, ad, l_init)) in
+    (* epoch 1: both sides draw a fresh ratchet DH *)
+    new a: exponent;
+    new b: exponent;
+    let dh1 = exp(exp(g, b), a) in
+    let root1 = h((rk0, dh1, l_rk)) in
+    let auth1 = h((root1, l_auth)) in
+    let cks1 = h((root1, l_sendB)) in
+    let ckr1 = h((root1, l_sendA)) in
+    let mk1 = h((cks1, l_mk)) in
+    out(c, senc(payloadA, mk1));
+    (* advance(2, fresh DH, adoptSend = true): root and sending chain replaced *)
+    new a2: exponent;
+    new b2: exponent;
+    let dh2 = exp(exp(g, b2), a2) in
+    let root2 = h((root1, dh2, l_rk)) in
+    let auth2 = h((root2, l_auth)) in
+    let cks2 = h((root2, l_sendB)) in
+    (* phase-1 disclosure: long-term + retained SPK + every epoch-1 classical
+       DH secret + the retained receiving chain + the epoch-2 state. *)
+    out(c, (ssk, ek, a, b, ckr1, root2, auth2, cks2))
+  )
+  |
+  (* ---------------------------------------------------------------------
+   * (B) I4-COMP-03: composed post-compromise recovery.
+   * ------------------------------------------------------------------ *)
+  !(
+    new ek: exponent;
+    new ssk: exponent;
+    new pqss: bitstring;
+    let skEc = exp(exp(g, ssk), ek) in
+    let rk0 = h((skEc, pqss, ad, l_init)) in
+    new a: exponent;
+    new b: exponent;
+    let dh1 = exp(exp(g, b), a) in
+    let root1 = h((rk0, dh1, l_rk)) in
+    let auth1 = h((root1, l_auth)) in
+    let cks1 = h((root1, l_sendB)) in
+    let ckr1 = h((root1, l_sendA)) in
+    (* FULL epoch-1 compromise, including establishment material. *)
+    out(c, (ssk, ek, pqss, a, b, root1, auth1, cks1, ckr1));
+    (* a fresh DH step, then the epoch-2 message key *)
+    new a2: exponent;
+    new b2: exponent;
+    let dh2 = exp(exp(g, b2), a2) in
+    let root2 = h((root1, dh2, l_rk)) in
+    let cks2 = h((root2, l_sendB)) in
+    let mk2 = h((cks2, l_mk)) in
+    out(c, senc(payloadB, mk2))
+  )
+  |
+  (* ---------------------------------------------------------------------
+   * (C) CONTROL for (A): the one-time prekey secret is retained.
+   * ------------------------------------------------------------------ *)
+  !(
+    new ek: exponent;
+    new ssk: exponent;
+    new pqss: bitstring;
+    let skEc = exp(exp(g, ssk), ek) in
+    let rk0 = h((skEc, pqss, ad, l_init)) in
+    new a: exponent;
+    new b: exponent;
+    let dh1 = exp(exp(g, b), a) in
+    let root1 = h((rk0, dh1, l_rk)) in
+    let cks1 = h((root1, l_sendB)) in
+    let mk1 = h((cks1, l_mk)) in
+    out(c, senc(payloadC, mk1));
+    out(c, (ssk, ek, a, b, pqss))
+  )
+  |
+  (* ---------------------------------------------------------------------
+   * (D) CONTROL for (B): the epoch-2 step reuses the epoch-1 DH.
+   * ------------------------------------------------------------------ *)
+  !(
+    new ek: exponent;
+    new ssk: exponent;
+    new pqss: bitstring;
+    let skEc = exp(exp(g, ssk), ek) in
+    let rk0 = h((skEc, pqss, ad, l_init)) in
+    new a: exponent;
+    new b: exponent;
+    let dh1 = exp(exp(g, b), a) in
+    let root1 = h((rk0, dh1, l_rk)) in
+    let cks1 = h((root1, l_sendB)) in
+    out(c, (ssk, ek, pqss, a, b, root1, cks1));
+    let root2 = h((root1, dh1, l_rk)) in
+    let cks2 = h((root2, l_sendB)) in
+    let mk2 = h((cks2, l_mk)) in
+    out(c, senc(payloadD, mk2))
+  )
