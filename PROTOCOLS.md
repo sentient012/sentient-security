@@ -180,3 +180,27 @@ equal counter and different manifest: substitution; greater: accepted and republ
 `rekeyDue: true` is part of the hashed state only when set (states without it hash as in 0.7.0). Set by a change
 containing `leave`, `decline` or `revoke` that does not also rekey; cleared by `rekey`. While set, changes with
 `record`, `attribute`, `invite` or `accept` ops and no `rekey` are refused (`rekey_due`).
+
+## Scanner key configuration (sentient-business-attachment-scanner-config-v1, post-audit Category D)
+
+The malware scanner's hybrid public key is distributed as a signed configuration, never as a bare row. Signing
+input: `utf8("sentient-business-attachment-scanner-config-v1/config") || 0x00 || canonical(config)` with the hybrid
+Ed25519 + ML-DSA-65 root key (`signHybrid`), both signatures required on verification.
+
+```
+config    = { v, version, policy, currentKeyId,
+              keys: [{ keyId, purpose, x25519PublicKey, mlKemPublicKey, notBefore, notAfter, revokedAt? }],
+              notBefore, notAfter, operators: { scanner } }
+document  = { config, signature: { ed25519, mlDsa } }
+```
+
+* The root public key is compiled into the app and the Business Terminal; the root private key is offline. The
+  database stores and serves the signed document and cannot mint one.
+* `purpose` must be `business-attachment-scan`; a key bound to anything else is refused.
+* Clients refuse: a malformed document, a signature that fails under either root algorithm, a configuration
+  outside its validity window, a key that is revoked, expired, not yet valid or mis-scoped, a version older than
+  the one last accepted (rollback), the accepted version with different content (equivocation), and a policy
+  weakened from `required` to `optional`.
+* The attachment key box (`sentient-business-scan-v1`) is unchanged: it carries only the one file's
+  `fileKey || nonce`, the `uploadId`, the `scannerKeyId` and a 10-minute expiry, sealed to the scanner's hybrid
+  KEM key. The scanner therefore never receives more than one file's key, and the backend can open none of them.
