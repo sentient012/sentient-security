@@ -59,7 +59,10 @@ export function createConsumerStageRunner(deps) {
        * expanded file count stays in the receipt so the two selections can be compared.
        */
       const expandedLength = command.length;
-      const MAX_COMMAND_LENGTH = 28000;
+      // The harness runs the check through a shell, and cmd.exe caps a command line at 8,191 characters (not the
+      // 32,767 CreateProcess limit). Measured: an 18,571-character argv already failed with "The command line is too
+      // long" before the child started.
+      const MAX_COMMAND_LENGTH = 7000;
       if (expandedLength > MAX_COMMAND_LENGTH) {
         const dir = String(stage.files.dir ?? ".").replace(/\\/g, "/");
         const globs = (stage.files.patterns ?? []).map((pattern) => quoteWord(`${dir}/${pattern}`));

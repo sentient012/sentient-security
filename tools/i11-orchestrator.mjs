@@ -473,7 +473,7 @@ function runStage(stage, ctx) {
     // same matched files run through a short argv.
     let selection = { mode: "expanded", files: files.length };
     let args = [process.execPath, "--test", ...files];
-    if (args.join(" ").length > 28000) {
+    if (args.join(" ").length > 7000) {
       const dir = String(stage.files.dir ?? ".").replace(/\\/g, "/");
       const globs = (stage.files.patterns ?? []).map((pattern) => `${dir}/${pattern}`);
       selection = { mode: "glob", files: files.length, globs };
