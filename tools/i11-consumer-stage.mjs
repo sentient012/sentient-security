@@ -43,12 +43,29 @@ export function createConsumerStageRunner(deps) {
 
     // The command the stage would have run unisolated, as one shell string.
     let command = null;
+    let fileSelection = null;
     if (stage.files) {
       const files = expandFiles(`${repoDir}/${stage.files.dir ?? "."}`, stage.files.patterns ?? []);
       if (!files.length) {
         return { ...base, status: "not-applicable", detail: `no file matched ${(stage.files.patterns ?? []).join(", ")} in ${repoDir}/${stage.files.dir ?? "."}: the suite this stage names does not exist in this source`, startedAt: started };
       }
       command = [quoteWord(process.execPath), "--test", ...files.map(quoteWord)].join(" ");
+      fileSelection = { mode: "expanded", files: files.length };
+      /*
+       * Windows caps a command line at 32,767 characters, and the application stage names ~330 test files by absolute
+       * path: the process never started ("The command line is too long", exit 1, zero output) and the stage read that
+       * as "the isolated run did not complete". That is a runner defect, not a test failure, and it must not be
+       * reported as one. Node expands a glob itself, so the same matched files run through a 30-character argv. The
+       * expanded file count stays in the receipt so the two selections can be compared.
+       */
+      const expandedLength = command.length;
+      const MAX_COMMAND_LENGTH = 28000;
+      if (expandedLength > MAX_COMMAND_LENGTH) {
+        const dir = String(stage.files.dir ?? ".").replace(/\\/g, "/");
+        const globs = (stage.files.patterns ?? []).map((pattern) => quoteWord(`${dir}/${pattern}`));
+        command = [quoteWord(process.execPath), "--test", ...globs].join(" ");
+        fileSelection = { mode: "glob", files: files.length, globs, expandedCommandLength: expandedLength, commandLength: command.length };
+      }
     } else if ((stage.steps ?? []).length) {
       command = stage.steps.map((raw) => raw.map((part) => quoteWord(substitute(part, tokens))).join(" ")).join(" && ");
     }
@@ -124,6 +141,7 @@ export function createConsumerStageRunner(deps) {
       status,
       detail,
       steps: [{ command: `[isolated] ${command}`, exit: check?.exitCode ?? exit, ms, timedOut }],
+      fileSelection,
       exitCode: check?.exitCode ?? exit,
       counts,
       consumer: consumer

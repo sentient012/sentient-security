@@ -468,9 +468,20 @@ function runStage(stage, ctx) {
         finishedAt: new Date().toISOString(),
       };
     }
-    const { exit: stepExit, text, ms, timedOut } = runStep([process.execPath, "--test", ...files], cwd, timeoutMs, stageEnv);
-    combined += `$ node --test ${files.length} file(s)\n${text}\n`;
-    steps.push({ command: `node --test (${files.length} files)`, exit: stepExit, ms, timedOut });
+    // Windows caps a command line at 32,767 characters, so a stage that names hundreds of files by absolute path would
+    // never start (it fails with "The command line is too long" and no test output). Node expands a glob itself, so the
+    // same matched files run through a short argv.
+    let selection = { mode: "expanded", files: files.length };
+    let args = [process.execPath, "--test", ...files];
+    if (args.join(" ").length > 28000) {
+      const dir = String(stage.files.dir ?? ".").replace(/\\/g, "/");
+      const globs = (stage.files.patterns ?? []).map((pattern) => `${dir}/${pattern}`);
+      selection = { mode: "glob", files: files.length, globs };
+      args = [process.execPath, "--test", ...globs];
+    }
+    const { exit: stepExit, text, ms, timedOut } = runStep(args, cwd, timeoutMs, stageEnv);
+    combined += `$ node --test ${files.length} file(s)${selection.mode === "glob" ? ` via glob ${selection.globs.join(" ")}` : ""}\n${text}\n`;
+    steps.push({ command: `node --test (${files.length} files, ${selection.mode})`, exit: stepExit, ms, timedOut });
     if (timedOut) interrupted = true;
     exit = stepExit;
   }
