@@ -323,6 +323,13 @@ try {
           // a manifest that (correctly) still declares the published package.
           SENTIENT_SECURITY_PACKAGE_ROOT: pkgDir,
           SENTIENT_SECURITY_EXPECTED_VERSION: receipt.resolved?.version ?? "",
+          // The consumers' own staged-run contract (tools/staged-consumer.mjs and the package-identity guards in both
+          // repositories): SENTIENT_SECURITY_EXPECT is the version a staged tree must resolve, and
+          // SENTIENT_SECURITY_STAGED_TARBALL is the archive it came from. Without them a staged install is ignored —
+          // the guards either skip (asserting nothing) or compare the isolated 0.13.0 against the manifest's 0.12.0
+          // pin, which is a correct refusal caused by a missing environment variable, not by the code under test.
+          SENTIENT_SECURITY_EXPECT: receipt.resolved?.version ?? "",
+          SENTIENT_SECURITY_STAGED_TARBALL: candidate,
         },
       });
       const out = `${result.stdout ?? ""}${result.stderr ?? ""}`;
