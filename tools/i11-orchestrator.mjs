@@ -160,6 +160,9 @@ export function stageInputsDigest({ stage, tokens, toolDigest }) {
     files: stage.files ?? null,
     builtin: stage.builtin ?? null,
     expectExit: stage.expectExit ?? 0,
+    // Only recorded when the stage declares it: deferral changes WHEN a stage runs, not what it verifies, so a stage
+    // that gains it does not invalidate a receipt collected under the same definition.
+    ...(stage.deferred ? { deferred: true } : {}),
     sources: tokens.sourceIdentities,
     candidate: tokens.candidateSha256,
     tool: toolDigest,
@@ -721,6 +724,11 @@ if (isMain) {
   })();
 
   const planned = stageManifest.stages.filter((s) => (only.length === 0 || only.includes(s.id)) && !skip.has(s.id));
+  // A stage that CONSUMES other stages' evidence (the release gate reads the receipt directory) is `deferred`: it runs
+  // after every stage that produces evidence, whatever order the manifest happens to list them in. Relying on list
+  // order is how the gate came to read a directory that was only two thirds written and refused four receipts that the
+  // remaining stages then produced.
+  const ordered = [...planned.filter((s) => !s.deferred), ...planned.filter((s) => s.deferred)];
   const results = [];
   const ctx = {
     repos,
@@ -772,7 +780,7 @@ if (isMain) {
   results.push(identityResult);
   console.log(`${identityResult.status === "passed" ? "PASS" : "FAIL"} [source] ${identityResult.id} :: ${identityResult.detail.slice(0, 160)}`);
 
-  for (const stage of planned) {
+  for (const stage of ordered) {
     const inputsDigest = stageInputsDigest({ stage, tokens, toolDigest });
     const prior = resumable.get(stage.id);
     if (prior && prior.status === "passed" && prior.inputsDigest === inputsDigest) {

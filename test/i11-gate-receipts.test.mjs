@@ -496,6 +496,26 @@ test("gate receipts: the orchestrator materialises the receipt directory the gat
   }
 });
 
+test("gate receipts: a deferred stage runs after the evidence stages, whatever order the manifest lists", () => {
+  const fx = fixture();
+  try {
+    const stages = writeStages(fx, [
+      // Declared FIRST and required to run LAST. This is the exact shape that failed in the real run: the gate was
+      // listed before four stages that produce the receipts it reads, so it refused four receipts that were written
+      // immediately afterwards.
+      { id: "deferred-reader", title: "reads later evidence", category: "release-gate", deferred: true, repo: "app", steps: [["node", "-e", RECEIPT_READER, "{{out}}/gate-receipts/later-suite.log", "{{out}}/gate-receipts/later-suite.exit"]], mandatory: true },
+      { id: "later-suite", title: "evidence", category: "synthetic", repo: "app", steps: [["node", "-e", "console.log('# tests 2');console.log('# pass 2')"]], mandatory: true },
+    ]);
+    const { exit, stdout } = runOrchestrator(fx, stages);
+    assert.equal(exit, 0, stdout);
+    const receipt = JSON.parse(readFileSync(path.join(fx.out, "orchestrator-receipt.json"), "utf8"));
+    const order = receipt.stages.map((s) => s.id);
+    assert.ok(order.indexOf("later-suite") < order.indexOf("deferred-reader"), `deferred stage ran too early: ${order.join(", ")}`);
+  } finally {
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
 test("gate receipts: a mandatory stage that failed is still expected, and produces no receipt", () => {
   const fx = fixture();
   try {
