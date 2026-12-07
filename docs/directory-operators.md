@@ -20,6 +20,16 @@ Clients never weaken a pinned policy.
    (`tools/directory-operator.mjs sign`) naming your relay and, once a relay is independent, `relay-required`.
 3. Keep TLS and the runtime updated; do not add logging of request metadata. Publish your own operating statement.
 
+## Directory index (VOPRF lookup) key rotation
+
+`tools/directory-index-operator.mjs` (see `docs/directory-index-keys.md`): `key` -> `init` (v1) -> `sign` with the offline
+directory root -> deploy as `KT_DIRECTORY_INDEX_CONFIG` + `KT_DIRECTORY_INDEX_KEYS` (+ the public `KT_DIRECTORY_ROOT`).
+A planned rotation adds the new key at the next index version, keeps the previous one as a bounded `overlap` (default 14
+days, maximum 90) and lets the directory republish entries; an emergency rotation revokes the compromised key in the
+same signed version with no legacy fallback. kt-log activates the new generation only after the directory reports every
+account migrated, and retires the withdrawn one afterwards. The gateway configuration and the index key configuration
+are independent documents signed by the same root.
+
 ## Gateway key rotation
 
 `tools/directory-operator.mjs gateway-key <newId> <dir>` -> add the new secret to `OBLIVIOUS_GATEWAY_KEYS` next to the old

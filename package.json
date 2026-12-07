@@ -46,6 +46,8 @@
     "docs/directory-privacy.md",
     "tools/directory-operator.mjs",
     "docs/directory-operators.md",
+    "docs/directory-index-keys.md",
+    "tools/directory-index-operator.mjs",
     "tools/oblivious-relay-worker.mjs",
     "docs/secret-host.md",
     "docs/operations/least-privilege-roles.md",
@@ -202,6 +204,10 @@
     "./session/witness": {
       "types": "./dist/experimental/witness.d.ts",
       "default": "./dist/experimental/witness.js"
+    },
+    "./session/directory-index-keys": {
+      "types": "./dist/experimental/directory-index-keys.d.ts",
+      "default": "./dist/experimental/directory-index-keys.js"
     },
     "./session/checkpoint-state": {
       "types": "./dist/experimental/checkpoint-state.d.ts",

@@ -161,6 +161,11 @@ export function detectSplitView(a: SignedTreeHead, b: SignedTreeHead, logKey: Lo
 const VOPRF = ristretto255_oprf.voprf;
 export const DIRECTORY_INDEX_PROTOCOL = "sentient-kt-index-voprf-ristretto255-sha512-v1" as const;
 const indexInput = (accountId: string) => utf8ToBytes(`${DIRECTORY_INDEX_PROTOCOL}|${accountId}`);
+/**
+ * The exact bytes an index is computed over (domain-separated by the protocol id). Exported so the key-lifecycle
+ * module (directory-index-keys.ts) evaluates the SAME construction without duplicating the encoding.
+ */
+export const directoryIndexInput = (accountId: string): Uint8Array => indexInput(accountId);
 
 export type DirectoryOprfKeys = { secretKey: string; publicKey: string };
 

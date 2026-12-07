@@ -30,6 +30,16 @@ Software needed once B exists: B's deployment (same function, own secret), a pin
 chained client computation (two calls to the existing blind/finalize functions), the append-authorization RPC and the
 re-index migration. Until then this path is not enabled and nothing claims operator-private lookups.
 
+## Key rotation (added 2026-12-07, Task F1)
+
+The lookup key is no longer a single static secret with no rotation path. It lives in a signed, versioned key set
+(`sentient-kt-index-keys-v1`, `session/directory-index-keys`) authenticated by the same offline directory root that
+signs the gateway configuration: key ids, index generations, activation, planned and emergency rotation, expiry,
+revocation, retirement, freshness and rollback prevention. A rotation changes every index, so the directory
+republishes entries under the new generation (append-only) and serves the new one only once the migration is complete;
+the previous generation keeps answering during a bounded overlap. See `docs/directory-index-keys.md` for the
+architecture, the operator procedure and the exact fail-closed list.
+
 ## Stronger alternatives evaluated
 * PIR (e.g. SimplePIR/DoublePIR): hides the queried index from a single operator; costs MBs per query at this log size
   growth and needs new server infrastructure — not deployable without new paid resources.
