@@ -204,3 +204,39 @@ document  = { config, signature: { ed25519, mlDsa } }
 * The attachment key box (`sentient-business-scan-v1`) is unchanged: it carries only the one file's
   `fileKey || nonce`, the `uploadId`, the `scannerKeyId` and a 10-minute expiry, sealed to the scanner's hybrid
   KEM key. The scanner therefore never receives more than one file's key, and the backend can open none of them.
+
+## Scan receipts (sentient-business-attachment-scan-receipt-v1, post-audit Category D final completion)
+
+The scanner's verdict is authenticated by a receipt it signs. The `business-attachments` Edge Function accepts a
+verdict only with a receipt that verifies, and its attachment-release boundary (`authorizeFetch`, used by both
+`download` and `download_url`) releases a scan-claimed attachment only while that receipt still verifies.
+
+Signing input: `utf8("sentient-business-attachment-scan-receipt-v1/receipt") || 0x00 || canonical(receipt)` with the
+scanner's hybrid Ed25519 + ML-DSA-65 **receipt** key (`signHybrid`); both signatures are required on verification.
+
+```
+receipt   = { v, receiptId, receiptKeyId, attachmentId, organizationId,
+              scanner: { operator, scanKeyId, configVersion },
+              operation: { type: "attachment-upload-scan", uploadId },
+              ciphertextSha256, verdict: "clean" | "infected",
+              issuedAt, expiresAt }
+document  = { receipt, signature: { ed25519, mlDsa } }
+```
+
+* Receipt keys are published in the scanner configuration's `receiptKeys`, with `purpose`
+  `business-attachment-scan-receipt`, and are authenticated by the same pinned hybrid root as the configuration
+  itself. The scanner's X25519 + ML-KEM-768 key (`business-attachment-scan`) is never accepted as a receipt key:
+  encryption keys are not reused for signing.
+* `attachmentId` is the attachment row the recipient downloads; `operation.uploadId` is the client upload the key
+  box was sealed for. Both are required, so a receipt cannot be moved to another attachment or scan operation.
+* `ciphertextSha256` is the lowercase hex SHA-256 of the exact bytes handed to the scanner. The through-function
+  download path re-hashes the bytes it serves and refuses a mismatch.
+* `organizationId` binds the receipt to the organization that owns the conversation.
+* Freshness: the lifetime may not exceed 8 days, the receipt must be valid when it is checked, and it may not
+  expire before the attachment's 7-day retention does.
+* Refused: malformed receipt, either signature half failing, an unauthorised / revoked / expired / not-yet-valid /
+  mis-scoped receipt key, an attachment, operation, organization, content or verdict mismatch, an expired or
+  overlong window, a configuration that is not authentic, and an unprovisioned pinned root.
+* A deployment with no scanner records no scan claim at all; such an attachment is delivered as unscanned and is
+  never represented as scanned. Rows recorded before receipts existed are refused unless the operator sets the
+  explicit `ATTACHMENT_SCAN_RECEIPTS=legacy_grace` migration window, which cannot cover rows written afterwards.
