@@ -33,7 +33,7 @@
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -189,6 +189,130 @@ export function parseTestCounts(text) {
     cancelled: num("cancelled"),
     todo: num("todo"),
   };
+}
+
+/* -------------------------------------------------------------------------------------------------------------- */
+/* Gate receipts (the Category C gate's evidence directory)                                                        */
+/* -------------------------------------------------------------------------------------------------------------- */
+
+/**
+ * The receipt directory the Category C release gate reads, and the index written beside it.
+ *
+ * WHY THIS EXISTS
+ *   The gate can only be satisfied by durable receipts for the exact artifact and sources it is asked about. That
+ *   directory used to be produced by an out-of-band step in the reconciliation procedure (`node -e "..."` copying
+ *   `<id>.log`/`<id>.exit` out of a run). A run that did not repeat the step passed the gate a directory that did not
+ *   exist, and the gate correctly refused twenty required receipts - a wiring gap that made a verified run look like a
+ *   failed one. The orchestrator now derives its own receipt directory from the stage results of THIS run, so no
+ *   caller can forget to, and no caller can point the gate at evidence from a different run.
+ *
+ * WHAT MAY BECOME A RECEIPT (a contract, not a convenience)
+ *   * A gate receipt is POSITIVE verification evidence bound to a test inventory, so only a stage that expects exit 0
+ *     can produce one.
+ *   * A stage whose contract is a REFUSAL (`expectExit: "nonzero"`) exits non-zero when it SUCCEEDS. Writing it as a
+ *     test receipt would report a correct refusal as a failed test.
+ *   * An OPTIONAL stage (`mandatory: false`) is not release evidence; it is recorded in the index with its status.
+ *   * "Not materialised" is never "not expected": every mandatory exit-0 stage stays in the index's expected set, so a
+ *     stage that failed, was interrupted, skipped or lost its log produces NO receipt while the gate still refuses the
+ *     absent evidence (`payload.expectedReceipts` carries that set into the manifest).
+ *   * Nothing is fabricated: a receipt is written only when the log it copies is present AND its digest equals the
+ *     digest the stage receipt recorded.
+ */
+export const GATE_RECEIPT_DIR = "gate-receipts";
+export const GATE_RECEIPT_INDEX = "INDEX.json";
+
+/** Decide what a single stage result may contribute to the gate receipt directory. */
+export function gateReceiptContract(result, definition = {}) {
+  const expectExit = definition.expectExit ?? 0;
+  // Identity/stability/builtin/external stages have no captured log: their evidence IS the orchestrator receipt.
+  const producesLog = Boolean(definition.steps || definition.files || definition.consumerPackage);
+  if (!producesLog) return { expected: false, materialized: false, reason: "the stage's evidence is the orchestrator receipt itself, not a log" };
+  const mandatory = result.mandatory !== false;
+  if (expectExit !== 0) {
+    return { expected: false, materialized: false, reason: `refusal contract (expectExit ${expectExit}): a correct refusal exits non-zero and is not a test outcome` };
+  }
+  if (!mandatory) return { expected: false, materialized: false, reason: `optional stage (status ${result.status}): not release evidence` };
+  if (!result.log || typeof result.exitCode !== "number") {
+    return { expected: true, materialized: false, reason: `mandatory stage recorded no log or no exit code (status ${result.status})` };
+  }
+  if (result.status !== "passed") {
+    return { expected: true, materialized: false, reason: `mandatory stage did not pass (status ${result.status}): no receipt is fabricated for it` };
+  }
+  return { expected: true, materialized: true, reason: "mandatory verification stage passed" };
+}
+
+/**
+ * Rebuild `<out>/gate-receipts` from the stage results of one run.
+ *
+ * The directory is rewritten, not appended to: it is derived evidence, and a receipt left over from an earlier pass
+ * would let the gate read a stage that this run did not perform. A reused stage is honoured only through the log path
+ * recorded by the run it was reused from (`resumeDir`), and only when that log still hashes to the recorded digest.
+ */
+export function materializeGateReceipts({ stageResults, definitions = new Map(), out, resumeDir = null, candidate = null, claimed = null }) {
+  const gateDir = path.join(out, GATE_RECEIPT_DIR);
+  mkdirSync(gateDir, { recursive: true });
+  for (const file of readdirSync(gateDir)) {
+    if (/\.(log|exit)$/.test(file)) {
+      try { unlinkSync(path.join(gateDir, file)); } catch { /* a file we cannot remove is reported by its absence below */ }
+    }
+  }
+  const roots = [out, resumeDir].filter(Boolean).map((dir) => path.resolve(dir));
+  const rows = [];
+  const written = [];
+  for (const result of stageResults) {
+    const definition = definitions.get(result.id) ?? {};
+    const contract = gateReceiptContract(result, definition);
+    const row = {
+      id: result.id,
+      category: result.category ?? null,
+      mandatory: result.mandatory !== false,
+      status: result.status ?? null,
+      expectExit: definition.expectExit ?? 0,
+      exitCode: typeof result.exitCode === "number" ? result.exitCode : null,
+      logDigest: result.logDigest ?? null,
+      inputsDigest: result.inputsDigest ?? null,
+      reused: result.reused === true,
+      expectedReceipt: contract.expected,
+      receipt: false,
+      reason: contract.reason,
+    };
+    if (contract.materialized) {
+      // The log is copied only from a path whose digest equals the one the stage receipt recorded. A missing or
+      // modified log yields no receipt and an explicit reason, never a silent pass.
+      const resolved = roots
+        .map((root) => path.resolve(root, result.log))
+        .find((file) => existsSync(file) && digestFile(file) === result.logDigest);
+      if (!resolved) {
+        row.reason = "the stage log is absent or no longer matches the digest in its receipt: no receipt is fabricated";
+        rows.push(row);
+        continue;
+      }
+      writeFileSync(path.join(gateDir, `${result.id}.log`), readFileSync(resolved));
+      writeFileSync(path.join(gateDir, `${result.id}.exit`), `EXIT=${result.exitCode}\n`);
+      row.receipt = true;
+      row.sourceLog = resolved.replace(/\\/g, "/");
+      written.push(result.id);
+    }
+    rows.push(row);
+  }
+  const index = {
+    schema: "sentient-i11-gate-receipt-index-v1",
+    generatedAt: new Date().toISOString(),
+    statement:
+      "Derived from the stage receipts of one orchestrator run. Each entry names the stage that produced it, the digest of the log it was copied from, whether a receipt was expected and why one was or was not materialised. Nothing here is invented: a receipt exists only for a mandatory exit-0 stage that passed whose log digest matched.",
+    candidate,
+    sources: claimed,
+    resume: resumeDir ? path.resolve(resumeDir).replace(/\\/g, "/") : null,
+    summary: {
+      stages: rows.length,
+      expected: rows.filter((row) => row.expectedReceipt).length,
+      materialized: rows.filter((row) => row.receipt).length,
+    },
+    rows,
+  };
+  const indexPath = path.join(gateDir, GATE_RECEIPT_INDEX);
+  writeFileSync(indexPath, `${JSON.stringify(index, null, 2)}\n`);
+  return { dir: gateDir, indexPath, index, written, digest: digestFile(indexPath) };
 }
 
 /** Expand `<dir>/*pattern` / `*substring*` against a directory. Returns sorted absolute paths. */
@@ -613,6 +737,24 @@ if (isMain) {
 
   console.log(`orchestrator: ${planned.length} stage(s); identities ${identities.ok ? "verified" : "PROBLEMS"}${identities.ok ? "" : ` (${identities.problems.length})`}`);
 
+  // The gate's evidence directory is rebuilt from this run's stage results before every stage, so a stage that reads it
+  // (the Category C gate) always sees the evidence of the stages that already completed - and never a directory that a
+  // previous pass happened to leave behind. This replaces the out-of-band copy step in the reconciliation procedure.
+  const definitions = new Map(stageManifest.stages.map((stage) => [stage.id, stage]));
+  const resumeDir = arg("resume", null) ? path.dirname(path.resolve(arg("resume"))) : null;
+  let gateReceipts = null;
+  const refreshGateReceipts = () => {
+    gateReceipts = materializeGateReceipts({
+      stageResults: results,
+      definitions,
+      out,
+      resumeDir,
+      candidate: artifact ? { path: candidate, sha256: sha256(artifact), bytes: artifact.length } : null,
+      claimed,
+    });
+    return gateReceipts;
+  };
+
   // The identity stage is not optional: a receipt that cannot name the source it verified is not evidence.
   const identityResult = {
     id: "source-identity",
@@ -636,6 +778,7 @@ if (isMain) {
     if (prior && prior.status === "passed" && prior.inputsDigest === inputsDigest) {
       const reused = { ...prior, reused: true, reusedFrom: { receipt: arg("resume"), inputsDigest } };
       results.push(reused);
+      refreshGateReceipts();
       console.log(`REUSE [${stage.category}] ${stage.id} :: identical inputs and artifact; prior result reused`);
       continue;
     }
@@ -647,9 +790,12 @@ if (isMain) {
     if (staleNote) result.detail = `${result.detail}${staleNote}`;
     results.push(result);
     ctx.stageResults = results;
+    refreshGateReceipts();
     const tag = result.status === "passed" ? "PASS" : result.status === "skipped" ? "SKIP" : "FAIL";
     console.log(`${tag} [${stage.category}] ${stage.id} :: ${String(result.detail).slice(0, 200)}`);
   }
+
+  refreshGateReceipts();
 
   // A repository that moved mid-run invalidates anything measured against it.
   const after = verifyIdentities({ repos: { security: repos.security, app: repos.app, website: repos.website }, claimed, allowDirty: true });
@@ -717,6 +863,14 @@ if (isMain) {
       arch: process.arch,
       npm: (() => { try { return execFileSync("npm", ["--version"], { encoding: "utf8", shell: process.platform === "win32" }).trim(); } catch { return null; } })(),
     },
+    gateReceipts: gateReceipts
+      ? {
+          dir: path.relative(out, gateReceipts.dir).split(path.sep).join("/"),
+          expected: gateReceipts.index.summary.expected,
+          materialized: gateReceipts.index.summary.materialized,
+          indexDigest: gateReceipts.digest,
+        }
+      : null,
     stages: results,
     summary: {
       stages: results.length,

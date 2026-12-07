@@ -45,6 +45,26 @@ import path from "node:path";
 export const GATE_SCHEMA = "sentient-coordinated-release-gate-v1";
 export const MANIFEST_SCHEMA = "sentient-coordinated-release-v1";
 
+/**
+ * The index the orchestrator writes beside the gate receipts (`tools/i11-orchestrator.mjs`). It is not a receipt: it
+ * records which stages the run EXPECTED to produce one, so an absent receipt is a finding even when neither the run nor
+ * the manifest lists it. Without it, "a mandatory suite never ran" and "a mandatory suite was never required" look the
+ * same to the gate.
+ */
+export const RECEIPT_INDEX_FILE = "INDEX.json";
+
+/** Read the receipt index if the receipts directory carries one. Absent or unreadable is `null`, never a silent pass. */
+function readReceiptIndex(receiptsDir) {
+  if (!receiptsDir) return null;
+  const file = path.join(receiptsDir, RECEIPT_INDEX_FILE);
+  if (!existsSync(file)) return null;
+  try {
+    return { index: JSON.parse(readFileSync(file, "utf8")), digest: sha256(readFileSync(file)) };
+  } catch {
+    return null;
+  }
+}
+
 /** The 28 mandated rejection cases. A check's `case` field names the one it enforces. */
 export const REJECTION_CASES = [
   "security-commit",
@@ -322,6 +342,31 @@ export function verifyManifest({ manifest, actual, mode, now = new Date(), maxRe
     }
   }
 
+  // ---- 17b. receipts the run was required to produce ------------------------------------------------------------
+  // A mandatory verification stage stays required even when no receipt exists for it: absence is the finding, not an
+  // exemption. This is the difference between "the suite passed" and "the suite was never required".
+  for (const id of p.expectedReceipts || []) {
+    if (!receipts.some((r) => r.id === id)) fail(findings, "missing-receipt", `${id} is a mandatory verification stage with no receipt in the manifest`);
+  }
+  // ---- 17c. the receipt index's correspondence ----------------------------------------------------------------
+  // The index is the run's own account of what it produced, so it is checked against the artifact and the sources this
+  // gate actually measured: a receipt directory from another candidate or another commit authorizes nothing.
+  const receiptIndex = a.receiptIndex ?? null;
+  if (receiptIndex) {
+    if (receiptIndex.candidate?.sha256 && receiptIndex.candidate.sha256 !== measuredArchive.sha256) {
+      fail(findings, "stale-receipt", `the receipt index was produced against candidate ${String(receiptIndex.candidate.sha256).slice(0, 12)}, not this archive`);
+    }
+    for (const [label, commit] of Object.entries(receiptIndex.sources || {})) {
+      const measuredCommit = a[label]?.commit;
+      if (commit && measuredCommit && commit !== measuredCommit) {
+        fail(findings, "stale-receipt", `the receipt index names ${label} ${String(commit).slice(0, 12)} but HEAD is ${String(measuredCommit).slice(0, 12)}`);
+      }
+    }
+    for (const row of receiptIndex.rows || []) {
+      if (row.expectedReceipt && !row.receipt) fail(findings, "missing-receipt", `${row.id} was expected to produce a receipt and did not (${row.reason})`);
+    }
+  }
+
   // ---- 22-23. Deno evidence -------------------------------------------------------------------------------------
   const deno = a.deno || {};
   for (const run of deno.runs || []) {
@@ -490,6 +535,7 @@ function measure(candidatePath, receiptsDir = null) {
       actual.receipts.push({ id: file.replace(/\.log$/, ""), sha256: fileSha(path.join(receiptsDir, file)) });
     }
   }
+  actual.receiptIndex = readReceiptIndex(receiptsDir)?.index ?? null;
   actual.lockfiles = {
     security: fileSha(path.join(SECURITY, "package-lock.json")),
     app: fileSha(path.join(APP, "package-lock.json")),
@@ -553,6 +599,16 @@ function compatResult(gateMode) {
 function writeManifest({ candidatePath, receiptsDir, outPath, development = false }) {
   const actual = measure(candidatePath);
   if (!actual.archive || !actual.archive.members) throw new Error("the candidate archive could not be read; refusing to write a manifest");
+  const receiptIndex = readReceiptIndex(receiptsDir);
+  // Exact candidate correspondence: a manifest may only be written from a run whose receipts were collected against
+  // the archive being described. Carrying an index from another artifact forward is how a stale receipt authorizes a
+  // newer candidate.
+  if (receiptIndex?.index?.candidate?.sha256 && receiptIndex.index.candidate.sha256 !== actual.archive.sha256) {
+    throw new Error(
+      `the receipt index at ${path.join(receiptsDir, RECEIPT_INDEX_FILE)} was produced against candidate `
+      + `${String(receiptIndex.index.candidate.sha256).slice(0, 16)}…, not ${actual.archive.sha256.slice(0, 16)}…; refusing to write a manifest`,
+    );
+  }
   // Type declarations: the `types` condition of every runtime export.
   const pkgRaw = execFileSync("tar", ["--force-local", "-xzOf", candidatePath, "package/package.json"], { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
   const pkg = JSON.parse(pkgRaw);
@@ -582,7 +638,20 @@ function writeManifest({ candidatePath, receiptsDir, outPath, development = fals
       startedAt: statSync(logPath_p).mtime.toISOString(),
       exitCode: exitMatch ? Number(exitMatch[1]) : null,
       complete: Boolean(exitMatch),
-      subject: { candidateSha256: actual.archive.sha256, commits: { security: actual.security.commit } },
+      // The subject comes from the run's own index when it has one, so a receipt names the candidate and the three
+      // source identities it was actually collected against, not just the security HEAD this process happened to read.
+      subject: {
+        candidateSha256: receiptIndex?.index?.candidate?.sha256 ?? actual.archive.sha256,
+        commits: receiptIndex?.index?.sources ?? { security: actual.security.commit },
+      },
+      provenance: receiptIndex
+        ? {
+            indexDigest: receiptIndex.digest,
+            stageStatus: (receiptIndex.index.rows || []).find((r) => r.id === base)?.status ?? null,
+            expectedReceipt: (receiptIndex.index.rows || []).find((r) => r.id === base)?.expectedReceipt ?? null,
+            sourceLog: (receiptIndex.index.rows || []).find((r) => r.id === base)?.sourceLog ?? null,
+          }
+        : null,
       inventory: total === null ? null : { total, passed, failed, skipped: skipped ?? 0, skips: [] },
     });
   }
@@ -627,6 +696,11 @@ function writeManifest({ candidatePath, receiptsDir, outPath, development = fals
       vendor: { sourceCandidateSha256: actual.archive.sha256, entries: actual.vendor.entries },
       migrations: { versions: actual.migrations.versions },
       requiredReceipts: receipts.filter((r) => r.complete && r.exitCode === 0).map((r) => r.id),
+      // Every stage the run was REQUIRED to evidence, whether or not it managed to. A stage that failed or was
+      // interrupted therefore cannot drop out of the requirement by failing to produce a receipt.
+      expectedReceipts: receiptIndex
+        ? (receiptIndex.index.rows || []).filter((r) => r.expectedReceipt).map((r) => r.id)
+        : receipts.filter((r) => r.complete && r.exitCode === 0).map((r) => r.id),
     },
     receipts,
     approvals: {},
@@ -693,6 +767,14 @@ if (process.argv[1] && process.argv[1].endsWith("category-c-gate.mjs")) {
   }
   const manifest = readJson(manifestPath);
   const receiptsDir = opt("receipts", path.join(process.env.SENTIENT_AUDIT_DIR || "D:/Sentient/audit-reports/evidence-0.13.0-category-c/logs"));
+  // A receipts directory that does not exist is a WIRING failure, not twenty missing receipts. Reporting it as the
+  // latter made a verified run look like a failed one, and made an unattached gate look like a strict one.
+  const declaresReceipts = (Array.isArray(manifest.receipts) && manifest.receipts.length > 0)
+    || ((manifest.payload?.expectedReceipts ?? []).length > 0);
+  if (declaresReceipts && !existsSync(receiptsDir)) {
+    console.error(`gate: the manifest requires receipts but ${receiptsDir} does not exist; nothing can be verified.`);
+    process.exit(2);
+  }
   // The compatibility gate must be asked about the SAME archive this manifest describes.
   const previousCandidate = process.env.SENTIENT_CANDIDATE_TGZ;
   const result = verifyManifest({ manifest, actual: measure(candidatePath, receiptsDir), mode, compat: (() => {
