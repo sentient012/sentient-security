@@ -1,30 +1,30 @@
 {
   "schema": "sentient-compatibility-v1",
   "release": "0.13.0",
-  "generatedAt": "2026-12-05T14:49:42.975Z",
+  "generatedAt": "2026-12-07T05:45:42.371Z",
   "security": {
     "repo": "D:/Sentient/sentient-security",
     "branch": "main",
-    "commit": "c508ca26f833fb2502fd8e97ad3cc9d0fbd84a1e",
+    "commit": "13be2760954fd1e645d95030e0c47728d53781ea",
     "candidate": {
-      "path": "D:/Sentient/npm-release/candidate-0.13.0-category-f/sentient012-security-0.13.0.tgz",
-      "sha256": "e680ad2a4d9586c57d20360642dce8664f94b226750d8162ec42274567a01ba8",
-      "sha512": "9e2012b457afb14ce25c8d23292ab257eb2f81efa814cfaa4681aeee88455eff5c378e612b1abc16042cfdfed6517c92b6fdb4385fc51da45ed56191776a658a",
-      "size": 832069
+      "path": "D:/Sentient/npm-release/scratch-c1/sentient012-security-0.13.0.tgz",
+      "sha256": "c60ada352644002595f3ac4f24c6a1a38aa5f5bd172f3382c82f8dacb37232af",
+      "sha512": "c09208bc304a23595409d231d33446979418b46effc0fad054139613f66e4c4ed14d33047c3b6cf5b98d0c678daae17619283077766e8819f8fff0bff38f28e5",
+      "size": 842295
     }
   },
   "consumers": {
     "app": {
       "repo": "D:/Sentient/sentient-app",
       "branch": "master",
-      "commit": "3fa225af26b90cae2b91c113b74b50db4b355f46",
+      "commit": "1c145918ae1aea9e5ef132a52e01d7e09dc64ad6",
       "declared": "0.12.0",
       "directoryTrustMode": "pinned-log"
     },
     "website": {
       "repo": "D:/Sentient/sentient-website",
       "branch": "main",
-      "commit": "27d973e6c154bbb3def068dfe6410afdc6a1cb30",
+      "commit": "7fa390d2568ac6bd2963c50f902071fe9061e9d4",
       "declared": "0.12.0"
     }
   },
@@ -107,20 +107,20 @@
   },
   "native": {
     "hostBundle": {
-      "sha256": "3d32ad52e0e7588dcf11653065188774eea11e849407a43069c5b1852583a1f5",
-      "recorded": "3d32ad52e0e7588dcf11653065188774eea11e849407a43069c5b1852583a1f5"
+      "sha256": "7c66a3f6d9bf3952ec3c57b756145fa46ea46a869ef68896b19b6f698ac3f9c8",
+      "recorded": "7c66a3f6d9bf3952ec3c57b756145fa46ea46a869ef68896b19b6f698ac3f9c8"
     },
     "bundles": {
       "android": [
         {
           "path": "modules/sentient-key-vault/android/src/main/assets/sentient-secret-host.js",
-          "sha256": "3d32ad52e0e7588dcf11653065188774eea11e849407a43069c5b1852583a1f5"
+          "sha256": "7c66a3f6d9bf3952ec3c57b756145fa46ea46a869ef68896b19b6f698ac3f9c8"
         }
       ],
       "ios": [
         {
           "path": "modules/sentient-key-vault/ios/host/sentient-secret-host.js",
-          "sha256": "3d32ad52e0e7588dcf11653065188774eea11e849407a43069c5b1852583a1f5"
+          "sha256": "7c66a3f6d9bf3952ec3c57b756145fa46ea46a869ef68896b19b6f698ac3f9c8"
         }
       ]
     }
