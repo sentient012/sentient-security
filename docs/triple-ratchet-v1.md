@@ -67,7 +67,7 @@ Proposer of epoch e: initiator if e odd, responder if e even.
 
 Ordering rule: a message's own chunk is processed only AFTER its AEAD verified (the message key never depends on
 its own chunk). Every function is pure (input cloned); a failed check commits nothing. Messages for epochs older
-than `epoch − 3` are refused (`pq_epoch_expired`); newer than `epoch` are refused (`pq_epoch_ahead`).
+than `epoch − 2` are refused (`pq_epoch_expired`); newer than `epoch` are refused (`pq_epoch_ahead`).
 
 Classical part: unchanged Double Ratchet: DH step on a new `dh`, skipped keys bounded (`MAX_SKIP` = 1000 per chain,
 `MAX_STORED_SKIPPED` = 2000 total, oldest evicted), replays refused (`ec_key_used`, `pq_key_used`).
@@ -78,7 +78,8 @@ Adversary: controls the network (drop, delay, reorder, replay, inject), may late
 (compromise), may be classical or quantum (a quantum adversary breaks X25519, not ML-KEM/HMAC/HKDF/XChaCha20).
 
 * Confidentiality / FS: a message key needs both the classical and the post-quantum chain key; chain keys are
-  deleted after use; old post-quantum receiving chains beyond 3 earlier epochs are deleted with their skipped keys.
+  deleted after use; old post-quantum receiving chains beyond 2 earlier epochs are deleted with their skipped keys,
+  and skipped message keys are deleted on use or 30 days after creation (D-04).
 * PCS against a quantum adversary: after a compromise, once one SCKA epoch completes with fresh randomness the
   adversary loses the post-quantum chain — if it was passive during that epoch. An ACTIVE adversary holding the
   compromised state can substitute the next `ek`/`ct` (it knows `auth_{e-1}`), so PCS requires one epoch without
@@ -154,7 +155,7 @@ they are not interchangeable:
 | 7 | Recovery following state compromise | Bounded by the vulnerable-message set in §4: every message until the second epoch after the compromise completes. | U | **quantification is exactly what specialist question §5.3 must settle** |
 | 8 | Key erasure | Secrets are overwritten in memory after use; the persisted state retains one `root`, one `auth`, the current chains and bounded skipped keys. JavaScript cannot guarantee memory zeroization. | T+A (with a stated limitation) | adversarial model "epoch key erasure…"; `wipe()` in `crypto-provider.ts` |
 | 9 | Replay resistance | Neither chain will derive a key index twice; a duplicate is refused with `ec_key_used` or `pq_key_used` and commits nothing. | T | "v1: replay, tampering…"; adversarial model rollback test |
-| 10 | Out-of-order, delayed and dropped messages | Skipped keys are stored per chain and per epoch up to `MAX_SKIP`; the erasure-coded transition tolerates loss and reordering of its chunks. | T | "tolerates 40% loss, reordering and duplicates" |
+| 10 | Out-of-order, delayed and dropped messages | Skipped keys are stored per chain and per epoch up to `MAX_SKIP`, and expire after 30 days (D-04); the erasure-coded transition tolerates loss and reordering of its chunks. | T | "tolerates 40% loss, reordering and duplicates"; `ratchet-retention.test.mjs` |
 | 11 | Simultaneous transitions | Unreachable by construction: `proposerOf(e)` is fixed by parity, so only one party may transmit an `ek` for a given epoch. | T | adversarial model "transition turns strictly alternate" |
 | 12 | Malicious transitions | A forged `ek`/`ct` needs `auth_{e-1}` *and* a valid AEAD message; a valid AEAD message with a substituted transition fails `pq_auth`, and nothing commits. | T | "a forged post-quantum transition is refused even inside a valid AEAD message" |
 | 13 | Session state rollback | Detected by the peer as key reuse; the stale state is strictly behind and `gen` makes a restore visible to the caller. Persistent rollback protection remains the caller's storage problem. | T (detection) / U (prevention) | adversarial model rollback test |
@@ -199,7 +200,8 @@ What an unauthenticated peer can force the receiver to do, and what bounds it. E
 | Chunk size | 16–2048, fixed per session | a peer switching framing to waste decode work | `initPq`, and every message is checked against the session's own chunk size |
 | Chunk field length in the header | ≤ 4096 bytes | a single oversized header | `validateHeader` |
 | `MAX_PLAINTEXT_BYTES` | 64 KiB | an oversized plaintext | `encryptWith` |
-| Retained receiving epochs | current + 3 | unbounded per-epoch chain retention | `advance` |
+| Retained receiving epochs | current + 2 | unbounded per-epoch chain retention | `advance` |
+| Skipped message key age | 30 days (D-04) | indefinite retention of a decryption capability | `storeSkipped`, `advance`, `ratchet-state` |
 | Epoch value | `Number.isSafeInteger`, ≥ 0 | epoch wraparound and non-integer epochs | `validateHeader` |
 
 Ordering rule that makes these bounds meaningful: **the AEAD is verified before any transition state is consumed**
@@ -221,6 +223,7 @@ tightening.
 | `test/triple-ratchet-v1.test.mjs` | erasure code, continuous epochs, 40 % loss/reorder/duplicates, passive-compromise recovery, epoch FS, replay/tamper/downgrade/shape, 400-case header fuzzing, forged transitions, PQXDH end to end, frozen vectors |
 | `test/experimental-ratchet.test.mjs` | randomized schedules, persistence across restarts, crash-before-persist, SessionMutex concurrency, KeySchedule cross-check against `node:crypto`, resource limits, device lists |
 | `test/triple-ratchet-adversarial.test.mjs` | **the adversarial state-machine model**: strict alternation, persisted-state rollback, domain separation across epoch/session/protocol/header, stalled-epoch liveness, serialized-state erasure, reachable resource bounds, v0 downgrade refusal |
+| `test/ratchet-retention.test.mjs` | **the D-04 retention policy**: three receive chains, the epoch-window boundary, delayed/out-of-order delivery, immediate deletion on use, the 30-day expiry and its boundary, clock rollback, the four-chain and historical-key migrations, serialization/restoration and interrupted operations |
 
 Passing all three is evidence about the implementation. It is not evidence about the protocol, and the distinction is
 the whole point of `docs/ratchet-specialist-review-brief.md` §6.
@@ -234,10 +237,12 @@ asserts, that the same state read from a schema-1 row and from a schema-2 row en
 The stored row is the state machine of §3 serialised, plus an explicit schema version:
 
 ```
-PersistedState(schema 2) = { schema: 2, protocol: "sentient-tr-v1", state: <the object below> }
+PersistedState(schema 3) = { schema: 3, protocol: "sentient-tr-v1", state: <the object below> }
+PersistedState(schema 2) = { schema: 2, protocol: "sentient-tr-v1", state: <same object, no clock, 2-tuple skipped keys> }
 PersistedState(schema 1) = <the object below, with no marker>          // legacy, read-only input
 state = { v, protocol, role, ad, dhs{pub,priv}, dhr, rk, cks, ckr, ns, nr, pn,
-          skipped[[scope, mk]], pq{epoch, sendEpoch, root, auth, send{ck,n}, pendingSend, recv, out, inc, chunk}, gen }
+          skipped[[scope, mk, created]], pq{epoch, sendEpoch, root, auth, send{ck,n}, pendingSend, recv, out, inc, chunk},
+          gen, clock }
 ```
 
 ### 11.1 What a persisted state must contain
@@ -248,19 +253,50 @@ state = { v, protocol, role, ad, dhs{pub,priv}, dhr, rk, cks, ckr, ns, nr, pn,
 | `dhr` | the peer's current ratchet public key (null before the first received message) | no |
 | `rk`, `cks`, `ckr` | root key and the two chain keys | yes |
 | `ns`, `nr`, `pn` | counters of §3 | no |
-| `skipped` | message keys for gaps, oldest evicted at `MAX_STORED_SKIPPED` | yes (bounded) |
+| `skipped` | message keys for gaps, each with an absolute creation time; oldest evicted at `MAX_STORED_SKIPPED`, and deleted 30 days after `created` | yes (bounded by count and age) |
 | `pq.root`, `pq.auth` | current epoch root and authenticator | yes |
-| `pq.send`, `pq.recv[≤4]` | current sending chain and up to four receiving chains | yes (bounded) |
+| `pq.send`, `pq.recv[≤3]` | current sending chain and up to three receiving chains (current + two earlier) | yes (bounded) |
 | `pq.pendingSend` | responder's waiting sending chain and authenticator for the current epoch | yes |
 | `pq.out`, `pq.inc` | the transition being transmitted / collected, and chunk cursor | yes (an `ek` proposal carries the ML-KEM decapsulation seed) |
 | `gen` | monotonic operation counter, for caller-side rollback detection | no |
+| `clock` | highest wall-clock time (ms) any operation has observed on this state; never decreases. Retention age is measured against `max(clock, now)`, so moving the clock backwards cannot extend a skipped key | no |
 
 ### 11.2 Bounds on what may be retained
 
 `MAX_SKIP` = 1000 per chain; `MAX_STORED_SKIPPED` = 2000 total, oldest evicted; receiving chains = current epoch plus
-`PQ_RECV_EPOCHS_RETAINED` = 3 earlier; `MAX_CHUNKS` = 255 chunk indices; chunk size 16–2048, fixed per session;
-plaintext ≤ 64 KiB. A persisted state that violates any of these is refused at load (`docs/ratchet-state-versioning.md`
-§4), not repaired.
+`PQ_RECV_EPOCHS_RETAINED` = 2 earlier; skipped message keys expire 30 days after their creation time; `MAX_CHUNKS` = 255
+chunk indices; chunk size 16–2048, fixed per session; plaintext ≤ 64 KiB. A persisted state that violates any of these
+is refused at load (`docs/ratchet-state-versioning.md` §4), not repaired.
+
+### 11.2.1 Skipped message keys versus session keys (D-04)
+
+Founder decision D-04 retains **two historical post-quantum receive epochs plus the current one** and bounds
+**skipped message keys at 30 days**. The two limits are deliberately different kinds of thing:
+
+* **Receive chains are not age-limited.** A device that has been offline for a year still continues its session from
+  the three most recent chains. The retention is structural: one earlier chain is required while the responder waits
+  for key confirmation, and the second is tolerance for delayed delivery.
+* **Skipped message keys are age-limited.** A skipped key is a stored decryption capability for one message the device
+  has not received. It is deleted immediately on successful decryption (`takeSkipped`), deleted when its epoch leaves
+  the receive window (`advance`), and deleted when it reaches 30 days, whichever comes first. The 30-day period is a
+  maximum, never a target.
+* **Clock changes.** Age is absolute (`now − created`), and the persisted `clock` is a high-water mark: a backwards
+  clock change is clamped to the highest time already observed, so it cannot renew a key. Restoring an older row does
+  not reset a creation time, because the timestamp is stored with the key, not derived from the restore.
+* **History is unaffected.** Skipped keys are not the decrypted archive: deleting them removes the ability to open a
+  message that was not yet opened, never a message already read.
+
+* **Stated residual.** A software clock has no trusted time source. A device whose system clock is persistently set
+  back, and whose state was never observed at a later time, can delay an expiry; the same actor already holds the
+  stored state and can delete it outright. Within what the state can know, the high-water mark closes the rollback
+  path, and the absolute creation time closes the restore path.
+
+Migration to this policy is described in `docs/ratchet-state-versioning.md` §5.1. Briefly: sessions persisted under
+the previous four-chain policy are pruned to three chains before validation (so they load instead of failing), and
+historical skipped keys with no creation timestamp are treated as already expired, because no maximum-retention claim
+can be made about them. The delivery consequence is that a message skipped before the upgrade but not yet received
+must be re-sent; the security consequence of the alternative (inventing a fresh 30-day window at upgrade time) would
+be a retention period longer than the one approved.
 
 ### 11.3 Consistency the implementation provides
 
@@ -310,7 +346,8 @@ state-machine model asserts it as invariant `ALT` on every reachable state
 | unknown header field, bad counter, `dh` not 32 bytes | `header_shape` / `header_dh` | unchanged |
 | `pq` chunk index ≥ 255 or chunk length ≠ session chunk size | `header_pq` | unchanged |
 | `pqEpoch > epoch` | `pq_epoch_ahead` | unchanged |
-| `pqEpoch + 3 < epoch` | `pq_epoch_expired` | unchanged |
+| `pqEpoch + 2 < epoch` | `pq_epoch_expired` | unchanged |
+| a stored skipped key is at or past 30 days | `skipped_key_expired` | unchanged |
 | classical index already used | `ec_key_used` | unchanged |
 | post-quantum index already used | `pq_key_used` | unchanged |
 | epoch has no receiving chain | `pq_epoch_unknown` | unchanged |

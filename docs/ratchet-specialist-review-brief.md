@@ -61,7 +61,7 @@ This matters for the review scope, so it was checked line by line against the pu
 | `KDF_SCKA_INIT` (§7.2: HKDF, salt = 0³², ikm = sk, info = protocol constant + "Chain Start", L = 96) | `hkdf(sha256, skPq, 0³², "sentient-tr-v1:Chain Start", 32)` then per-direction chains | **follows in form**, L = 32 for the root then 64 for chains rather than 96 at once |
 | `KDF_SCKA_RK` (§7.2: HKDF, salt = rk, ikm = scka_output, info = … + "Chain Add Epoch", L = 96) | `hkdf(sha256, ss, root_{e-1}, "sentient-tr-v1:Chain Add Epoch", 32)` | **follows** |
 | SPQR state: root, epoch, per-epoch KDF chains, MKSKIPPED per epoch, direction | `root`, `epoch`, `sendEpoch`, `recv[epoch]`, `skipped` scoped `pq|epoch|n` | **follows in structure** |
-| §5.7 clearing past epoch state (keep ~2 epochs) | `PQ_RECV_EPOCHS_RETAINED = 3` earlier chains + current | **follows, different constant** |
+| §5.7 clearing past epoch state (keep ~2 epochs) | `PQ_RECV_EPOCHS_RETAINED = 2` earlier chains + current (D-04) | **follows** |
 | `SCKA_HEADER(msg, pn)` with previous chain length | `pq: {e, k, i, d}` chunk + `pqEpoch`, `pqN` | **differs in framing** |
 | `KDF_SCKA_CK(ck, ctr)` (§7.2 recommends HKDF) | HMAC-SHA-256 chain as in Double Ratchet §2.2 | **differs** |
 | SCKA = **ML-KEM Braid**, with incremental ML-KEM (encapsulation may begin from the key header) | full encapsulation key shipped first, then encapsulation; no incremental KEM | **differs materially** |
@@ -99,7 +99,7 @@ For each, the answer must be argued, not asserted, and any reduction must name i
    authenticated by it? (`src/experimental/pqxdh.ts`, `initInitiator`/`initResponder`.)
 2. **Post-quantum forward secrecy.** Is epoch FS actually obtained? Chain keys and the decapsulation seed are deleted
    on advance; verify that nothing in the persisted state (`RatchetState` JSON) retains an old epoch's root, `auth`,
-   or chain key, and that the retention window (`PQ_RECV_EPOCHS_RETAINED = 3`) is the only exception and is bounded.
+   or chain key, and that the retention window (`PQ_RECV_EPOCHS_RETAINED = 2`) is the only exception and is bounded.
 3. **Post-quantum post-compromise security — the central question.** With the current non-incremental SCKA, how many
    messages and how many round trips must complete before an adversary who held the full state at time *T* loses the
    ability to read? Quantify the **vulnerable message set** as the published specification defines it (§8.8), for

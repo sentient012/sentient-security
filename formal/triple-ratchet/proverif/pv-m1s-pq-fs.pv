@@ -27,8 +27,10 @@
  *
  *   advance(adoptSend = true):  `pq.root` is overwritten and `pq.send` is
  *   replaced, so the epoch-1 SENDING chain does not survive into the
- *   epoch-2 state. `pq.recv["1"]` is retained (PQ_RECV_EPOCHS_RETAINED = 3),
- *   so the epoch-1 RECEIVING chain does survive, and the model discloses it.
+ *   epoch-2 state. `pq.recv["1"]` is retained (PQ_RECV_EPOCHS_RETAINED = 2
+ *   since founder decision D-04; it was 3 when this model was written), so the
+ *   epoch-1 RECEIVING chain does survive, and the model discloses it. The
+ *   verdict is unchanged: one retained earlier chain is inside both windows.
  *
  * WHAT THE ADVERSARY GETS: everything on the public channel, plus the whole
  * persisted epoch-2 state - root_2, auth_2, the epoch-2 sending chain and the

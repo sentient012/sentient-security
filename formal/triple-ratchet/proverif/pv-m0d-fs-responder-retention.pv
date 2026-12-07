@@ -3,8 +3,10 @@
  * RETENTION WINDOW  (measured limitation, not a defect claim)
  *
  * Identical to pv-m0d-fs-responder.pv except that the epoch-2 disclosure also
- * carries the RETAINED epoch-1 receiving chain, which production keeps for
- * PQ_RECV_EPOCHS_RETAINED = 3 epochs:
+ * carries the RETAINED epoch-1 receiving chain, which production keeps inside
+ * the retention window (PQ_RECV_EPOCHS_RETAINED = 2 since founder decision
+ * D-04; it was 3 when this model was written. One retained earlier chain is
+ * inside both windows, so the verdict is unchanged):
  *
  *     advance(): for (const key of Object.keys(state.pq.recv))
  *                  if (Number(key) < epoch - PQ_RECV_EPOCHS_RETAINED) delete ...
@@ -14,8 +16,8 @@
  * Why this is recorded rather than suppressed. The pairing of this file with
  * the favourable one is the actual result: classical responder forward secrecy
  * is delivered only for receiving chains that have aged out of the retention
- * window. Inside the window - three epochs - a device compromise still hands
- * over the chain keys of recently received messages. That is a genuine,
+ * window. Inside the window - two earlier epochs since D-04 - a device
+ * compromise still hands over the chain keys of recently received messages. That is a genuine,
  * bounded, documented property of the construction and it belongs in the
  * matrix, not in a footnote. It also independently corroborates
  * `retention_recv_chain_exposed`, the positive control in the Tamarin model

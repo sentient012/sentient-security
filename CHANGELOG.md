@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.13.1 (unreleased)
+
+Post-quantum key retention (founder decision **D-04**, closing CAA-10). **No wire-format, protocol-id, KDF or message
+change**: two peers on different retention settings still interoperate on `sentient-tr-v1`; what changes is what one
+device keeps on disk. This is a storage-schema and policy release.
+
+- **session/ratchet (D-04): three receive chains instead of four.** `PQ_RECV_EPOCHS_RETAINED` is `2`, so the current
+  post-quantum epoch plus two earlier ones are retained. One earlier chain remains structurally required (the responder
+  sends in `epoch - 1` until key confirmation); the second is the approved tolerance for delayed delivery. A message
+  from `epoch - 3` now fails `pq_epoch_expired`. The retired `session/ratchet` v0 implementation (`ratchet-v0.ts`) carries the same
+  constant so a v0 session is judged by the same window.
+- **session/ratchet (D-04): skipped message keys expire after 30 days.** Skipped-key records are now
+  `[scope, key, created]` with an absolute creation time (`SKIPPED_KEY_RETENTION_DAYS` / `SKIPPED_KEY_RETENTION_MS`).
+  A key is deleted immediately on successful decryption (as before), when its epoch leaves the window, and when it
+  reaches 30 days whichever comes first. An expired key is refused with the new `skipped_key_expired` code and is
+  removed at state load and at persistence. Age is measured against a persisted monotonic `clock` high-water mark, so
+  moving the wall clock backwards cannot extend a key, and restoring an older row cannot reset its creation time.
+  Active receive chains, roots and authenticators are **not** age-limited: only skipped keys are.
+- **session/ratchet-state: storage schema 3, with a safe migration.** A row written by 0.13.0 may hold four receive
+  chains, which the new structural check would reject. `parseRatchetState` now applies a retention normalization to a
+  private copy **before** validation: it prunes chains and post-quantum skipped keys outside the approved window and
+  expired skipped keys, then validates. Existing sessions therefore load instead of failing `state_malformed`. Rows
+  also carry the `clock` watermark. Skipped keys with no creation time (all older rows) are dropped by the migration:
+  no maximum-retention claim can be made about an unknown age, and the policy is a maximum. Delivery consequence: a
+  message skipped before the upgrade and not yet received must be re-sent; decrypted history, identity keys and the
+  session itself are unaffected. The migration is still a gate, not a repair: a state that is structurally invalid
+  after the prune is refused.
+- **API (additive):** `encrypt`, `encryptAsync`, `decrypt`, `decryptAsync`, `parseRatchetState`,
+  `serializeRatchetState`, `readRatchetState` and `explainRatchetState` accept an optional trailing `now` (milliseconds)
+  for tests and deterministic callers; production callers pass nothing and get `Date.now()`. `skippedKeyExpired`,
+  `SKIPPED_KEY_RETENTION_DAYS` and `SKIPPED_KEY_RETENTION_MS` are exported. `docs/triple-ratchet-v1.md` §11.2.1 and
+  `docs/ratchet-state-versioning.md` §5.1 describe the policy and the migration.
+- Regression coverage: `test/ratchet-retention.test.mjs` (18 cases) plus the updated state-versioning, v1, KAT and
+  adversarial suites.
+
 ## 0.13.0
 
 Maximum-scope security campaign (SMAX) package changes. **No wire format, protocol id, serialized envelope or KDF

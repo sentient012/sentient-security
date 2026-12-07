@@ -7,9 +7,12 @@
  *
  * MECHANISM UNDER TEST. advance() keeps state.pq.recv[e] for every epoch inside
  * the retention window and deletes only older chains
- * (src/experimental/ratchet.ts, PQ_RECV_EPOCHS_RETAINED = 3). The epoch-1
+ * (src/experimental/ratchet.ts, PQ_RECV_EPOCHS_RETAINED = 2 since founder
+ * decision D-04; it was 3 when this control was written). The epoch-1
  * receiving chain therefore survives the epoch-2 advance, so a device
  * compromise inside the window still hands over the epoch-1 message key.
+ * The model retains exactly one earlier chain, which is inside both the old
+ * and the new window, so its verdict is unchanged by the narrowing.
  *
  * THIS FILE (base) - WINDOW PRESENT. The epoch-2 disclosure carries the retained
  * epoch-1 receiving chain ckr1; the epoch-1 payload is encrypted under
