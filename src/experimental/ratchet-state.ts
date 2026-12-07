@@ -16,9 +16,20 @@
  * SCHEMA HISTORY (single write version, dual read)
  *   schema 1  legacy: the bare state object, as written by every release before 0.13.1. No version marker, so it is
  *             recognized by shape (`v`/`protocol` at the top level and no `schema` key). Read, validated, and
- *             re-written as schema 2 on the next commit.
- *   schema 2  the current form: { schema: 2, protocol, state }. The envelope makes an unsupported format a refusal
- *             instead of a crash, and lets a future schema be rejected explicitly by an old build.
+ *             re-written as the current schema on the next commit.
+ *   schema 2  the envelope form: { schema: 2, protocol, state }, current through 0.13.0. It makes an unsupported
+ *             format a refusal instead of a crash, and lets a future schema be rejected explicitly by an old build.
+ *   schema 3  the current form: schema 2 plus retained-key metadata. A skipped message key is
+ *             [scope, key, created] instead of [scope, key], and the state carries a monotonic `clock` high-water
+ *             mark so retention age cannot be extended by moving the wall clock backwards. Historical entries with
+ *             no creation time are dropped by the migration (conservative: the policy is a MAXIMUM retention).
+ *
+ * RETENTION NORMALIZATION (schema 3)
+ *   Before structural validation, a state is pruned to the approved retention policy (founder decision D-04):
+ *   receive chains older than `PQ_RECV_EPOCHS_RETAINED` and expired skipped message keys. This is what lets a
+ *   session persisted by 0.13.0 - which may hold the current epoch plus THREE earlier chains - load after the
+ *   constant moved from 3 to 2 instead of failing `state_malformed`. The prune happens before validation, is
+ *   applied to a copy, and touches only retention surplus; everything else is still refused rather than repaired.
  *
  * RULES THE CALLER STILL OWNS (unchanged, and not replaced by this module)
  *   - persist the returned state BEFORE acting on the result of encrypt/decrypt;
@@ -30,11 +41,11 @@
  * fault into a silent key-state change.
  */
 import { canonicalize, fromB64 } from "../encoding/index.js";
-import { MAX_STORED_SKIPPED, PQ_RECV_EPOCHS_RETAINED, RATCHET_PROTOCOL, LEGACY_RATCHET_PROTOCOL } from "./ratchet.js";
+import { MAX_STORED_SKIPPED, PQ_RECV_EPOCHS_RETAINED, RATCHET_PROTOCOL, SKIPPED_KEY_RETENTION_MS, LEGACY_RATCHET_PROTOCOL } from "./ratchet.js";
 import { RatchetError } from "./ratchet-v0.js";
 
 /** The storage schema this build writes. */
-export const RATCHET_STATE_SCHEMA = 2;
+export const RATCHET_STATE_SCHEMA = 3;
 /** The oldest storage schema this build can read (and upgrades on write). */
 export const RATCHET_STATE_SCHEMA_MIN = 1;
 /** The protocol id whose state this module validates in full. */
@@ -78,7 +89,7 @@ export class RatchetStateError extends Error {
   }
 }
 
-const V1_KEYS = ["v", "protocol", "role", "ad", "dhs", "dhr", "rk", "cks", "ckr", "ns", "nr", "pn", "skipped", "pq", "gen"];
+const V1_KEYS = ["v", "protocol", "role", "ad", "dhs", "dhr", "rk", "cks", "ckr", "ns", "nr", "pn", "skipped", "pq", "gen", "clock"];
 const PQ_KEYS = ["epoch", "sendEpoch", "root", "auth", "send", "pendingSend", "recv", "out", "inc", "chunk"];
 const MAX_CHUNKS = 255;
 const CHUNK_MIN = 16;
@@ -109,11 +120,13 @@ function validateV1(state: Record<string, unknown>): void {
   if (state.cks !== null && !fixed(state.cks, 32)) fail("state_malformed", "cks");
   if (state.ckr !== null && !fixed(state.ckr, 32)) fail("state_malformed", "ckr");
   for (const key of ["ns", "nr", "pn", "gen"] as const) if (!isInt(state[key])) fail("state_malformed", String(key));
+  if (!isInt(state.clock)) fail("state_malformed", "clock");
 
   if (!Array.isArray(state.skipped)) fail("state_malformed", "skipped");
   if ((state.skipped as unknown[]).length > MAX_STORED_SKIPPED) fail("state_malformed", "skipped exceeds MAX_STORED_SKIPPED");
   for (const entry of state.skipped as unknown[]) {
-    if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string" || !fixed(entry[1], 32)) fail("state_malformed", "skipped entry");
+    if (!Array.isArray(entry) || entry.length !== 3 || typeof entry[0] !== "string" || !fixed(entry[1], 32) || !isInt(entry[2])) fail("state_malformed", "skipped entry");
+    if ((entry[2] as number) > (state.clock as number)) fail("state_inconsistent", "a skipped key was created after the recorded clock");
   }
 
   const pq = state.pq;
@@ -194,6 +207,92 @@ function deepEqual(a: unknown, b: unknown): boolean {
 }
 
 /**
+ * Retention migration for a sentient-tr-v1 state, applied to a private copy BEFORE structural validation.
+ *
+ * It only ever removes retention surplus:
+ *   - skipped keys written before retention metadata existed (2-tuples) are dropped: no creation time can be
+ *     established, and the policy is a maximum, so the conservative reading is "already expired";
+ *   - skipped keys past 30 days are dropped;
+ *   - post-quantum skipped keys older than the retained epoch window are dropped;
+ *   - receive chains older than the retained epoch window are dropped (the 4-chain -> 3-chain migration);
+ *   - a missing `clock` is established, and age is measured against max(clock, now) so a clock rollback cannot
+ *     extend a key's life.
+ * Nothing else is rewritten: a shape this build does not understand is still refused by validateV1.
+ */
+function normalizeRetentionV1(state: Record<string, unknown>, now: number): void {
+  const clock = isInt(state.clock) ? (state.clock as number) : now;
+  if (!isInt(state.clock)) state.clock = clock;
+  const effective = Math.max(clock, now);
+  const pq = isObject(state.pq) ? state.pq : null;
+  const epoch = pq !== null && isInt(pq.epoch) ? (pq.epoch as number) : null;
+  const oldest = epoch === null ? null : epoch - PQ_RECV_EPOCHS_RETAINED;
+
+  if (Array.isArray(state.skipped)) {
+    const kept: unknown[] = [];
+    for (const entry of state.skipped as unknown[]) {
+      if (!Array.isArray(entry) || typeof entry[0] !== "string" || !fixed(entry[1], 32)) {
+        kept.push(entry); // not a skipped-key record: validation refuses it
+        continue;
+      }
+      if (entry.length === 2) continue; // historical: no creation time, treated as expired
+      if (entry.length !== 3 || !isInt(entry[2])) {
+        kept.push(entry); // current shape is wrong: validation refuses it
+        continue;
+      }
+      const created = entry[2] as number;
+      if (effective - created >= SKIPPED_KEY_RETENTION_MS) continue;
+      if (entry[0].startsWith("pq|") && oldest !== null) {
+        const e = Number(entry[0].split("|")[1]);
+        if (Number.isSafeInteger(e) && e < oldest) continue;
+      }
+      kept.push(entry);
+    }
+    state.skipped = kept;
+  }
+
+  if (pq !== null && isObject(pq.recv) && oldest !== null) {
+    const recv = pq.recv as Record<string, unknown>;
+    for (const key of Object.keys(recv)) {
+      const n = Number(key);
+      if (Number.isSafeInteger(n) && n < oldest) delete recv[key];
+    }
+  }
+}
+
+/** Retention migration for a retired sentient-tr-v0 state: the container stays frozen, the same policy applies. */
+function normalizeRetentionV0(state: Record<string, unknown>, now: number): void {
+  const clock = isInt(state.clock) ? (state.clock as number) : 0;
+  const effective = Math.max(clock, now);
+  const pq = isObject(state.pq) ? state.pq : null;
+  const epoch = pq !== null && isInt(pq.epoch) ? (pq.epoch as number) : null;
+  const oldest = epoch === null ? null : epoch - PQ_RECV_EPOCHS_RETAINED;
+
+  if (Array.isArray(state.skipped)) {
+    state.skipped = (state.skipped as unknown[]).filter((entry) => {
+      if (!Array.isArray(entry)) return true;
+      if (entry.length === 2) return false; // historical: no creation time, treated as expired
+      if (entry.length === 3 && !isInt(entry[2])) return false;
+      if (entry.length === 3) {
+        if (effective - (entry[2] as number) >= SKIPPED_KEY_RETENTION_MS) return false;
+        if (oldest !== null && typeof entry[0] === "string" && entry[0].startsWith("pq|")) {
+          const e = Number(entry[0].split("|")[1]);
+          if (Number.isSafeInteger(e) && e < oldest) return false;
+        }
+      }
+      return true;
+    });
+  }
+
+  if (pq !== null && isObject(pq.recv) && oldest !== null) {
+    const recv = pq.recv as Record<string, unknown>;
+    for (const key of Object.keys(recv)) {
+      const n = Number(key);
+      if (Number.isSafeInteger(n) && n < oldest) delete recv[key];
+    }
+  }
+}
+
+/**
  * Reads a persisted session row.
  *
  * Accepts, in order: a schema-2 envelope, a schema-1 bare state, or already-parsed JSON of either. Refuses anything
@@ -202,7 +301,7 @@ function deepEqual(a: unknown, b: unknown): boolean {
  *
  * `state` is returned as a fresh object (validated fields only), so a caller can hand it straight to encrypt/decrypt.
  */
-export function parseRatchetState(input: unknown): { state: any; verdict: StateVerdict } {
+export function parseRatchetState(input: unknown, now: number = Date.now()): { state: any; verdict: StateVerdict } {
   let value: unknown = input;
   if (typeof value === "string") {
     try {
@@ -234,14 +333,23 @@ export function parseRatchetState(input: unknown): { state: any; verdict: StateV
 
   const protocol = state.protocol;
   if (typeof protocol !== "string") fail("state_malformed", "protocol");
-  if (protocol === RATCHET_PROTOCOL) validateV1(state);
-  else if (protocol === LEGACY_RATCHET_PROTOCOL) validateV0(state);
-  else fail("state_protocol_unsupported", `unknown session protocol ${protocol}`);
+
+  // Work on a private copy: retention migration mutates, and the caller's object must never change.
+  const working = JSON.parse(JSON.stringify(state)) as Record<string, unknown>;
+  const before = JSON.stringify(working);
+  if (protocol === RATCHET_PROTOCOL) {
+    normalizeRetentionV1(working, now);
+    validateV1(working);
+  } else if (protocol === LEGACY_RATCHET_PROTOCOL) {
+    normalizeRetentionV0(working, now);
+    validateV0(working);
+  } else fail("state_protocol_unsupported", `unknown session protocol ${protocol}`);
 
   const retired = protocol === LEGACY_RATCHET_PROTOCOL;
+  const normalized = JSON.stringify(working) !== before;
   return {
-    state: JSON.parse(JSON.stringify(state)) as any,
-    verdict: { schema, protocol, retired, migrated: !retired && schema !== RATCHET_STATE_SCHEMA },
+    state: working as any,
+    verdict: { schema, protocol, retired, migrated: !retired && (schema !== RATCHET_STATE_SCHEMA || normalized) },
   };
 }
 
@@ -250,10 +358,11 @@ export function parseRatchetState(input: unknown): { state: any; verdict: StateV
  * would refuse to read. Retired v0 rows are written bare (their schema is frozen: upgrading the container of a
  * decrypt-only state buys nothing and would make an old build unable to read its own history).
  */
-export function serializeRatchetState(state: unknown): string {
-  const { verdict } = parseRatchetState(state);
-  if (verdict.retired) return JSON.stringify(state);
-  return JSON.stringify({ schema: RATCHET_STATE_SCHEMA, protocol: RATCHET_PROTOCOL, state });
+export function serializeRatchetState(state: unknown, now: number = Date.now()): string {
+  // Parsing normalizes retention first, so persistence never writes an expired skipped key back to storage.
+  const { state: normalized, verdict } = parseRatchetState(state, now);
+  if (verdict.retired) return JSON.stringify(normalized);
+  return JSON.stringify({ schema: RATCHET_STATE_SCHEMA, protocol: RATCHET_PROTOCOL, state: normalized });
 }
 
 /**
@@ -261,10 +370,10 @@ export function serializeRatchetState(state: unknown): string {
  * older schema, the text to write back. `write` is null when the row is already current, so a caller can skip an
  * unnecessary write (and the ratchet state is never rewritten for a schema that did not change).
  */
-export function readRatchetState(row: string | null | undefined): { state: any; verdict: StateVerdict; write: string | null } {
+export function readRatchetState(row: string | null | undefined, now: number = Date.now()): { state: any; verdict: StateVerdict; write: string | null } {
   if (row === null || row === undefined || row === "") fail("state_malformed", "no session row");
-  const { state, verdict } = parseRatchetState(row);
-  return { state, verdict, write: verdict.migrated ? serializeRatchetState(state) : null };
+  const { state, verdict } = parseRatchetState(row, now);
+  return { state, verdict, write: verdict.migrated ? serializeRatchetState(state, now) : null };
 }
 
 /** True when `candidate` is byte-identical in canonical form to `expected` (migration must not change a state). */
@@ -276,9 +385,9 @@ export function sameState(a: unknown, b: unknown): boolean {
  * Explains why a state was refused, for diagnostics and tests. Never throws; returns the problems it found.
  * This is the same rule set as parseRatchetState, reported instead of raised.
  */
-export function explainRatchetState(input: unknown): { ok: true; verdict: StateVerdict } | { ok: false; code: string; detail: string } {
+export function explainRatchetState(input: unknown, now: number = Date.now()): { ok: true; verdict: StateVerdict } | { ok: false; code: string; detail: string } {
   try {
-    return { ok: true, verdict: parseRatchetState(input).verdict };
+    return { ok: true, verdict: parseRatchetState(input, now).verdict };
   } catch (error) {
     if (error instanceof RatchetStateError) return { ok: false, code: error.code, detail: error.message };
     if (error instanceof RatchetError) return { ok: false, code: error.code, detail: error.message };

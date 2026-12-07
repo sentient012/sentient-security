@@ -70,12 +70,21 @@ export const EK_PAYLOAD_BYTES = ML_KEM_EK_BYTES + MAC_BYTES;
 export const CT_PAYLOAD_BYTES = ML_KEM_CT_BYTES + MAC_BYTES;
 /** Bytes of post-quantum payload per message (before base64). */
 export const DEFAULT_CHUNK_BYTES = 160;
-/** Receiving chains kept: the current epoch and this many earlier ones. */
-export const PQ_RECV_EPOCHS_RETAINED = 3;
+/**
+ * Receiving chains kept: the current epoch and this many earlier ones (founder decision D-04 / CAA-10).
+ * Three chains in total. One earlier chain is structurally required (the responder keeps sending in epoch - 1
+ * until the proposer confirms epoch); the second adds one transition of tolerance for delayed delivery.
+ */
+export const PQ_RECV_EPOCHS_RETAINED = 2;
+/** Maximum age of a skipped message key (D-04). This is a maximum, not a retention goal. */
+export const SKIPPED_KEY_RETENTION_DAYS = 30;
+export const SKIPPED_KEY_RETENTION_MS = SKIPPED_KEY_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 
 export type Role = "initiator" | "responder";
 export type RandomSource = (length: number) => Uint8Array;
 type Chain = { ck: string; n: number };
+/** A skipped message key: its scope, the key, and the wall-clock time (ms) it was stored. */
+export type SkippedKey = [scope: string, key: string, created: number];
 
 type PqState = {
   /** Newest epoch whose secret this party holds. */
@@ -109,10 +118,16 @@ export type RatchetState = {
   ns: number;
   nr: number;
   pn: number;
-  skipped: [string, string][];
+  /** Skipped message keys with an absolute creation time; expired entries are never used or kept. */
+  skipped: SkippedKey[];
   pq: PqState;
   /** Monotonic operation counter (rollback detection by callers that keep it elsewhere). */
   gen: number;
+  /**
+   * Highest wall-clock time (ms) observed by an operation on this state. Retention age is measured against
+   * max(clock, now), so a backwards clock change cannot extend a skipped key's life. Never decreases.
+   */
+  clock: number;
 };
 export type AnyRatchetState = RatchetState | V0.RatchetState;
 
@@ -166,7 +181,7 @@ function initPq(role: Role, skPq: Uint8Array, chunk = DEFAULT_CHUNK_BYTES): PqSt
 type InitOpts = { skEc: Uint8Array; skPq: Uint8Array; ad: Uint8Array; rand?: RandomSource; pqChunkBytes?: number; /** ignored (0.8.0 interval option) */ pqEpochInterval?: number };
 
 function base(role: Role, ad: Uint8Array, dhs: { pub: Uint8Array; priv: Uint8Array }, dhr: Uint8Array | null, rk: Uint8Array, cks: Uint8Array | null, pq: PqState): RatchetState {
-  return { v: 1, protocol: RATCHET_PROTOCOL, role, ad: toB64(ad), dhs: { pub: toB64(dhs.pub), priv: toB64(dhs.priv) }, dhr: dhr ? toB64(dhr) : null, rk: toB64(rk), cks: cks ? toB64(cks) : null, ckr: null, ns: 0, nr: 0, pn: 0, skipped: [], pq, gen: 0 };
+  return { v: 1, protocol: RATCHET_PROTOCOL, role, ad: toB64(ad), dhs: { pub: toB64(dhs.pub), priv: toB64(dhs.priv) }, dhr: dhr ? toB64(dhr) : null, rk: toB64(rk), cks: cks ? toB64(cks) : null, ckr: null, ns: 0, nr: 0, pn: 0, skipped: [], pq, gen: 0, clock: 0 };
 }
 
 export function initInitiator(params: InitOpts & { responderRatchetPub: Uint8Array }): RatchetState {
@@ -194,15 +209,31 @@ export function initResponder(params: InitOpts & { ratchetKeyPair: { pub: Uint8A
 }
 
 // --- Skipped keys ------------------------------------------------------------------------
+/** True when a skipped message key has reached its 30-day maximum age (D-04). */
+export function skippedKeyExpired(created: number, now: number): boolean {
+  return now - created >= SKIPPED_KEY_RETENTION_MS;
+}
+/** Advances the recorded high-water clock; a backwards wall-clock change never lowers it. */
+function advanceClock(state: RatchetState, now: number) {
+  const wall = Number.isFinite(now) ? now : Date.now();
+  state.clock = Math.max(Number.isFinite(state.clock) ? state.clock : 0, wall);
+}
+/** Drops skipped message keys past their retention period. Active chains are never touched here. */
+function pruneExpiredSkipped(state: RatchetState) {
+  state.skipped = state.skipped.filter(([, , created]) => !skippedKeyExpired(created, state.clock));
+}
 function storeSkipped(state: RatchetState, scope: string, mk: Uint8Array) {
-  state.skipped.push([scope, toB64(mk)]);
+  pruneExpiredSkipped(state);
+  state.skipped.push([scope, toB64(mk), state.clock]);
   while (state.skipped.length > MAX_STORED_SKIPPED) state.skipped.shift();
 }
 function takeSkipped(state: RatchetState, scope: string): Uint8Array | null {
   const i = state.skipped.findIndex(([s]) => s === scope);
   if (i < 0) return null;
-  const [, mk] = state.skipped[i];
-  state.skipped.splice(i, 1);
+  const [, mk, created] = state.skipped.splice(i, 1)[0];
+  // Removed before the check: an expired key is never handed to the AEAD, and a successful decryption has
+  // already deleted the key above (single use).
+  if (typeof created !== "number" || skippedKeyExpired(created, state.clock)) throw new RatchetError("skipped_key_expired", "Skipped message key is past its retention period.");
   return b(mk);
 }
 function skipEc(state: RatchetState, until: number) {
@@ -292,6 +323,7 @@ function advance(state: RatchetState, epoch: number, ss: Uint8Array, adoptSend: 
   }
   for (const key of Object.keys(state.pq.recv)) if (Number(key) < oldest) delete state.pq.recv[key];
   state.skipped = state.skipped.filter(([scope]) => !scope.startsWith("pq|") || Number(scope.split("|")[1]) >= oldest);
+  pruneExpiredSkipped(state);
   wipe(root, k.send, k.recv, k.auth);
 }
 
@@ -355,8 +387,10 @@ function aeadKeys(mk: Uint8Array) {
 }
 const messageAd = (state: RatchetState, header: RatchetHeader) => concatBytes(b(state.ad), canonicalBytes(header));
 
-function encryptWith(input: RatchetState, plaintext: string, ops: Ops): { state: RatchetState; message: RatchetMessage } {
+function encryptWith(input: RatchetState, plaintext: string, ops: Ops, now: number): { state: RatchetState; message: RatchetMessage } {
   const state = clone(input);
+  advanceClock(state, now);
+  pruneExpiredSkipped(state);
   if (state.cks === null) throw new RatchetError("not_ready", "The responder cannot send before receiving the first message.");
   const bytes = utf8ToBytes(plaintext);
   if (bytes.length > MAX_PLAINTEXT_BYTES) throw new RatchetError("too_large");
@@ -400,11 +434,12 @@ function validateHeader(h: unknown): asserts h is RatchetHeader {
   }
 }
 
-function decryptWith(input: RatchetState, message: RatchetMessage, ops: Ops): { state: RatchetState; plaintext: string } {
+function decryptWith(input: RatchetState, message: RatchetMessage, ops: Ops, now: number): { state: RatchetState; plaintext: string } {
   const header = message?.header;
   validateHeader(header);
   if (typeof message.nonce !== "string" || typeof message.ciphertext !== "string") throw new RatchetError("message_shape");
   const state = clone(input);
+  advanceClock(state, now);
   if (header.pq && fromB64(header.pq.d).length !== state.pq.chunk) throw new RatchetError("header_pq");
   if (header.pqEpoch + PQ_RECV_EPOCHS_RETAINED < state.pq.epoch) throw new RatchetError("pq_epoch_expired", "Message from an expired post-quantum epoch.");
   if (header.pqEpoch > state.pq.epoch) throw new RatchetError("pq_epoch_ahead", "Message from a post-quantum epoch this session never agreed.");
@@ -451,6 +486,7 @@ function decryptWith(input: RatchetState, message: RatchetMessage, ops: Ops): { 
   const plaintext = utf8Decode(bytes, { fatal: true });
   // The header is authenticated: only now does the SCKA consume its chunk.
   processPq(state, header, ops);
+  pruneExpiredSkipped(state);
   state.gen += 1;
   return { state, plaintext };
 }
@@ -467,8 +503,8 @@ export function isRetired(state: unknown): boolean {
   return isV0(state);
 }
 
-export function encrypt(input: AnyRatchetState, plaintext: string, rand: RandomSource = randomBytes): { state: RatchetState; message: RatchetMessage } {
-  return encryptWith(requireV1(input), plaintext, nobleOps(rand));
+export function encrypt(input: AnyRatchetState, plaintext: string, rand: RandomSource = randomBytes, now: number = Date.now()): { state: RatchetState; message: RatchetMessage } {
+  return encryptWith(requireV1(input), plaintext, nobleOps(rand), now);
 }
 
 /** Runs `fn` with expensive operations on the registered native provider (precomputed, then replayed). */
@@ -523,20 +559,20 @@ async function withProvider<T>(fn: (ops: Ops) => T, rand: RandomSource): Promise
   }
 }
 
-export async function encryptAsync(input: AnyRatchetState, plaintext: string, rand: RandomSource = randomBytes): Promise<{ state: RatchetState; message: RatchetMessage }> {
+export async function encryptAsync(input: AnyRatchetState, plaintext: string, rand: RandomSource = randomBytes, now: number = Date.now()): Promise<{ state: RatchetState; message: RatchetMessage }> {
   const s = requireV1(input);
-  return withProvider((ops) => encryptWith(s, plaintext, ops), rand);
+  return withProvider((ops) => encryptWith(s, plaintext, ops, now), rand);
 }
 
-export function decrypt(input: AnyRatchetState, message: AnyRatchetMessage, rand: RandomSource = randomBytes): { state: AnyRatchetState; plaintext: string } {
-  if (isV0(input)) return V0.decrypt(input as V0.RatchetState, message as V0.RatchetMessage, rand);
-  return decryptWith(requireV1(input), message as RatchetMessage, nobleOps(rand));
+export function decrypt(input: AnyRatchetState, message: AnyRatchetMessage, rand: RandomSource = randomBytes, now: number = Date.now()): { state: AnyRatchetState; plaintext: string } {
+  if (isV0(input)) return V0.decrypt(input as V0.RatchetState, message as V0.RatchetMessage, rand, now);
+  return decryptWith(requireV1(input), message as RatchetMessage, nobleOps(rand), now);
 }
 
-export async function decryptAsync(input: AnyRatchetState, message: AnyRatchetMessage, rand: RandomSource = randomBytes): Promise<{ state: AnyRatchetState; plaintext: string }> {
-  if (isV0(input)) return V0.decryptAsync(input as V0.RatchetState, message as V0.RatchetMessage, rand);
+export async function decryptAsync(input: AnyRatchetState, message: AnyRatchetMessage, rand: RandomSource = randomBytes, now: number = Date.now()): Promise<{ state: AnyRatchetState; plaintext: string }> {
+  if (isV0(input)) return V0.decryptAsync(input as V0.RatchetState, message as V0.RatchetMessage, rand, now);
   const s = requireV1(input);
-  return withProvider((ops) => decryptWith(s, message as RatchetMessage, ops), rand);
+  return withProvider((ops) => decryptWith(s, message as RatchetMessage, ops, now), rand);
 }
 
 /** Bytes of post-quantum material a message carries (constant: one chunk). */

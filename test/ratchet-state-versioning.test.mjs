@@ -150,7 +150,7 @@ test("state: structural corruption is refused with a specific code", () => {
     ["short root key", () => { const x = JSON.parse(JSON.stringify(a)); x.pq.root = "AAAA"; return JSON.stringify(x); }],
     ["negative counter", () => { const x = JSON.parse(JSON.stringify(a)); x.ns = -1; return JSON.stringify(x); }],
     ["missing current epoch chain", () => { const x = JSON.parse(JSON.stringify(a)); delete x.pq.recv[String(x.pq.epoch)]; return JSON.stringify(x); }],
-    ["seventeen skipped entries", () => { const x = JSON.parse(JSON.stringify(a)); assert.ok(x.skipped.length <= 2000); x.skipped = Array.from({ length: 2001 }, () => ["ec|x|0", "A".repeat(43) + "="]); return JSON.stringify(x); }],
+    ["more skipped entries than the cap", () => { const x = JSON.parse(JSON.stringify(a)); assert.ok(x.skipped.length <= 2000); x.skipped = Array.from({ length: 2001 }, () => ["ec|x|0", "A".repeat(43) + "=", x.clock]); return JSON.stringify(x); }],
     ["chunk size out of range", () => { const x = JSON.parse(JSON.stringify(a)); x.pq.chunk = 1; return JSON.stringify(x); }],
     ["ek proposal without a seed", () => { const x = JSON.parse(JSON.stringify(a)); x.pq.out = { epoch: x.pq.epoch + 1, kind: "ek", payload: "AA", next: 0 }; return JSON.stringify(x); }],
     ["null sending chain with a used counter", () => { const x = JSON.parse(JSON.stringify(a)); x.cks = null; x.ns = 5; return JSON.stringify(x); }],

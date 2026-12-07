@@ -69,15 +69,21 @@ export const ML_KEM_CT_BYTES = 1088;
  */
 export const DEFAULT_PQ_EPOCH_INTERVAL = 20;
 /**
- * Receiving chains kept: the current epoch and this many earlier ones (audit
- * E-6: with only one earlier epoch, a message delayed across two transitions
- * was lost). Larger = more tolerance for long offline gaps, weaker PQ forward
- * secrecy for those old chains.
+ * Receiving chains kept: the current epoch and this many earlier ones (founder
+ * decision D-04 / CAA-10; the retired implementation must agree with the current
+ * one so a v0 session is judged by the same retention window). Three chains in
+ * total: one is structurally required, the second adds one transition of
+ * tolerance for delayed delivery.
  */
-export const PQ_RECV_EPOCHS_RETAINED = 3;
+export const PQ_RECV_EPOCHS_RETAINED = 2;
+/** Maximum age of a skipped message key (D-04). A maximum, not a retention goal. */
+export const SKIPPED_KEY_RETENTION_DAYS = 30;
+export const SKIPPED_KEY_RETENTION_MS = SKIPPED_KEY_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 
 export type Role = "initiator" | "responder";
 export type RandomSource = (length: number) => Uint8Array;
+/** A skipped message key. `created` is absent only on states written before 0.13.1. */
+export type SkippedKey = [scope: string, key: string, created?: number];
 
 type Chain = { ck: string; n: number };
 type PqState = {
@@ -112,9 +118,11 @@ export type RatchetState = {
   ns: number;
   nr: number;
   pn: number;
-  /** Skipped message keys, oldest first: [scope, key] where scope is "ec|<dh>|<n>" or "pq|<epoch>|<n>". */
-  skipped: [string, string][];
+  /** Skipped message keys, oldest first: [scope, key, created] where scope is "ec|<dh>|<n>" or "pq|<epoch>|<n>". */
+  skipped: SkippedKey[];
   pq: PqState;
+  /** Highest wall-clock time (ms) observed; absent on states written before 0.13.1. Never decreases. */
+  clock?: number;
 };
 
 export type RatchetHeader = {
@@ -164,6 +172,21 @@ function clone(state: RatchetState): RatchetState {
   return JSON.parse(JSON.stringify(state));
 }
 
+/** True when a skipped message key has reached its 30-day maximum age (D-04). */
+export function skippedKeyExpired(created: number, now: number): boolean {
+  return now - created >= SKIPPED_KEY_RETENTION_MS;
+}
+const clockOf = (state: RatchetState) => (Number.isFinite(state.clock) ? (state.clock as number) : 0);
+function advanceClock(state: RatchetState, now: number) {
+  const wall = Number.isFinite(now) ? now : Date.now();
+  state.clock = Math.max(clockOf(state), wall);
+}
+/** Drops skipped message keys past their retention period (and untimestamped historical entries). */
+function pruneExpiredSkipped(state: RatchetState) {
+  const clock = clockOf(state);
+  state.skipped = state.skipped.filter(([, , created]) => typeof created === "number" && !skippedKeyExpired(created, clock));
+}
+
 function chainsFor(role: Role, root: Uint8Array) {
   const c = epochChains(root);
   return role === "initiator" ? { send: c.initiatorToResponder, recv: c.responderToInitiator } : { send: c.responderToInitiator, recv: c.initiatorToResponder };
@@ -199,6 +222,7 @@ export function initInitiator(params: { skEc: Uint8Array; skPq: Uint8Array; resp
     pn: 0,
     skipped: [],
     pq: initPq("initiator", params.skPq, params.pqEpochInterval),
+    clock: 0,
   };
 }
 
@@ -224,6 +248,7 @@ export async function initInitiatorAsync(params: { skEc: Uint8Array; skPq: Uint8
     pn: 0,
     skipped: [],
     pq: initPq("initiator", params.skPq, params.pqEpochInterval),
+    clock: 0,
   };
   wipe(dh, kp.privateKey, rk, ck);
   return state;
@@ -246,6 +271,7 @@ export function initResponder(params: { skEc: Uint8Array; skPq: Uint8Array; ratc
     pn: 0,
     skipped: [],
     pq: initPq("responder", params.skPq, params.pqEpochInterval),
+    clock: 0,
   };
 }
 
@@ -258,14 +284,16 @@ function initPq(role: Role, skPq: Uint8Array, interval = DEFAULT_PQ_EPOCH_INTERV
 
 // --- Skipped keys ------------------------------------------------------------------
 function storeSkipped(state: RatchetState, scope: string, mk: Uint8Array) {
-  state.skipped.push([scope, toB64(mk)]);
+  pruneExpiredSkipped(state);
+  state.skipped.push([scope, toB64(mk), clockOf(state)]);
   while (state.skipped.length > MAX_STORED_SKIPPED) state.skipped.shift();
 }
 function takeSkipped(state: RatchetState, scope: string): Uint8Array | null {
   const i = state.skipped.findIndex(([s]) => s === scope);
   if (i < 0) return null;
-  const [, mk] = state.skipped[i];
-  state.skipped.splice(i, 1);
+  const [, mk, created] = state.skipped.splice(i, 1)[0];
+  // Removed before the check: an expired (or untimestamped historical) key is never handed to the AEAD.
+  if (typeof created !== "number" || skippedKeyExpired(created, clockOf(state))) throw new RatchetError("skipped_key_expired", "Skipped message key is past its retention period.");
   return b(mk);
 }
 
@@ -339,6 +367,7 @@ function advanceEpoch(state: RatchetState, epoch: number, ss: Uint8Array) {
   // Keep only the newest receiving chains (forward secrecy for older epochs).
   for (const key of Object.keys(state.pq.recv)) if (Number(key) < oldest) delete state.pq.recv[key];
   state.skipped = state.skipped.filter(([scope]) => !scope.startsWith("pq|") || Number(scope.split("|")[1]) >= oldest);
+  pruneExpiredSkipped(state);
 }
 
 function processPqHeader(state: RatchetState, header: RatchetHeader, ops: Ops) {
@@ -379,15 +408,15 @@ function needsProposal(state: RatchetState) {
   return !state.pq.proposal && !state.pq.answer && proposerOf(next) === state.role && state.pq.send.n + 1 >= state.pq.interval;
 }
 
-export function encrypt(input: RatchetState, plaintext: string, rand: RandomSource = randomBytes): { state: RatchetState; message: RatchetMessage } {
-  return encryptWith(input, plaintext, nobleOps(rand));
+export function encrypt(input: RatchetState, plaintext: string, rand: RandomSource = randomBytes, now: number = Date.now()): { state: RatchetState; message: RatchetMessage } {
+  return encryptWith(input, plaintext, nobleOps(rand), now);
 }
 
 /**
  * encrypt() with the ML-KEM key generation on the registered native provider
  * (session/crypto-provider), off the JavaScript thread on phones. Same output format.
  */
-export async function encryptAsync(input: RatchetState, plaintext: string, rand: RandomSource = randomBytes): Promise<{ state: RatchetState; message: RatchetMessage }> {
+export async function encryptAsync(input: RatchetState, plaintext: string, rand: RandomSource = randomBytes, now: number = Date.now()): Promise<{ state: RatchetState; message: RatchetMessage }> {
   let kem: { ek: Uint8Array; seed: Uint8Array } | null = null;
   const p = pqProvider();
   if (input.cks !== null && needsProposal(input) && p.mlKem768Generate) {
@@ -396,14 +425,16 @@ export async function encryptAsync(input: RatchetState, plaintext: string, rand:
   }
   const fallback = nobleOps(rand);
   try {
-    return encryptWith(input, plaintext, { ...fallback, kemKeyPair: () => (kem ? { ek: kem.ek, seed: kem.seed.slice() } : fallback.kemKeyPair()) });
+    return encryptWith(input, plaintext, { ...fallback, kemKeyPair: () => (kem ? { ek: kem.ek, seed: kem.seed.slice() } : fallback.kemKeyPair()) }, now);
   } finally {
     wipe(kem?.seed);
   }
 }
 
-function encryptWith(input: RatchetState, plaintext: string, ops: Ops): { state: RatchetState; message: RatchetMessage } {
+function encryptWith(input: RatchetState, plaintext: string, ops: Ops, now: number): { state: RatchetState; message: RatchetMessage } {
   const state = clone(input);
+  advanceClock(state, now);
+  pruneExpiredSkipped(state);
   if (state.cks === null) throw new RatchetError("not_ready", "The responder cannot send before receiving the first message.");
   const bytes = utf8ToBytes(plaintext);
   if (bytes.length > MAX_PLAINTEXT_BYTES) throw new RatchetError("too_large");
@@ -438,8 +469,8 @@ function validateHeader(h: unknown): asserts h is RatchetHeader {
   if (x.pqCt && (!int(x.pqCt.epoch) || typeof x.pqCt.ct !== "string")) throw new RatchetError("header_pq");
 }
 
-export function decrypt(input: RatchetState, message: RatchetMessage, rand: RandomSource = randomBytes): { state: RatchetState; plaintext: string } {
-  return decryptWith(input, message, nobleOps(rand));
+export function decrypt(input: RatchetState, message: RatchetMessage, rand: RandomSource = randomBytes, now: number = Date.now()): { state: RatchetState; plaintext: string } {
+  return decryptWith(input, message, nobleOps(rand), now);
 }
 
 /**
@@ -449,7 +480,7 @@ export function decrypt(input: RatchetState, message: RatchetMessage, rand: Rand
  * state before anything runs; intermediate secrets are wiped. Nothing is committed unless the
  * AEAD verifies, exactly as in decrypt() (same state transitions, same output).
  */
-export async function decryptAsync(input: RatchetState, message: RatchetMessage, rand: RandomSource = randomBytes): Promise<{ state: RatchetState; plaintext: string }> {
+export async function decryptAsync(input: RatchetState, message: RatchetMessage, rand: RandomSource = randomBytes, now: number = Date.now()): Promise<{ state: RatchetState; plaintext: string }> {
   const header = message?.header;
   validateHeader(header);
   const p = pqProvider();
@@ -487,17 +518,18 @@ export async function decryptAsync(input: RatchetState, message: RatchetMessage,
       },
       dhKeyPair: () => (pre.kp ? { pub: pre.kp.pub, priv: pre.kp.priv.slice() } : fallback.dhKeyPair()),
       kemKeyPair: fallback.kemKeyPair,
-    });
+    }, now);
   } finally {
     wipe(pre.decap, pre.encap?.sharedSecret, pre.dh1, pre.dh2, pre.kp?.priv);
   }
 }
 
-function decryptWith(input: RatchetState, message: RatchetMessage, ops: Ops): { state: RatchetState; plaintext: string } {
+function decryptWith(input: RatchetState, message: RatchetMessage, ops: Ops, now: number): { state: RatchetState; plaintext: string } {
   const header = message?.header;
   validateHeader(header);
   if (typeof message.nonce !== "string" || typeof message.ciphertext !== "string") throw new RatchetError("message_shape");
   const state = clone(input);
+  advanceClock(state, now);
 
   // Post-quantum epoch bookkeeping first (a ciphertext answering our proposal
   // is needed to derive the key of this very message). Nothing is committed
@@ -547,6 +579,7 @@ function decryptWith(input: RatchetState, message: RatchetMessage, ops: Ops): { 
   } finally {
     wipe(key);
   }
+  pruneExpiredSkipped(state);
   return { state, plaintext: utf8Decode(bytes, { fatal: true }) };
 }
 

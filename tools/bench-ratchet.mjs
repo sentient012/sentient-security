@@ -201,7 +201,7 @@ const notes = [];
   results.state = {
     serializedBytes: Buffer.byteLength(S.serializeRatchetState(sender)),
     skippedKeys: sender.skipped.length,
-    note: "retained receiving chains: current + 3 earlier epochs",
+    note: "retained receiving chains: current + 2 earlier epochs (D-04)",
   };
 }
 

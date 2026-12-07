@@ -143,12 +143,16 @@ test("E-6: a message delayed across two PQ epoch transitions still decrypts (was
   // Alice writes a message in epoch 0 that will be delayed.
   const delayed = R.encrypt(a, "delayed"); a = delayed.state;
   const startEpoch = delayed.message.header.pqEpoch;
-  // Ping-pong until both sides are at least 3 epochs further.
-  for (let i = 0; i < 400 && Math.max(a.pq.epoch, b.pq.epoch) < startEpoch + 3; i++) {
-    const m1 = R.encrypt(a, `a${i}`); a = m1.state; b = R.decrypt(b, m1.message).state;
-    const m2 = R.encrypt(b, `b${i}`); b = m2.state; a = R.decrypt(a, m2.message).state;
+  // Ping-pong one message at a time until Bob is exactly at the far edge of the approved window (D-04: the
+  // current epoch plus two earlier chains, so epoch e is still accepted while Bob is at e + 2).
+  let rounds = 0;
+  while (b.pq.epoch < startEpoch + 2) {
+    assert.ok(rounds++ < 400, `bob advanced to epoch ${b.pq.epoch}`);
+    const m1 = R.encrypt(a, `a${rounds}`); a = m1.state; b = R.decrypt(b, m1.message).state;
+    if (b.pq.epoch >= startEpoch + 2) break;
+    const m2 = R.encrypt(b, `b${rounds}`); b = m2.state; a = R.decrypt(a, m2.message).state;
   }
-  assert.ok(b.pq.epoch >= startEpoch + 3, `bob advanced to epoch ${b.pq.epoch}`);
+  assert.equal(b.pq.epoch, startEpoch + 2, `bob is at the window edge: ${b.pq.epoch}`);
   assert.equal(R.decrypt(b, delayed.message).plaintext, "delayed");
 });
 

@@ -279,7 +279,7 @@ test("model: resource bounds an unauthenticated peer can reach are all enforced"
   assert.equal(R.MAX_SKIP, 1000);
   assert.equal(R.MAX_STORED_SKIPPED, 2000);
   assert.equal(R.MAX_PLAINTEXT_BYTES, 64 * 1024);
-  assert.equal(R.PQ_RECV_EPOCHS_RETAINED, 3);
+  assert.equal(R.PQ_RECV_EPOCHS_RETAINED, 2);
 });
 
 test("model: a retired v0 state can never send, so a downgrade cannot be completed by the local side", () => {

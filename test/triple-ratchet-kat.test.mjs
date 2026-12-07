@@ -144,7 +144,7 @@ test("kat: the vectors are the shipped implementation's own values", () => {
   assert.equal(R.DEFAULT_CHUNK_BYTES, 160);
   assert.equal(R.EK_PAYLOAD_BYTES, 1216);
   assert.equal(R.CT_PAYLOAD_BYTES, 1120);
-  assert.equal(R.PQ_RECV_EPOCHS_RETAINED, 3);
+  assert.equal(R.PQ_RECV_EPOCHS_RETAINED, 2);
   assert.equal(R.MAX_SKIP, 1000);
   assert.equal(R.MAX_STORED_SKIPPED, 2000);
   // And a header produced by production canonicalises to the pinned bytes.
