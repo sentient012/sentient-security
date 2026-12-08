@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.14.0
+
+Category J remediation (post-audit CFA-02 / CAA-06). Additive only: no wire-format, protocol-id, KDF or message
+change, and no change to any existing export.
+
+- **session/ratchet-state (J2/CFA-02): `sweepRatchetStates(rows, now)`.** Returns the rewrites that expired
+  skipped-message key material requires across *all* persisted session rows, not just the ones a caller happened to
+  open. Each rewrite carries the exact previous row text so the consumer writes with a compare-and-swap, which is what
+  makes a background sweep safe against a concurrent encrypt/decrypt that advanced the ratchet in between. The library
+  decides *what* must be rewritten; the host decides *when* (the app runs it from its existing sealed-sender
+  maintenance pass on launch, foreground and push wake). Export: `./session/ratchet-state` (unchanged subpath).
+- **Explicit limits of the guarantee.** Expiry is logical at `SKIPPED_KEY_RETENTION_DAYS`. Bytes leave the device at
+  the next maintenance pass the operating system actually allows; a powered-off, suspended or background-restricted
+  device is not guaranteed to purge at exactly 30 days, and nothing here claims forensic erasure from flash storage or
+  backups. Active receive chains, root keys and authenticators are never age-limited by the sweep.
+
 ## 0.13.1 (unreleased)
 
 Post-quantum key retention (founder decision **D-04**, closing CAA-10). **No wire-format, protocol-id, KDF or message

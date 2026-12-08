@@ -70,8 +70,16 @@ async function oneTick(dir, logUrl, logKey) {
   let out = "";
   child.stdout.on("data", (d) => { out += d.toString(); });
   child.stderr.on("data", (d) => { out += d.toString(); });
-  // The first cosign pass runs before the listener settles; 3 s is ample for a local signature plus one write.
-  await new Promise((resolve) => setTimeout(resolve, 3000));
+  // Wait for the tick's OUTCOME (a state record or a HALT), not for a fixed duration: the assertions are about what
+  // the tool writes, not how fast this host signs it. A loaded machine needs longer than a quiet one, and a fixed
+  // window made these tests fail for host speed alone. The bound still fails the test if nothing is ever written.
+  // The tool logs its outcome ({"status":"cosigned"|"halted"|...}) and then finishes its durable writes, so the tick
+  // is settled once that line is seen AND the record on disk has stopped changing. Both are waited for, so a restart
+  // test observes the second tick's own outcome rather than the first tick's file.
+  const settled = () => /"status"\s*:/.test(out) || existsSync(join(dir, "HALTED"));
+  const deadline = Date.now() + 20000;
+  while (Date.now() < deadline && !settled()) await new Promise((resolve) => setTimeout(resolve, 100));
+  await new Promise((resolve) => setTimeout(resolve, 500));
   child.kill();
   await new Promise((resolve) => child.on("exit", resolve));
   return out;

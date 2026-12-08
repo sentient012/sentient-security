@@ -376,6 +376,80 @@ export function readRatchetState(row: string | null | undefined, now: number = D
   return { state, verdict, write: verdict.migrated ? serializeRatchetState(state, now) : null };
 }
 
+/** One persisted session row as the store holds it. */
+export type PersistedRatchetRow = { id: string; row: string | null | undefined };
+
+export type RatchetSweepRewrite = {
+  /** Store row key. */
+  id: string;
+  /**
+   * The exact text that was read. A caller performing a compare-and-swap writes only while the stored text still
+   * equals this, which is how a sweep can never overwrite a state another writer advanced in between.
+   */
+  previous: string;
+  /** The replacement text: the same state under the current schema with retention surplus removed. */
+  row: string;
+};
+
+export type RatchetSweepRefusal = { id: string; code: string; detail: string };
+
+export type RatchetSweepResult = {
+  scanned: number;
+  rewrites: RatchetSweepRewrite[];
+  unchanged: number;
+  refusals: RatchetSweepRefusal[];
+};
+
+/**
+ * Dormant-session retention sweep (CFA-02, the residual of CAA-10/D-04).
+ *
+ * Retention was LAZY: `readRatchetState` normalizes on read, so a session nobody touches keeps its expired skipped
+ * message keys at rest indefinitely. A conversation that is never reopened therefore kept a decryption capability
+ * past the 30-day maximum. This function is the missing half: it takes every persisted row - loaded or not - and
+ * returns the ones whose stored text must be rewritten.
+ *
+ * Properties, each of which a consumer may rely on:
+ *   - It performs no I/O. The caller reads the rows and writes the rewrites, so the sweep inherits whatever atomicity
+ *     and durability the store already has.
+ *   - It never throws. A row this build cannot read is reported as a refusal (with its schema error code) and is left
+ *     untouched: a sweep must not be able to destroy state it cannot interpret.
+ *   - It is idempotent. Re-running it over the rewritten rows returns no rewrites.
+ *   - It only ever REMOVES retention surplus. Active receive chains, the root key, the sending chain, the clock
+ *     high-water mark and every unexpired skipped key survive byte-for-byte, which `sameState` can be used to check.
+ *   - It is compare-and-swap friendly: every rewrite carries the exact `previous` text, so a caller that writes
+ *     conditionally cannot overwrite a newer ratchet state.
+ *   - It cannot resurrect a key: the rewrite is derived from the stored row, and normalization only drops.
+ *
+ * The enforceable guarantee is LOGICAL expiry plus deletion at the next maintenance run that the operating system
+ * actually executes. It is not "erased at 30 days" on a device that is powered off, suspended, or denied background
+ * execution, and it is not forensic erasure from flash storage or backups.
+ */
+export function sweepRatchetStates(
+  rows: Iterable<PersistedRatchetRow>,
+  now: number = Date.now()
+): RatchetSweepResult {
+  const result: RatchetSweepResult = { scanned: 0, rewrites: [], unchanged: 0, refusals: [] };
+  for (const entry of rows) {
+    result.scanned += 1;
+    const id = entry && typeof entry.id === "string" ? entry.id : "";
+    try {
+      const read = readRatchetState(entry ? entry.row : null, now);
+      if (read.write === null) {
+        result.unchanged += 1;
+        continue;
+      }
+      result.rewrites.push({ id, previous: String(entry!.row), row: read.write });
+    } catch (error) {
+      const code =
+        error instanceof RatchetStateError || error instanceof RatchetError
+          ? (error as { code?: string }).code || "state_malformed"
+          : "state_sweep_failed";
+      result.refusals.push({ id, code, detail: (error as Error)?.message || "unreadable row" });
+    }
+  }
+  return result;
+}
+
 /** True when `candidate` is byte-identical in canonical form to `expected` (migration must not change a state). */
 export function sameState(a: unknown, b: unknown): boolean {
   return deepEqual(a, b);

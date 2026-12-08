@@ -79,7 +79,9 @@ Adversary: controls the network (drop, delay, reorder, replay, inject), may late
 
 * Confidentiality / FS: a message key needs both the classical and the post-quantum chain key; chain keys are
   deleted after use; old post-quantum receiving chains beyond 2 earlier epochs are deleted with their skipped keys,
-  and skipped message keys are deleted on use or 30 days after creation (D-04).
+  and skipped message keys are deleted on use, or swept once they are 30 days past creation (D-04). Retirement is
+  logical at 30 days; the bytes leave the store at the next maintenance run the device actually executes
+  (`sweepRatchetStates`).
 * PCS against a quantum adversary: after a compromise, once one SCKA epoch completes with fresh randomness the
   adversary loses the post-quantum chain — if it was passive during that epoch. An ACTIVE adversary holding the
   compromised state can substitute the next `ek`/`ct` (it knows `auth_{e-1}`), so PCS requires one epoch without
@@ -253,7 +255,7 @@ state = { v, protocol, role, ad, dhs{pub,priv}, dhr, rk, cks, ckr, ns, nr, pn,
 | `dhr` | the peer's current ratchet public key (null before the first received message) | no |
 | `rk`, `cks`, `ckr` | root key and the two chain keys | yes |
 | `ns`, `nr`, `pn` | counters of §3 | no |
-| `skipped` | message keys for gaps, each with an absolute creation time; oldest evicted at `MAX_STORED_SKIPPED`, and deleted 30 days after `created` | yes (bounded by count and age) |
+| `skipped` | message keys for gaps, each with an absolute creation time; oldest evicted at `MAX_STORED_SKIPPED`, and deleted 30 days after `created` — on load, or by the maintenance sweep for sessions that are never loaded | yes (bounded by count and age) |
 | `pq.root`, `pq.auth` | current epoch root and authenticator | yes |
 | `pq.send`, `pq.recv[≤3]` | current sending chain and up to three receiving chains (current + two earlier) | yes (bounded) |
 | `pq.pendingSend` | responder's waiting sending chain and authenticator for the current epoch | yes |
@@ -278,8 +280,12 @@ Founder decision D-04 retains **two historical post-quantum receive epochs plus 
   for key confirmation, and the second is tolerance for delayed delivery.
 * **Skipped message keys are age-limited.** A skipped key is a stored decryption capability for one message the device
   has not received. It is deleted immediately on successful decryption (`takeSkipped`), deleted when its epoch leaves
-  the receive window (`advance`), and deleted when it reaches 30 days, whichever comes first. The 30-day period is a
-  maximum, never a target.
+  the receive window (`advance`), deleted when it reaches 30 days on load, and removed from sessions that are never
+  loaded by the maintenance sweep (`sweepRatchetStates`), whichever comes first. The 30-day period is a maximum, never
+  a target.
+* **When the bytes actually go.** Expiry is logical at 30 days. Physical removal happens at the next maintenance run
+  the device executes (launch, foreground, or a push wake-up); a powered-off or OS-suspended device keeps them until
+  it next runs. There is no forensic erasure claim for flash storage or backups, and the sweep never deletes a row.
 * **Clock changes.** Age is absolute (`now − created`), and the persisted `clock` is a high-water mark: a backwards
   clock change is clamped to the highest time already observed, so it cannot renew a key. Restoring an older row does
   not reset a creation time, because the timestamp is stored with the key, not derived from the restore.

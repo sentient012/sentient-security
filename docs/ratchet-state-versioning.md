@@ -133,6 +133,27 @@ The normalization removes only retention surplus:
 A row that is structurally invalid after the prune is still refused, not repaired (the test
 `migration: retention migration does not repair a structurally invalid state`).
 
+### 5.2 Retention for sessions that are never read (`sweepRatchetStates`)
+
+Normalization happens on read, so before 0.14.0 a session nobody opened kept its expired skipped keys at rest for as
+long as the device lived (CFA-02). `sweepRatchetStates(rows, now)` closes that gap on the library side: it takes every
+persisted row, applies the same normalization, and returns `{ scanned, rewrites, unchanged, refusals }`.
+
+* `rewrites[i].previous` is the exact text that was read. A consumer writes conditionally on it (compare-and-swap), so
+a sweep can never overwrite a state that encrypt/decrypt advanced in between.
+* Rows this build cannot read are reported in `refusals` with their schema error code and are **not** touched.
+* The sweep is idempotent and only ever removes retention surplus: active chains, the root key, unexpired skipped keys
+and the `clock` high-water mark survive unchanged, which `sameState` can assert.
+* It performs no I/O and never deletes a row.
+
+The consumer (`sentient-app/lib/e2ee-session/ratchet-state-sweep.ts`) runs it from the existing maintenance pass at
+launch, on every foreground return and when the push task wakes the app, bounded per pass.
+
+**What is enforceable, stated exactly.** Expiry is *logical* at 30 days, and the bytes leave the store at the next
+maintenance run the operating system actually executes. A device that is powered off, suspended, or denied background
+execution keeps the bytes until it next runs; the library and the consumer cannot promise otherwise. Nothing here is
+forensic erasure from flash storage, nor deletion from device backups.
+
 The retired v0 format gets the same age and window rules at load (`normalizeRetentionV0`) but keeps its frozen
 container: `serializeRatchetState` still writes a v0 row bare. A v0 state written by this build carries creation
 times on new skipped keys; its historical untimestamped entries are treated as expired for the same conservative
