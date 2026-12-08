@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.14.2
+
+CRV-02-O1 (Low, defence in depth). Behaviour change in the host conformance check only: no wire-format, protocol-id,
+KDF, message or host-bundle change (the isolated host bundle stays byte-identical, so every native copy of it remains
+valid).
+
+- **session/secret-ops (`checkSecretOpsHost`): a missing optional host operation no longer ends the check.** When a
+  host bundle predates retention maintenance, the operation answers `op`. That answer still is not a failure — the app
+  leaves sealed session rows untouched and never rewrites them in the clear — but the earlier implementation returned
+  success at that point, so the plaintext-export assertion, the retired-encrypt-API assertion and the
+  historical-decrypt kind check never ran for an older bundle. The absence is now recorded in the new optional
+  `report` argument (`report.maintenance = "unavailable"`) and the remaining assertions always run. A host bundle
+  without maintenance that also exposes a plaintext-returning operation is now refused (`export_api`).
+- **Additive only.** `checkSecretOpsHost(ops)` keeps its signature and its `string | null` result; the second argument
+  is optional. `HostConformanceReport` is a new exported type.
+
 ## 0.14.0
 
 Category J remediation (post-audit CFA-02 / CAA-06). Additive only: no wire-format, protocol-id, KDF or message

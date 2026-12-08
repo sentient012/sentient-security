@@ -1252,10 +1252,27 @@ export function compositeKeyVault(nativeVault: KeyVault, nativeKinds: VaultKind[
 }
 
 /**
+ * Non-fatal observations from a conformance run. A host bundle that predates an optional operation has to stay
+ * activatable (the app keeps working), but the absence must be REPORTED rather than inferred from silence.
+ */
+export type HostConformanceReport = {
+  /** Whether the bundle answered the retention-maintenance operation; a pre-CRV-02 bundle answers `op`. */
+  maintenance?: "available" | "unavailable";
+};
+
+/**
  * Conformance of a host (run by the app before activating it): round trips, rollback refusal, wrong-kind refusal,
  * no plaintext-returning operation. Returns null on success or the failing check.
+ *
+ * A missing OPTIONAL operation (retention maintenance, historical decrypt) is not a failure for an older bundle, but
+ * it never short-circuits the remaining assertions: it is recorded in `report` and the export-API and
+ * historical-decrypt checks still run (CRV-02-O1). Returning early there would let an older bundle that also exposes
+ * a plaintext-returning operation pass conformance.
  */
-export async function checkSecretOpsHost(ops: ReturnType<typeof hostSecretOps>): Promise<string | null> {
+export async function checkSecretOpsHost(
+  ops: ReturnType<typeof hostSecretOps>,
+  report?: HostConformanceReport,
+): Promise<string | null> {
   try {
     const own = await ops.newSenderChain({ groupId: "0".repeat(32), epoch: 1, sender: { userId: "u", deviceId: "d" } });
     if (!isSealed(own) || JSON.stringify(own).includes("\"ck\"")) return "sealed_output";
@@ -1277,14 +1294,17 @@ export async function checkSecretOpsHost(ops: ReturnType<typeof hostSecretOps>):
     }
     // Category J / CRV-02: retention maintenance exists and refuses an object of another kind instead of
     // reinterpreting it as a session. A bundle that predates the operation answers "op": the app then leaves sealed
-    // session rows untouched (it never falls back to rewriting them in the clear), so this is not a hard failure.
+    // session rows untouched (it never falls back to rewriting them in the clear), so this is not a hard failure -
+    // but the absence is recorded and the checks below still run (CRV-02-O1).
+    let maintenance: "available" | "unavailable" = "available";
     try {
       await ops.maintainSession(own, { now: Date.now() });
       return "maintain_kind";
     } catch (e: any) {
-      if (e?.code === "op") return null;
-      if (e?.code !== "sealed_format") return "maintain_kind";
+      if (e?.code === "op") maintenance = "unavailable";
+      else if (e?.code !== "sealed_format") return "maintain_kind";
     }
+    if (report) report.maintenance = maintenance;
     for (const forbidden of ["unseal", "export", "exportKey", "dump"]) if (forbidden in (ops as object)) return "export_api";
     // The retired protocol must be reachable for DECRYPTION only, and a sealed state of another kind must be refused
     // rather than reinterpreted (a session envelope is not a historical key set).
