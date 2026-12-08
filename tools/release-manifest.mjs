@@ -24,7 +24,7 @@
 //       0.7.0".
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 
@@ -54,8 +54,15 @@ function walk(dir, filter = () => true, base = dir) {
 
 function extract(tarball) {
   const dir = mkdtempSync(join(tmpdir(), "sentient-tgz-"));
-  execFileSync("tar", ["-xzf", tarball, "-C", dir]);
-  return { dir: join(dir, "package"), cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+  // SNT-AUD-015: a Windows absolute path (D:\…, or D:/…) is read by tar as a REMOTE HOST ("Cannot connect to D:").
+  // Run tar with the tarball copied beside the extraction directory and name both relatively, with an explicit cwd,
+  // so the same command works under GNU tar and bsdtar.
+  const staged = join(dir, "candidate.tgz");
+  copyFileSync(tarball, staged);
+  const out = join(dir, "out");
+  mkdirSync(out, { recursive: true });
+  execFileSync("tar", ["-xzf", "candidate.tgz", "-C", "out"], { cwd: dir });
+  return { dir: join(out, "package"), cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
 // ---------------------------------------------------------------------------------------------

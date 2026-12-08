@@ -27,10 +27,12 @@ const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const VERIFIER = join(repo, "tools", "external-artifact-verify.mjs");
 const DIST = "D:/Sentient/sentient-website/dist";
 const WEBSITE = "D:/Sentient/sentient-website";
-// C3: the current coordinated manifest. The Category C manifest is preserved as history but pins the vendor digests
-// of the pre-C3 build, so it can no longer describe the artifacts that exist.
-const MANIFEST = "D:/Sentient/npm-release/release-manifest-0.13.0-category-c3.json";
-const ARCHIVE = "D:/Sentient/npm-release/candidate-0.13.0-category-c3/sentient012-security-0.13.0.tgz";
+// Category I: the current coordinated manifest. Earlier manifests (category-c3 and the I11 dry runs) are preserved as
+// history, but each pins the vendor digests of the build that existed then, so none of them can describe the artifacts
+// that exist now. This is the same rule the C3 note recorded: the manifest a verifier is pointed at must describe the
+// bytes actually present, and pointing the verifier at a newer manifest is what proves the vendor matches the release.
+const MANIFEST = "D:/Sentient/npm-release/release-manifest-0.13.0-category-i.json";
+const ARCHIVE = "D:/Sentient/npm-release/candidate-0.13.0-category-i/sentient012-security-0.13.0.tgz";
 const VENDOR = join(WEBSITE, "supabase", "functions", "_vendor", "security-0.13.0");
 const VENDOR_OLD = join(WEBSITE, "supabase", "functions", "_vendor", "security-0.10.0");
 
