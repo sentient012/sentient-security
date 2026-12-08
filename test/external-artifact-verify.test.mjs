@@ -7,9 +7,16 @@
  *
  * The artifacts are REAL: the Business Terminal build in `sentient-website/dist` (produced by
  * `npm run build`, 268 identified code/markup files), the real coordinated manifest in `npm-release/`, and the real
- * vendored package under `sentient-website/supabase/functions/_vendor/security-0.13.0`. Nothing is a mock artifact,
+ * vendored package under `sentient-website/supabase/functions/_vendor/security-0.14.2`. Nothing is a mock artifact,
  * and the only synthetic material is the signing authority — which must be synthetic, because the founder's release
  * root is not available to a test and must never be.
+ *
+ * FIXTURE IDENTITY (Category J / CJV final closure). The fixture constants name the CURRENT candidate, 0.14.2, and the
+ * manifest generated for it. Two HISTORICAL fixtures are kept on purpose, because a verifier that only ever sees one
+ * version cannot be shown to detect a mixture: the backend's 0.10.0 vendored copy and the published 0.12.0 archive are
+ * each internally consistent with themselves and wrong for a 0.14.2 release, so the mixed-version case still exercises
+ * a real mismatch rather than a synthetic one. Before this correction the constants still pointed at the retired 0.13.0
+ * vendor directory, which the website deleted in CRV-01 (59d96e3), so all 19 cases skipped instead of running.
  *
  * The signing authority is an Ed25519 keypair generated in the test. That is deliberate: this test proves the
  * VERIFIER's behaviour, not the continuity of a production signing root (Category D).
@@ -27,19 +34,22 @@ const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const VERIFIER = join(repo, "tools", "external-artifact-verify.mjs");
 const DIST = "D:/Sentient/sentient-website/dist";
 const WEBSITE = "D:/Sentient/sentient-website";
-// Category I: the current coordinated manifest. Earlier manifests (category-c3 and the I11 dry runs) are preserved as
-// history, but each pins the vendor digests of the build that existed then, so none of them can describe the artifacts
-// that exist now. This is the same rule the C3 note recorded: the manifest a verifier is pointed at must describe the
-// bytes actually present, and pointing the verifier at a newer manifest is what proves the vendor matches the release.
-const MANIFEST = "D:/Sentient/npm-release/release-manifest-0.13.0-category-i-coordinated.json";
-const ARCHIVE = "D:/Sentient/npm-release/candidate-0.13.0-category-i/sentient012-security-0.13.0.tgz";
-const VENDOR = join(WEBSITE, "supabase", "functions", "_vendor", "security-0.13.0");
+// Category J / CJV final closure: the CURRENT coordinated manifest, the candidate archive it describes, and the
+// vendored Edge copy of the same package. Earlier manifests (category-c3, the I11 dry runs, category-i) are preserved
+// as history, but each pins the vendor digests of the build that existed then, so none of them can describe the
+// artifacts that exist now. This is the same rule the C3 note recorded: the manifest a verifier is pointed at must
+// describe the bytes actually present, and pointing the verifier at the current manifest is what proves the vendor
+// matches the release.
+const MANIFEST = "D:/Sentient/npm-release/release-manifest-0.14.2-category-j-cjv-final-closure.json";
+const ARCHIVE = "D:/Sentient/npm-release/candidate-0.14.2-category-j-crv01-closure/sentient012-security-0.14.2.tgz";
+const VENDOR = join(WEBSITE, "supabase", "functions", "_vendor", "security-0.14.2");
+// HISTORICAL, kept deliberately: the backend's oldest vendored copy, used only by the mixed-version case below.
 const VENDOR_OLD = join(WEBSITE, "supabase", "functions", "_vendor", "security-0.10.0");
 
 const skipReason = [
   !existsSync(DIST) || !existsSync(join(DIST, "build-identity.json")) ? "no Business Terminal build (sentient-website/dist)" : null,
   !existsSync(MANIFEST) ? "no coordinated release manifest" : null,
-  !existsSync(VENDOR) ? "no vendored 0.13.0 package" : null,
+  !existsSync(VENDOR) ? "no vendored 0.14.2 package" : null,
 ].filter(Boolean)[0] ?? false;
 
 const sha256 = (buf) => createHash("sha256").update(buf).digest("hex");
@@ -263,7 +273,7 @@ test("B5 external verifier: an incorrect expected manifest digest is refused", {
 test("B5 external verifier: a modified manifest is refused even with a valid signature over the ORIGINAL", { skip: skipReason }, () => {
   const manifest = readJson(manifestPath);
   const tampered = JSON.parse(JSON.stringify(manifest));
-  tampered.payload.security.package.version = "0.13.1";
+  tampered.payload.security.package.version = "0.14.3";
   const tamperedPath = join(work, "manifest-tampered.json");
   writeFileSync(tamperedPath, `${JSON.stringify(tampered, null, 2)}\n`);
   const r = run(["--manifest", tamperedPath, "--expected", expectationsPath, "--artifact-root", artifactRoot, "--signature", signaturePath, "--trust-root", trustRootPath]);
@@ -311,6 +321,8 @@ test("B5 external verifier: an unauthorized trust-root substitution is refused b
 });
 
 test("B5 external verifier: a stale approved release is refused", { skip: skipReason }, () => {
+  // 0.13.0 is genuinely a superseded release now: the manifest claims 0.14.2 and the independent floor is higher, so
+  // the approval floor refuses a replay of the older release rather than the current one.
   const file = writeExpectations(expectations({ approvedRelease: "0.13.0", minApprovedRelease: "0.99.0" }), "exp-stale.json");
   const r = run(["--manifest", manifestPath, "--expected", file, "--artifact-root", artifactRoot]);
   assert.equal(r.status, 1);
@@ -318,7 +330,7 @@ test("B5 external verifier: a stale approved release is refused", { skip: skipRe
 });
 
 test("B5 external verifier: mixed-version artifacts are refused", { skip: skipReason }, () => {
-  // A 0.13.0 manifest verified against the backend's 0.10.0 vendored package: the artifact set and the manifest are
+  // A 0.14.2 manifest verified against the backend's 0.10.0 vendored package: the artifact set and the manifest are
   // each internally consistent, and the mixture is what is wrong.
   const older = existsSync(VENDOR_OLD) ? VENDOR_OLD : null;
   if (!older) {
@@ -329,7 +341,7 @@ test("B5 external verifier: mixed-version artifacts are refused", { skip: skipRe
     const codes = r.receipt.summary.failedCodes;
     assert.ok(codes.includes("vendor-digest") || codes.includes("vendor-entry-missing"), `got ${codes}`);
   }
-  // The published 0.12.0 archive measured against the 0.13.0 manifest.
+  // The published 0.12.0 archive measured against the 0.14.2 manifest.
   const published = "D:/Sentient/npm-release/sentient012-security-0.12.0-final-native-boundary.tgz";
   if (existsSync(published)) {
     const r = run([...baseArgs(), "--archive", published]);
