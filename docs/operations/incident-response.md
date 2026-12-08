@@ -107,8 +107,10 @@ restored database.
 ## IR-8 Account abuse
 
 1. Contain the account (rate-limit or deactivate), do not delete — deletion destroys the abuse evidence.
-2. Determine whether the abuse is an impersonation (business registry, facial deduplication) rather than spam; those have
-   different escalation.
+2. Determine whether the abuse is an impersonation of a **verified business** (Business Registry vetting and roster
+   authorization) rather than spam; those have different escalation. Consumer accounts are not identity-verified and
+   there is no facial recognition, deduplication, liveness or selfie check anywhere in Sentient, by founder decision,
+   so no escalation path may assume one exists.
 3. Preserve the report and its franking proof if one exists.
 4. Notify as required by policy; child-safety cases follow the child-safety process, not this one.
 
