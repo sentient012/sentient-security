@@ -38,6 +38,7 @@ import { bytesToHex, randomBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import { canonicalize, fromB64, toB64, utf8Decode } from "../encoding/index.js";
 import * as X from "./pqxdh.js";
 import * as R from "./ratchet.js";
+import * as RS from "./ratchet-state.js";
 import * as G from "./group-sender-keys.js";
 import * as SS from "./sealed-sender.js";
 import * as F from "./franking.js";
@@ -145,6 +146,20 @@ export interface SecretOps {
   respond(params: { self: unknown; store: unknown; message: unknown; expectedInitiator: unknown; now: string }): Promise<{ plaintext: string; state: unknown; store: unknown }>;
   encrypt(state: unknown, plaintext: SessionPlain): Promise<{ state: unknown; message: unknown }>;
   decrypt(state: unknown, message: unknown): Promise<{ state: unknown; plaintext: string }>;
+  /**
+   * Category J / CRV-02: retention maintenance for one session state.
+   *
+   * Applies the same retention migration `readRatchetState` applies on load (expired skipped message keys, receive
+   * chains older than the retained epoch window) and validates the result, WITHOUT encrypting, decrypting or
+   * advancing the ratchet. In the isolated host this is the ONLY way a sealed session can be swept: the host opens
+   * the envelope, normalizes a copy, re-seals it with the same lineage (scope + next generation), and returns the
+   * sealed envelope plus public counters. Plain key material never crosses back to the caller, and no operation here
+   * returns a key, a chain key or a root key.
+   *
+   * `changed` is false when the state already satisfied retention, so a consumer can skip the write entirely (no
+   * unnecessary re-seal, no generation churn, no session re-establishment).
+   */
+  maintainSession(state: unknown, params: { now: number }): Promise<SessionMaintenance>;
   /** Pairwise decrypt of a sender-key hand-off: binding checked inside; returns the accepted chain (sealed). */
   acceptDistribution(params: { kind: "initial" | "ratchet"; self?: unknown; store?: unknown; state?: unknown; message: unknown; expectedInitiator?: unknown; now: string; expect: DistributionExpect }): Promise<{ state: unknown; store?: unknown; chain: unknown }>;
 
@@ -226,6 +241,15 @@ export interface SecretOps {
   callMediaRekey(params: { handshakeId: string; message?: unknown; force?: boolean }): Promise<{ message: unknown | null; epoch: number; keyIndex: number }>;
   callMediaEnd(params: { handshakeId: string }): Promise<{ ok: true }>;
 }
+/** What a retention pass on one session state removed. Public counters only: no key material. */
+export type SessionMaintenance = {
+  /** The same state under the current retention policy (sealed when this runs in the isolated host). */
+  state: unknown;
+  /** False when nothing had to be removed; the caller must then not rewrite the row. */
+  changed: boolean;
+  removed: { skipped: number; receiveChains: number };
+};
+
 export type HistoricalDecryptParams = {
   /** The authenticated transcript context the envelope is bound to (public). */
   payload: { threadId: string; senderUserId: string; receiverUserId: string };
@@ -665,6 +689,33 @@ export function directSecretOps(): SecretOps {
     respond: (p) => X.respondAsync({ self: any(p.self), store: any(p.store), message: any(p.message), expectedInitiator: any(p.expectedInitiator), now: new Date(p.now) }) as Promise<{ plaintext: string; state: unknown; store: unknown }>,
     encrypt: (state, plaintext) => R.encryptAsync(any(state), plainOf(plaintext)),
     decrypt: (state, message) => R.decryptAsync(any(state), any(message)),
+    /**
+     * Retention maintenance (Category J / CRV-02). This is the same normalization + validation the storage reader
+     * performs, applied deliberately so a DORMANT session can be swept without opening a conversation: the ratchet is
+     * not advanced, a key is never derived, and only retention surplus is dropped. A state that fails validation is
+     * refused rather than repaired (the reader's rule, unchanged).
+     */
+    maintainSession: async (state, p) => {
+      const now = Number(p?.now);
+      if (!Number.isSafeInteger(now) || now <= 0) throw new SecretOpsError("maintain_params", "Session maintenance needs a wall-clock instant.");
+      const counts = (s: any) => ({
+        skipped: Array.isArray(s?.skipped) ? s.skipped.length : 0,
+        receiveChains: s?.pq && typeof s.pq.recv === "object" && s.pq.recv !== null ? Object.keys(s.pq.recv).length : 0,
+      });
+      const beforeCounts = counts(any(state));
+      const before = canonicalize(any(state));
+      // parseRatchetState normalizes retention on a private copy and then validates it; it never touches the input.
+      const after = RS.parseRatchetState(state, now).state;
+      const afterCounts = counts(after);
+      return {
+        state: after,
+        changed: canonicalize(after) !== before,
+        removed: {
+          skipped: Math.max(0, beforeCounts.skipped - afterCounts.skipped),
+          receiveChains: Math.max(0, beforeCounts.receiveChains - afterCounts.receiveChains),
+        },
+      };
+    },
     acceptDistribution: async (p) => {
       if (p.kind === "initial") {
         const out = await X.respondAsync({ self: any(p.self), store: any(p.store), message: any(p.message), expectedInitiator: any(p.expectedInitiator), now: new Date(p.now) });
@@ -848,6 +899,9 @@ const SPEC: Record<string, { in: Record<number, SealedKind | `${SealedKind}?` | 
   respond: { in: { 0: "plain" }, out: { state: "session", store: "prekeys" } },
   encrypt: { in: { 0: "session", 1: "plain" }, out: { state: "session" }, derive: "0" },
   decrypt: { in: { 0: "session" }, out: { state: "session" }, derive: "0" },
+  // Retention maintenance: the sealed session is opened and re-sealed with the same lineage (scope + next
+  // generation), so the rollback counter keeps advancing and the row's identity is preserved.
+  maintainSession: { in: { 0: "session" }, out: { state: "session" }, derive: "0" },
   acceptDistribution: { in: { 0: "plain" }, out: { state: "session", store: "prekeys", chain: "gchain" } },
   newSenderChain: { in: {}, out: "gchain" },
   encryptGroup: { in: { 0: "gchain" }, out: { state: "gchain" }, derive: "0" },
@@ -1220,6 +1274,16 @@ export async function checkSecretOpsHost(ops: ReturnType<typeof hostSecretOps>):
       return "kind";
     } catch (e: any) {
       if (e?.code !== "sealed_format") return "kind";
+    }
+    // Category J / CRV-02: retention maintenance exists and refuses an object of another kind instead of
+    // reinterpreting it as a session. A bundle that predates the operation answers "op": the app then leaves sealed
+    // session rows untouched (it never falls back to rewriting them in the clear), so this is not a hard failure.
+    try {
+      await ops.maintainSession(own, { now: Date.now() });
+      return "maintain_kind";
+    } catch (e: any) {
+      if (e?.code === "op") return null;
+      if (e?.code !== "sealed_format") return "maintain_kind";
     }
     for (const forbidden of ["unseal", "export", "exportKey", "dump"]) if (forbidden in (ops as object)) return "export_api";
     // The retired protocol must be reachable for DECRYPTION only, and a sealed state of another kind must be refused
