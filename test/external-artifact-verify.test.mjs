@@ -31,7 +31,7 @@ const WEBSITE = "D:/Sentient/sentient-website";
 // history, but each pins the vendor digests of the build that existed then, so none of them can describe the artifacts
 // that exist now. This is the same rule the C3 note recorded: the manifest a verifier is pointed at must describe the
 // bytes actually present, and pointing the verifier at a newer manifest is what proves the vendor matches the release.
-const MANIFEST = "D:/Sentient/npm-release/release-manifest-0.13.0-category-i.json";
+const MANIFEST = "D:/Sentient/npm-release/release-manifest-0.13.0-category-i-coordinated.json";
 const ARCHIVE = "D:/Sentient/npm-release/candidate-0.13.0-category-i/sentient012-security-0.13.0.tgz";
 const VENDOR = join(WEBSITE, "supabase", "functions", "_vendor", "security-0.13.0");
 const VENDOR_OLD = join(WEBSITE, "supabase", "functions", "_vendor", "security-0.10.0");
