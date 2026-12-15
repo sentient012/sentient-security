@@ -1,6 +1,6 @@
 # Third-party notices
 
-This package depends on the following packages. They are installed by npm, not bundled; their full license texts follow.
+This package depends on the following MIT-licensed packages, which are installed by npm and not bundled, and it includes one vendored BSD-3-Clause package (`@digitalbazaar/bbs-signatures`) under `src/third_party/bbs-signatures`. Full license texts follow.
 
 ## @noble/ciphers 2.2.0 (MIT)
 
@@ -132,8 +132,40 @@ THE SOFTWARE.
 
 ## @digitalbazaar/bbs-signatures 3.1.0 (vendored in src/third_party/bbs-signatures)
 
-BSD-3-Clause. Copyright (c) 2022-2026 Digital Bazaar, Inc. All rights reserved. The full license text is in
-`src/third_party/bbs-signatures/LICENSE` (shipped in the package). Source: the npm tarball
-@digitalbazaar/bbs-signatures@3.1.0 (checksums in `src/third_party/bbs-signatures/UPSTREAM-SHA256SUMS`). Only
-`lib/crypto.js` is changed (platform CSPRNG through @noble/hashes); `lib/crypto-browser.js` is omitted. Used by
-`session/anon-credential` for BBS signatures, Blind BBS and BBS pseudonyms over @noble/curves BLS12-381.
+BSD-3-Clause. Source: the npm tarball @digitalbazaar/bbs-signatures@3.1.0 (checksums in
+`src/third_party/bbs-signatures/UPSTREAM-SHA256SUMS`); the full upstream license is in
+`src/third_party/bbs-signatures/LICENSE` (shipped in the package). Only `lib/crypto.js` is changed (platform
+CSPRNG through `@noble/hashes` instead of `node:crypto`); `lib/crypto-browser.js` is omitted. Used by
+`session/anon-credential` for BBS signatures, Blind BBS and BBS pseudonyms over `@noble/curves` BLS12-381.
+
+```
+BSD 3-Clause License
+
+Copyright (c) 2023-2024, Digital Bazaar, Inc.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```

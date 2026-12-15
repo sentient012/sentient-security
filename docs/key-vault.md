@@ -1,8 +1,14 @@
 # Opaque private-key handles (session/key-vault) — design, limits, device test plan
 
-Status: library 0.9.0 (`src/experimental/key-vault.ts`, vault paths in `pqxdh.ts`, `sealed-sender.ts`, `device-list.ts`,
-`call/handshake.ts`); app native module `modules/sentient-key-vault` (Kotlin + Swift) and `lib/key-vault.ts`.
-Native code is written and integrated but NOT compiled or device-tested in this change.
+Status: library API present since 0.9.0 and in public release 0.14.2 (`src/experimental/key-vault.ts`, vault paths in
+`pqxdh.ts`, `sealed-sender.ts`, `device-list.ts`, `call/handshake.ts`); app native module
+`modules/sentient-key-vault` (Kotlin + Swift) and `lib/key-vault.ts` live in the app repository.
+Native code is written and integrated there but is **NOT compiled or device-tested in this repository**, and device
+test results are not published here.
+
+> Platform note from the app audit: on iOS < 26 the native module reports only X25519/Ed25519, so flows requiring all
+> four native kinds (app-level vault registration and protected calls) fail closed rather than falling back; device
+> confirmation is pending. See `docs/secret-host.md` for how this relates to the isolated host.
 
 > 0.10.0: the remaining classes listed under "Still in JavaScript" (except call media/rekey keys and legacy
 > hybrid-v1 keys) are now handled by the isolated secret host; see docs/secret-host.md. The iOS < 26 row below is

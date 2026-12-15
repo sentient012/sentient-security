@@ -1,9 +1,11 @@
 # Isolated secret host (session/secret-ops) — design, coverage, limits, device test plan
 
-Status: library 0.10.0 (`src/experimental/secret-ops.ts`, host bundle `dist/host/sentient-secret-host.js` built by
-`tools/build-host-bundle.mjs`); app `modules/sentient-key-vault` (Swift JavaScriptCore host, Kotlin JavaScriptSandbox
+Status: available in public release 0.14.2 (introduced in 0.10.0; call-media isolation added in 0.11.0):
+`src/experimental/secret-ops.ts`, host bundle `dist/host/sentient-secret-host.js` built by
+`tools/build-host-bundle.mjs`; app `modules/sentient-key-vault` (Swift JavaScriptCore host, Kotlin JavaScriptSandbox
 host), `lib/e2ee-session/secret-host.ts`, engine integration in `lib/e2ee-session/engine.ts`. Native code is written
-and integrated but NOT compiled or device-tested.
+and integrated in the app repository but is **NOT compiled or device-tested in this repository**, and no device test
+results are published here.
 
 ## Idea
 
@@ -35,10 +37,14 @@ a crash between the two never loses state. There is no operation that returns a 
 | Historical sentient-hybrid-v1 device KEM keys, their decapsulation and the message key it yields (0.12.0, decrypt-only) | historical-key envelope; only the plaintext leaves |
 | Business conversation-key wraps opened with a historical device key (0.12.0) | same envelope; only the epoch conversation keys leave |
 
-Not covered (stated exactly):
-- Call media frame keys, call rekey chain keys and call handshake ephemerals: the WebRTC frame cryptor
-  (`@livekit/react-native-webrtc`) takes key bytes through its JavaScript API, so the key would leave the host anyway.
-  Closing this needs a native-to-native key hand-off inside that module (iOS + Android patch). Blocker recorded.
+Coverage added in 0.11.0 and limits (stated exactly):
+- Call media frame keys, call rekey chain keys and call handshake ephemerals are handled by the host where the
+  consuming app provides the native hand-off: `HostedCallPqcHandshake` (`session/call/hosted`) runs the hybrid
+  handshake inside the host, `session/secret-ops` exposes `callMediaCreate/Step/Install/Rekey/End`, and
+  `session/key-vault` `frameInstallKey` lets the host install media keys directly into a patched native WebRTC
+  frame-key provider. Without that native hand-off the call does not enable the enhanced media layer (it fails
+  closed rather than sending key bytes through the JavaScript API). The native patch and device behavior live in
+  the app repository and are not compiled or device-tested here.
 - Legacy hybrid-v1 device KEM keys are covered for DECRYPTION (`hybridV1Decrypt` / `hybridV1OpenWraps`): the sealed key
   set is opened, decapsulated and wiped inside the host. The plain keyring copies in SecureStore remain because the
   Android keyring BACKUP re-encrypts them into the split-knowledge recovery object (that format carries the keys
@@ -60,6 +66,12 @@ Not covered (stated exactly):
 
 No hardware-execution claim: algorithms run in software (CryptoKit / BouncyCastle / Noble); hardware protects keys at
 rest only.
+
+**Platform capability note (app-side, not device-tested here).** Where a platform lacks a required native algorithm or
+host capability, the app integration fails closed or reports the host unavailable rather than silently falling back to
+weaker handling. The app audit recorded that on iOS versions below 26 the native module exposes only X25519/Ed25519,
+so flows requiring all four native kinds (including protected calls) fail closed; device confirmation is still
+pending and those app modules are outside this repository.
 
 ## Device test plan (founder)
 

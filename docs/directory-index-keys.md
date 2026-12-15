@@ -1,5 +1,10 @@
 # Directory index (VOPRF lookup) key lifecycle — `sentient-kt-index-keys-v1`
 
+Status: implemented in package 0.13.0+ and present in public release 0.14.2. A production key ceremony, deployment
+and verification are **not** established by this repository; the operator's signed documents and secret keys are
+operational assets and are never shipped here. The directory is currently operated by Sentient, which also holds the
+VOPRF key and account-to-index mapping (see `docs/directory-privacy.md`).
+
 The private directory indexes every key-transparency entry by a VOPRF of the account id
 (`sentient-kt-index-voprf-ristretto255-sha512-v1`, RFC 9497 ristretto255-SHA512, `session/witness`). The key was a
 single static secret (`KT_DIRECTORY_OPRF_KEY`) with no rotation path: a compromise had no supported answer, nothing

@@ -1,29 +1,39 @@
-# Sentient 4.2.0 session protocols
+# Sentient 4.2.0 session protocols (public release 0.14.2)
 
-These are the protocols Sentient 4.2.0 uses between devices: one-to-one
-messaging, multi-device, groups, Business Terminal device authorization, call
-key bindings and key transparency. They are published in this package as
+These are the session protocols used between devices: one-to-one messaging,
+multi-device, groups, Business Terminal device authorization, call key bindings
+and key transparency. They are published in this package as
 `@sentient012/security/session/*`; the Sentient app and Business Terminal import
-them at an exact version. The source lives in `src/experimental/` and the
-protocol ids end in `-v0-experimental`: these names are fixed wire identifiers
-kept for compatibility, not a statement about whether the protocols are in use.
+them at an exact version. This document describes library `0.14.2`, which the
+Sentient 4.2.0 app source pins; app binaries currently in public stores are
+4.1.0 and use an earlier library version. The source lives in
+`src/experimental/` and several protocol ids end in `-v0-experimental`: those
+are fixed wire identifiers kept for compatibility, not a statement about
+whether the protocols are in use.
 
 A library default (`EXPERIMENTAL_PROTOCOLS_ENABLED_DEFAULT = false`) means that
-nothing is switched on merely by installing the package; Sentient 4.2.0 enables
-the session protocols explicitly. Sentient 4.2.0 keeps `sentient-hybrid-v1` only
-for devices still on Sentient 4.1.0, and never falls back to it for an account
-that has used the session protocol (`session/negotiation`).
+nothing is switched on merely by installing the package; the consuming app
+enables the session protocols explicitly. `sentient-hybrid-v1` is **retired for
+sending and strictly decrypt-only** in 0.14.2: the public surface has no
+producer and only reads historical ciphertext (see
+[legacy-hybrid-v1-retirement.md](legacy-hybrid-v1-retirement.md)). Older app
+builds such as Sentient 4.1.0 may still send it, and the selector never falls
+back to it for an account that has used the session protocol
+(`session/negotiation`).
 
 | Module | Protocol id | Purpose |
 |---|---|---|
 | `pqxdh.ts` | `sentient-pqxdh-v0-experimental` | Authenticated initial key agreement (PQXDH structure) |
-| `ratchet.ts` | `sentient-tr-v0-experimental` | Double Ratchet + sparse ML-KEM epoch ratchet (Triple-Ratchet structure) |
+| `ratchet.ts` | `sentient-tr-v1` (current); `sentient-tr-v0-experimental` (retired decrypt-only) | Double Ratchet + sparse ML-KEM epoch ratchet (Triple-Ratchet structure) |
+| `ratchet-state.ts`, `retention.ts`, `erasure.ts` | storage/policy (no wire id) | Persisted schema 3, D-04 key retention, maintenance sweep, best-effort erasure |
+| `sealed-sender.ts` | sealed delivery | Sender-hiding mailbox delivery (not recipient/timing/IP anonymity) |
 | `device-list.ts` | `sentient-device-list-v0-experimental` | Signed, versioned per-account device lists |
 | `group-sender-keys.ts` | `sentient-group-sk-v0-experimental` | Per-sender ratcheted group messaging |
 | `identity-verification.ts` | `sentient-identity-fingerprint-v0` | Comparison codes, key-change detection, QR-bound verification |
 | `negotiation.ts` | none | Protocol selection and downgrade rules |
 | `business-roster.ts` | `sentient-business-roster-v0-experimental` | Signed organization rosters for the Business Terminal |
-| `transparency.ts` | `sentient-kt-v0-experimental` | Key transparency log (RFC 9162 Merkle tree, signed tree heads) |
+| `transparency.ts`, `witness.ts` | `sentient-kt-v0-experimental`, witness configs | Key transparency log (RFC 9162 Merkle tree, signed tree heads), witness quorums |
+| `oblivious-directory.ts`, `directory-index-keys.ts` | directory index formats | Oblivious relay/gateway framing and VOPRF index-key lifecycle |
 | (app and Terminal) | `sentient-call-key-binding-v0-experimental` | A device's session identity vouching for its call signing key |
 
 ## Sources and licensing
@@ -76,8 +86,13 @@ were used, the responder remembers a hash of the accepted initial message
   key to its messages. The peer encapsulates, derives
   `root' = HKDF(salt = root, ikm = SS, "...Chain Add Epoch")`, moves to the new
   epoch and attaches the ciphertext until it sees the proposer use the new
-  epoch. Each epoch derives one chain per direction. Only the current and the
-  previous epoch's receiving chains are kept. A proposal is made at most once
+  epoch. Each epoch derives one chain per direction. The current epoch plus
+  **two earlier receiving chains** are retained (`PQ_RECV_EPOCHS_RETAINED = 2`,
+  D-04); older epochs fail `pq_epoch_expired`. Skipped message keys expire
+  after 30 days of logical age (enforced on load and by `sweepRatchetStates`
+  for dormant rows). Persisted state is schema 3; see
+  [ratchet-state-versioning.md](ratchet-state-versioning.md) and
+  [triple-ratchet-v1.md](triple-ratchet-v1.md). A proposal is made at most once
   per `interval` messages (default 20).
 - **Message key** = `HKDF(salt = pq_mk, ikm = ec_mk, info = "<id>:hybrid-message-key", 32)`
   (specification 7.2, KDF_HYBRID). AEAD = XChaCha20-Poly1305 with the key and
@@ -108,10 +123,20 @@ must serialize operations per session (`SessionMutex`).
 | Quantum: state stolen at time t | PQ FS and PCS at epoch granularity (after the next completed epoch) |
 | Malicious group member | Cannot forge another member's group messages (hybrid signatures) |
 
-**Not provided:** deniability (signatures), metadata protection, protection
+**Not provided:** deniability (signatures), metadata anonymity, protection
 against a compromised device while it remains compromised, header encryption,
-secure deletion (JavaScript strings cannot be wiped), and protection of
-backups that contain session state.
+guaranteed secure deletion (JavaScript strings cannot be wiped), and protection
+of backups that contain session state. Sealed delivery hides the sender
+identity from the server on the modern delivery path, not the recipient, time,
+size, IP address or traffic patterns.
+
+**Assurance status:** symbolic formal models exist under explicit abstractions
+(see [formal/README.md](../formal/README.md) and
+[formal/pqxdh/RESULTS.md](../formal/pqxdh/RESULTS.md)); they are not
+computational proofs and do not establish an unabstracted whole-protocol proof.
+On the PQXDH **last-resort-prekey** path there is **no initial forward secrecy**
+(P8-lr refuted); the one-time-prekey path has symbolic initial forward secrecy
+(P8-ot). No independent review exists.
 
 ## 4. Multi-device (device-list.ts)
 
@@ -160,15 +185,29 @@ regression test in `test/experimental-defects.test.mjs`.
 | E-3 | Rotating the signed prekey broke initial messages in flight | `rotateSignedPrekeys` keeps retired prekeys for a grace period (14 days by default); `addOneTimePrekeys` for replenishment |
 | E-4 | A frozen or forked device list went undetected | Signed `expiresAt` (30 days), `stale` verdict, `refreshDeviceList`, and `deviceListDigest` / `compareGossip` for fork detection between peers. This is **not** key transparency |
 | E-5 | A sender-key hand-off was accepted for any claimed sender | `acceptDistribution(d, from, group)` requires the authenticated session peer |
-| E-6 | A message delayed across two PQ epochs was lost | Four PQ receiving epochs are kept |
+| E-6 | A message delayed across two PQ epochs was lost | The current plus two earlier PQ receiving epochs are kept (`PQ_RECV_EPOCHS_RETAINED = 2`, D-04); older epochs fail `pq_epoch_expired` |
 | E-8 | Last-resort replay records were evicted by count | Records are bound to, and pruned with, their signed prekey |
 
-## 6. Open research items
+## 6. Verification status and open items
 
-1. A formal model, for example ProVerif or Tamarin, of pqxdh + the epoch
-   ratchet.
-2. Interoperability vectors from a second, independent implementation.
-3. Performance on low-end Android (the figures above are desktop figures).
+1. **Formal models (partial, symbolic).** `formal/pqxdh/` contains ProVerif and
+   Tamarin models with a results summary in `formal/pqxdh/RESULTS.md`:
+   several secrecy/authentication queries proved under stated restrictions,
+   some inconclusive, and **P8-lr refuted** (no initial FS on the
+   last-resort-prekey path). `formal/triple-ratchet/` contains symbolic models
+   for classical, post-quantum and hybrid composition; development results were
+   conditional under abstractions. There is no computational proof and no
+   unabstracted whole-protocol proof, and no independent review.
+2. **Independent implementation and review.** A reference verifier and
+   cross-implementation vectors live in `tools/reference-verifier/` and
+   `test/vectors/triple-ratchet-v1.json`, but an independent external
+   implementation/review remains open. See
+   `docs/ratchet-specialist-review-brief.md`.
+3. **Performance on low-end Android** (the figures above are desktop figures).
+4. **Operator independence and activation.** Anonymous group membership
+   (`sentient-pgm-v2`) is staged and disabled; no independent witness or relay
+   operator is enrolled. See `docs/anon-membership.md`,
+   `docs/witness-operator-onboarding.md` and `docs/directory-operators.md`.
 
 ## Business Terminal organization roster (`sentient-business-roster-v0-experimental`, 0.3.0)
 
@@ -192,13 +231,15 @@ The directory server can show a client a key that was never published by its own
 - **Entries:** each published device identity, signed device list, business roster and call key binding is one entry, an exact UTF-8 string chosen by the log. Leaf = SHA-256(0x00 || entry); node = SHA-256(0x01 || left || right) (RFC 9162).
 - **Tree heads:** `{ v, logId, size, root, timestamp }`, signed with Ed25519 + ML-DSA-65 (both must verify) under a log key clients pin.
 - **Clients:** require an inclusion proof for a key before trusting it; check each new head against the last one with a consistency proof (`evaluateTreeHead`: rollback, equivocation, inconsistency, stale and future heads are rejected); and monitor their own account's entries, so a key published for them by someone else is noticed by their own devices.
-- **Not provided:** detection of a split view (separate consistent logs per client) without tree-head gossip between clients or an independent auditor; directory privacy (entries name accounts, as the directory does); any protection before a client first pins a head.
+- **Witness quorum:** `session/witness` implements signed witness configuration, cosignatures and quorum verification; witnessed mode fails closed while independent operators are absent. Currently Sentient runs the only witness, no independent operator is enrolled, and witnessed mode is not activated. Its symbolic witness-quorum models in `formal/key-transparency/` did not yield a positive production verdict.
+- **Not provided:** detection of a split view (separate consistent logs per client) without tree-head gossip between clients or an independent auditor; directory privacy (entries name accounts, as the directory does); any protection before a client first pins a head. The directory operator still holds the VOPRF key and account-to-index mapping; the relay and gateway are both currently run by Sentient (see `docs/directory-privacy.md`).
 
 ## Call key bindings (`sentient-call-key-binding-v0-experimental`)
 
 Calls use `sentient-call-hybrid-v1` (see [PROTOCOLS.md](../PROTOCOLS.md)), which
-authenticates each side with a per-device call signing key. In Sentient 4.2.0
-each device's **session identity** vouches for that key:
+authenticates each side with a per-device call signing key. In 0.14.2 (pinned
+by the Sentient 4.2.0 source) each device's **session identity** vouches for
+that key:
 
 - **Statement:** `{ v, userId, deviceId, callKeyId, ed25519_public_key, ml_dsa_public_key, issuedAt }`,
   signed with the session identity's Ed25519 + ML-DSA-65 keys (business framing,

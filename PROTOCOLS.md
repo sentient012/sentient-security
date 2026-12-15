@@ -1,14 +1,37 @@
 # Protocol specifications
 
-Byte-level descriptions of the protocols in this package. The code is authoritative.
-The Sentient 4.2.0 session protocols (key agreement, ratchet, device lists, group
-sender keys, organization rosters, call key bindings and key transparency) are
-specified in [docs/session-protocols.md](docs/session-protocols.md); this page covers
-the shared encodings and the business, group v1, call, recovery and
-Sentient 4.1.0 compatibility formats.
+Byte-level descriptions of the protocols in this package (public release
+`0.14.2`). The code is authoritative. Session protocols (key agreement,
+ratchet, device lists, group sender keys, organization rosters, call key
+bindings and key transparency) are specified in
+[docs/session-protocols.md](docs/session-protocols.md); `sentient-tr-v1` is
+specified in [docs/triple-ratchet-v1.md](docs/triple-ratchet-v1.md); anonymous
+membership credentials are in [docs/anon-membership.md](docs/anon-membership.md)
+(staged and disabled). This page covers shared encodings and the business,
+group v1, call, recovery, anonymous-credential, backup and compatibility
+formats.
 Where this document and the code disagree, that is a bug: please report it.
 Notation: `||` concatenation, `b64` standard base64 with padding,
 `utf8(x)` UTF-8 bytes, `canon(x)` the canonical JSON defined below.
+
+## Version applicability
+
+| Format / protocol | Protocol id or module | First public version | Status in 0.14.2 |
+|---|---|---|---|
+| Shared encodings and hybrid signatures | `encoding`, `kem`, `sig` | 0.1–0.4 | Current |
+| Legacy direct messages | `sentient-hybrid-v1` (`hybrid-v1`) | 0.4 | **Decrypt-only; no producer** (retired for sending; see `docs/legacy-hybrid-v1-retirement.md`) |
+| Business messaging and wraps | `sentient-business-*-v1` (`business/*`) | 0.5–0.7 | Current; rosters from 0.3.0, scanner config/receipts in 0.14.2 |
+| Group epoch protocol | `sentient-group-*-v1` (`group/*`) | 0.6 | Compatibility for older members |
+| Calls | `sentient-call-hybrid-v1` (`call/*`) | 0.2–0.9 | Current; hosted handshake/media keys from 0.10–0.11 |
+| Recovery v2 and Android compatibility | `recovery/keys`, `recovery/keyring`, `recovery/passkey` | 0.7–0.8 | Current; legacy formats read-only for older data |
+| Holder-bound anonymous credentials | `sentient-sac-v1` (`session/anon-credential`, vendored BBS) | 0.8 | Private-group usage; not an anonymity proof by itself |
+| Backup heads, private group state | `sentient-backup-head-v1`, `session/private-group` | 0.8 | Current |
+| Session protocols and `sentient-tr-v1` | `session/*` (`docs/session-protocols.md`, `docs/triple-ratchet-v1.md`) | 0.2–0.9 | Current; 0.14.2 adds D-04 retention and state schema 3 |
+| Anonymous group membership | `sentient-pgm-v1/v2` (`session/anon-membership*`) | 0.11–0.12 | **Staged, disabled, classical, not independently reviewed** |
+| Scanner configuration and receipts | `sentient-business-attachment-scanner-config-v1`, `sentient-business-attachment-scan-receipt-v1` | 0.14.2 | Current; deployment/trust-root provisioning is operational |
+
+`0.13.0`, `0.13.1` and `0.14.0` were development milestones included in the
+`0.14.2` public release, not separately published versions.
 
 ## Encodings
 
@@ -45,7 +68,13 @@ kdfInfo: business wraps `sentient-business-wrap-v1:kek`; org key
 `sentient-business-orgkey-v1:kek`; scanner `sentient-business-scan-v1:kek`;
 group wraps `sentient-group-wrap-v1:kek`.
 
-## sentient-hybrid-v1
+## sentient-hybrid-v1 (historical compatibility format)
+
+From `0.13.x`/`0.14.2` this format is **retired for sending and decrypt-only**:
+the public `@sentient012/security/hybrid-v1` export contains no message
+producer (only a test-only fixture module can create legacy envelopes). Older
+clients, including Sentient 4.1.0, used it for sending; `0.14.2` only decrypts
+retained ciphertext. The format below describes the historical wire format.
 
 Device keys: X25519 private key = 32 random bytes; ML-KEM-768 key pair from a
 64-byte seed. Device key id = `<credentialId>:hybrid-v1`.
@@ -123,7 +152,7 @@ HKDF-SHA-256(mediaBaseKey, salt = "sentient-call-hybrid-v1:ratchet-salt",
 info = 128 zero bytes). Audio keeps 1 header byte in the clear as AAD. Frame =
 header || ciphertext || tag || IV(12) || [12, keyIndex].
 
-## Recovery v2 (recovery/keys, Sentient 4.2.0)
+## Recovery v2 (recovery/keys, 0.14.2; pinned by the Sentient 4.2.0 source)
 
 - Two recovery keys, each 20 uniformly random decimal digits: 72 random bits, redrawn when
   at or above the largest multiple of 10^20 below 2^72, then reduced mod 10^20.
@@ -147,6 +176,11 @@ header || ciphertext || tag || IV(12) || [12, keyIndex].
 
 
 ## Holder-bound anonymous credentials (sentient-sac-v1, 0.8.0)
+
+Classical BLS12-381 cryptography (not post-quantum). BBS signatures use the
+vendored `@digitalbazaar/bbs-signatures` 3.1.0 (BSD-3-Clause; see
+`THIRD_PARTY_NOTICES.md`). Anonymous group membership (`sentient-pgm-v2`) is
+staged and disabled; see `docs/anon-membership.md`.
 
 Ciphersuite BLS12-381-SHA-256; API ids of the pseudonym draft ("..._H2G_HM2S_PSEUDONYM_").
 * Issuer key for `kid` = `"<purpose>:<YYYY>q<N>"`: `SK = KeyGen(HMAC-SHA256(issuerMaster, "sentient-sac-v1/issuer/" || kid), key_info = kid)`.

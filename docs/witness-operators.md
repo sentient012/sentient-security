@@ -2,7 +2,9 @@
 
 Sentient's key-transparency log is only as trustworthy as the parties who check it. Today one witness exists and it
 is run by Sentient itself, so it detects bugs and partial compromise but **not** a malicious or fully compromised
-operator that shows different users different logs (a split view). Independent witnesses close that gap: clients
+operator that shows different users different logs (a split view). **Deployment status: no independent operator is
+enrolled, the witness quorum is not active, and witnessed mode fails closed while independent operators are absent.**
+Independent witnesses close that gap: clients
 accept a log head only when a quorum of pinned witnesses cosigned it, and a witness never cosigns two different roots
 for one size or a rollback.
 

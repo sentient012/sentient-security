@@ -1,10 +1,12 @@
 # Threat model and known limitations
 
-This document states what each protocol in this package is designed to
-guarantee, what it assumes, and what it does **not** guarantee, as used by
-Sentient 4.2.0. If you find a property claimed here that the code does not
-provide, that is a vulnerability and we want the report (see
-[SECURITY.md](SECURITY.md)).
+This document states what each protocol in this public package (`0.14.2`, the
+version pinned by the Sentient 4.2.0 app source) is designed to guarantee, what
+it assumes, and what it does **not** guarantee. App binaries currently
+distributed through public stores are version 4.1.0 and use an earlier library
+version; native modules and backend enforcement live outside this repository.
+If you find a property claimed here that the code does not provide, that is a
+vulnerability and we want the report (see [SECURITY.md](SECURITY.md)).
 
 ## Parties and trust
 
@@ -47,15 +49,36 @@ Remaining limits: the **first** identity or roster seen is trusted on first use
 detect a server that keeps different, internally consistent logs for different
 clients (that needs clients comparing tree heads or an independent log monitor),
 and a device's monitoring of its own account relies on the server returning all
-of that account's entries.
+of that account's entries. The witness configuration and quorum code exists,
+but Sentient currently runs the only witness: no independent witness operator
+is enrolled, witnessed mode fails closed while that is true, and split-view
+detection is not achieved. The directory lookup relay and gateway are also
+currently run by Sentient, so there is no operator separation; the directory
+operator holds the VOPRF key and account-to-index mapping. See
+`docs/witness-operator-onboarding.md`, `docs/directory-privacy.md` and
+`docs/directory-operators.md`.
 
-## Sentient 4.2.0 session protocols
+## Session protocols (sentient-pqxdh-v0 and sentient-tr-v1)
 
 See [docs/session-protocols.md](docs/session-protocols.md) for the full
 specification and claimed properties. In brief:
 
 - Authenticated hybrid key agreement (X25519 + ML-KEM-768), hybrid-signed
   prekeys, and a signed initial message (costs deniability).
+- **Initial forward secrecy depends on the prekey path.** With a one-time
+  prekey, initial forward secrecy holds symbolically (P8-ot in
+  `formal/pqxdh/RESULTS.md`). On the **last-resort-prekey** path there is **no
+  initial forward secrecy**: P8-lr was refuted and this is a design limitation.
+  The responder accepts last-resort initial messages using the long-lived
+  signed prekey.
+- **D-04 key retention.** The current post-quantum receive epoch plus two
+  earlier epochs are retained (`PQ_RECV_EPOCHS_RETAINED = 2`); older epochs
+  fail `pq_epoch_expired`. Skipped message keys expire after 30 days of logical
+  age, enforced at state load and by `sweepRatchetStates` for dormant rows
+  (persisted schema 3). Expiry is logical: bytes leave a device at the next
+  maintenance pass the operating system permits, not necessarily at exactly 30
+  days. Older persisted rows are pruned during migration; a skipped message
+  from before the upgrade that was not received must be re-sent.
 - Forward secrecy and post-compromise security from the Double Ratchet;
   post-quantum forward secrecy and post-compromise security at epoch granularity
   from the sparse ML-KEM ratchet. It is inspired by Signal's SPQR / Triple Ratchet
@@ -103,13 +126,17 @@ specification and claimed properties. In brief:
 > becomes a product goal, the candidates are a designated-verifier or ring signature over the initial
 > message, or KEM-based implicit initiator authentication (as in post-quantum deniable AKE proposals);
 > none is implemented, and any of them needs an independent cryptographic review before adoption.
-> The Signal comparison in `audit-reports` (Category I9 Signal-comparability assessment) records the
-> same trade-off.
+> The Signal comparison in the development audit records the same trade-off.
 
-## sentient-hybrid-v1 (consumer direct messages, compatibility)
+## sentient-hybrid-v1 (historical consumer direct messages)
 
-Used by Sentient 4.2.0 only to exchange messages with devices still on Sentient
-4.1.0; once two accounts have used the session protocol, they never fall back.
+**Status in 0.14.2: retired for sending and strictly decrypt-only.** Sentient
+4.1.0 and older client builds sent this format; 0.14.2 (pinned by the Sentient
+4.2.0 source) has no public message producer and retains it only to decrypt
+historical ciphertext. The public `@sentient012/security/hybrid-v1` export has
+no encrypt function; only a test-only fixture module can produce legacy
+envelopes. Once two accounts have used the session protocol, they never fall
+back. See `docs/legacy-hybrid-v1-retirement.md`.
 
 Guaranteed, if the server returned genuine keys:
 - Confidentiality of each message to the listed recipient devices, as long as
@@ -136,8 +163,10 @@ Not guaranteed:
   you had sent them (your own-device envelope opens) and it was shown as
   theirs (audit finding P-1). `decryptEnvelope(..., expected)` and
   `bindingMismatch` now perform the check, and every caller must pass the
-  stored context. The app-side fix is in Sentient 4.2.0 (not yet released as of 2026-11-26); a server trigger
-  refusing mismatching rows is prepared but not yet applied.
+  stored context. The library provides the check; app callers in the Sentient
+  4.2.0 source are expected to pass the stored context. A server-side trigger
+  refusing mismatching rows is outside this package, and its production status
+  is not verified here.
 - **Plaintext rows.** Clients render a stored message that has no encrypted
   payload as "Not end-to-end encrypted:". Such rows can only be legacy
   messages, or rows written by a modified client or by the server itself.
@@ -181,16 +210,30 @@ Important properties to understand:
   access key that opens its conversations for audited compliance access by its
   own authorized staff. Business conversations are end-to-end encrypted to the
   business as an organization, not to one individual agent.
+- **Attachment scanning and receipts.** From 0.14.2 a scanner verdict is
+  accepted only with a signed receipt
+  (`sentient-business-attachment-scan-receipt-v1`) bound to the attachment,
+  upload operation, organization, ciphertext hash and a validity window; the
+  received bytes are re-hashed and checked. A deployment with no scanner makes
+  no scan claim. Scanner keys, trust-root provisioning and the external scanner
+  service are operational configuration outside this package and are not
+  verified here.
 - An organization's first roster lists the Terminal devices registered at that
   moment (trust on first use). A roster expires after 30 days unless an admin
   Terminal renews it.
 
 ## Group protocols (sentient-group-sk-v0-experimental, sentient-group-*-v1)
 
-- Sentient 4.2.0 groups use per-sender ratcheting chains, each message signed
+- 0.14.2 groups use per-sender ratcheting chains, each message signed
   with the sender device's session identity and checked against its pinned
   identity and signed device list; chain keys travel over pairwise sessions.
   Groups with members on Sentient 4.1.0 use the epoch-based v1 protocol.
+- Group names, photos, member lists, display names and membership changes are
+  server-readable and not end-to-end encrypted.
+- Anonymous group membership (`sentient-pgm-v2`) is staged and **disabled for
+  users**, classical (Ristretto255/BLS12-381, not post-quantum), and not
+  independently reviewed. It is not part of active group messaging; see
+  `docs/anon-membership.md`.
 - v1: signed messages, wraps and key links. Readers pin group, epoch, message id
   and sender against the server row. Removing a member moves the group to a new
   epoch that the removed member's devices cannot open; keys they already held
@@ -208,13 +251,19 @@ Important properties to understand:
   DTLS fingerprints and confirmed with an HMAC.
 - Fresh per-call keys give forward secrecy for call media keys, relative to
   long-term signing keys.
-- **Peer keys:** in Sentient 4.2.0 each side verifies the other side's call
-  signing key against that device's pinned identity and signed device list (or,
-  for a business, the organization's roster), in both call directions. A key
-  that fails this check fails the handshake. A device on an older app that never
-  presented a binding is shown as encrypted but not as a verified device; once a
-  device has presented a binding, losing it is treated as a failure, not as an
-  older app.
+- **Peer keys:** in 0.14.2 (pinned by the Sentient 4.2.0 source) each side
+  verifies the other side's call signing key against that device's pinned
+  identity and signed device list (or, for a business, the organization's
+  roster), in both call directions. A key that fails this check fails the
+  handshake. A device on an older app that never presented a binding is shown
+  as encrypted but not as a verified device; once a device has presented a
+  binding, losing it is treated as a failure, not as an older app.
+- **Media keys and isolation.** The library supports an isolated host for the
+  call handshake and native-to-native installation of media/rekey keys
+  (`call/hosted`, `session/secret-ops`, `session/key-vault`). The consuming
+  app's native integration is outside this repository and is not device-tested
+  here; without the native hand-off the call does not enable the enhanced media
+  layer (it fails closed rather than silently downgrading).
 - **Fallback:** if the peer has no registered signing key at all, the call
   proceeds with DTLS-SRTP only and the state is reported as `unsupported` or
   `standard_encrypted`. Clients show the negotiated state and never claim the
@@ -224,7 +273,7 @@ Important properties to understand:
 
 ## Recovery
 
-- **Recovery v2** (`recovery/keys`, Sentient 4.2.0): two 20-digit recovery keys
+- **Recovery v2** (`recovery/keys`, 0.14.2; pinned by the Sentient 4.2.0 source): two 20-digit recovery keys
   (about 133 bits together). The server stores only a hash of a token derived
   from both keys; the backup key is wrapped under a key derived from both and
   bound to the account. A new device still needs approval. Encrypted backups of
@@ -235,6 +284,35 @@ Important properties to understand:
   (Android Auto Backup only) comes from the server share **alone**: someone
   holding both Sentient's server share and the user's Google backup could
   decrypt it. It remains for compatibility.
+
+## Assurance, formal models and independent review
+
+- **No independent cryptographic or security audit** of the custom protocols,
+  the BBS/SAC integration, franking or the library as a whole is included or
+  claimed. No certification exists.
+- **Symbolic formal models are partial.** `formal/pqxdh/RESULTS.md` records
+  ProVerif 2.05 and Tamarin 1.12.0 results under explicit restrictions and
+  sensitivity mutants: several secrecy and authentication properties proved
+  symbolically; **P8-lr refuted** (no initial forward secrecy on the
+  last-resort-prekey path); some direct/whole-protocol queries inconclusive.
+  `formal/triple-ratchet/` contains Tamarin and ProVerif models; development
+  results for classical, post-quantum and hybrid composition were symbolic and
+  conditional under abstractions. `formal/key-transparency/` and
+  `formal/anon-membership/` contain witness-quorum and membership models whose
+  development runs did not yield a positive production verdict. These results
+  are symbolic, not computational proofs, and do not constitute an unabstracted
+  whole-protocol proof.
+- **Bounded state exploration.** `formal/i7-state/` explores a finite
+  abstraction of security-state persistence exhaustively (with correspondence
+  checks against compiled modules). It is bounded and is not a cryptographic
+  proof of the deployed application.
+- **Native and device behavior are unverified here.** The mobile apps, native
+  key-vault and secret-host modules, Business Terminal client, backend and
+  infrastructure are outside this repository; their device/browser tests and
+  deployment state are not published evidence in this package.
+- **Release trust.** The 0.14.2 npm publication has npm provenance; it has no
+  hybrid-signed release manifest because the offline release root was not
+  available. `docs/release-trust-config.json` keeps `lastSeen` at 0.12.0.
 
 ## Implementation-level caveats
 

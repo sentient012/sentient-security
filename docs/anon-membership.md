@@ -1,6 +1,10 @@
 # Anonymous group membership credentials (`sentient-pgm-v2`)
 
-Status: **implemented and staged, not activated for users.** Not independently reviewed.
+Status: **implemented and staged, not activated for users; disabled in production.** Not independently reviewed.
+**Classical cryptography only (Ristretto255/BLS12-381), not post-quantum.** Activation requires an explicit
+server-side gate (`PGM_MEMBERSHIP_ENABLED=1` plus a 32-byte `PGM_ISSUER_MASTER`); otherwise the service answers
+`disabled` and does not fall back. No production flag is set, no real-user credential is issued, and the library has
+no path that activates it by itself.
 
 | | |
 | --- | --- |
@@ -8,7 +12,7 @@ Status: **implemented and staged, not activated for users.** Not independently r
 | Verifiable encryption | `sentient-pgm-ve-v1` — `src/experimental/pgm/verifiable-encryption.ts` |
 | Frozen predecessor | `sentient-pgm-v1` — `src/experimental/anon-membership.ts` (kept for staged rollout and mixed-version handling) |
 | Tests | `test/anon-membership-v2.test.mjs` (30 cases), `test/pgm-verifiable-encryption.test.mjs` (10 cases), `test/anon-membership.test.mjs` (22 v1 cases), `test/pgm-host.test.mjs` (host ops) |
-| Licensing | Apache-2.0; dependencies MIT |
+| Licensing | Apache-2.0; Ristretto255 via `@noble/curves` (MIT). BBS (used by `session/anon-credential`, not this module) uses the vendored BSD-3-Clause `@digitalbazaar/bbs-signatures`; see `THIRD_PARTY_NOTICES.md` |
 
 ## 1. What problem this solves
 
@@ -20,10 +24,13 @@ administrative actions to accounts.
 This module replaces that with an anonymous membership credential: the server certifies the
 attributes it decided for a member (role, group membership epoch, expiry) together with a **holder
 secret and a per-member tag key that never leave the member's device**. Later requests prove
-possession of that certification without an account identifier, carry a **per-scope pseudonym**
-instead of an identity, and — when the group needs individual revocation — carry a **verifiable
-encryption of the member's tag**, which lets the server exclude one removed member without learning
-who anyone else is.
+possession of that certification without an account identifier and carry a **per-scope pseudonym**
+instead of an identity. Earlier designs carried verifiable-encryption revocation material in the
+presentation; **that was superseded in 0.12.0** (see §12): a presentation carries no revocation
+material, a verifiable-encryption ciphertext is part of the sealed issuance record, and removal is
+enforced at issuance, by epoch rotation and by purging the sealed record. A zero-knowledge proof of
+set non-membership is not implemented, so per-request exclusion within a single epoch remains an
+open obligation.
 
 It is Sentient's own implementation of published constructions. It does not use, link or port
 Signal's `zkgroup`, `libsignal` or `zkcredential` code, and adds no AGPL dependency.

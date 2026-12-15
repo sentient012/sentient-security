@@ -1,6 +1,14 @@
 # Changelog
 
-## 0.14.2
+## Release status (2026-12-15)
+
+`0.14.2` is the current public release (GitHub tag `v0.14.2`; npm `@sentient012/security@0.14.2`) and the first public
+release after `0.12.0`. Versions `0.13.0`, `0.13.1` and `0.14.0` were development milestones and were not published
+separately; their changes are included in `0.14.2` and recorded below. The npm publication carries npm provenance from
+the version-driven release workflow; no hybrid-signed release manifest or root-signed tag exists for `0.14.2` (see
+`docs/release-trust-transition.md`).
+
+## 0.14.2 (public release 2026-12-15)
 
 CRV-02-O1 (Low, defence in depth). Behaviour change in the host conformance check only: no wire-format, protocol-id,
 KDF, message or host-bundle change (the isolated host bundle stays byte-identical, so every native copy of it remains
@@ -16,7 +24,7 @@ valid).
 - **Additive only.** `checkSecretOpsHost(ops)` keeps its signature and its `string | null` result; the second argument
   is optional. `HostConformanceReport` is a new exported type.
 
-## 0.14.0
+## 0.14.0 (not separately published; included in 0.14.2)
 
 Category J remediation (post-audit CFA-02 / CAA-06). Additive only: no wire-format, protocol-id, KDF or message
 change, and no change to any existing export.
@@ -32,7 +40,7 @@ change, and no change to any existing export.
   device is not guaranteed to purge at exactly 30 days, and nothing here claims forensic erasure from flash storage or
   backups. Active receive chains, root keys and authenticators are never age-limited by the sweep.
 
-## 0.13.1 (unreleased)
+## 0.13.1 (not separately published; included in 0.14.2)
 
 Post-quantum key retention (founder decision **D-04**, closing CAA-10). **No wire-format, protocol-id, KDF or message
 change**: two peers on different retention settings still interoperate on `sentient-tr-v1`; what changes is what one
@@ -67,7 +75,7 @@ device keeps on disk. This is a storage-schema and policy release.
 - Regression coverage: `test/ratchet-retention.test.mjs` (18 cases) plus the updated state-versioning, v1, KAT and
   adversarial suites.
 
-## 0.13.0
+## 0.13.0 (not separately published; included in 0.14.2)
 
 Maximum-scope security campaign (SMAX) package changes. **No wire format, protocol id, serialized envelope or KDF
 changed**, so this is a minor release, not a patch and not a new protocol. It is minor rather than patch because two

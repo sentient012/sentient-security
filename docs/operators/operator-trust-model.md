@@ -4,6 +4,11 @@ This is the model the executable Category E packages enforce. It separates **tec
 can check) from **organizational independence** (what only a human can establish). Nothing in this file, and nothing in
 `tools/`, establishes that two operators are different people, different companies or different administrators.
 
+**Deployment status:** this is a design target, not a description of the current deployment. Sentient currently runs
+the only key-transparency witness (no independent witness enrolled, witnessed mode not activated) and both the
+directory relay and gateway (no operator separation). Franking issuer/opener/stamper roles are not organizationally
+separated, and no independent backup rollback anchor operator is enrolled. See the linked operating documents.
+
 ## Roles
 
 | Role | Holds | Observes | Must never hold |

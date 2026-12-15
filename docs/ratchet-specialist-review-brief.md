@@ -144,7 +144,11 @@ Distinguish these four, because they are routinely conflated:
 | The protocol is secure under stated assumptions | **not established** — this review is what would establish it |
 | The protocol is equivalent to Signal's Triple Ratchet | **not established**, and not claimable: the SCKA differs |
 
-Passing tests are evidence about code, never about a protocol. No formal model of `sentient-tr-v1` exists.
+Passing tests are evidence about code, never about a protocol. Symbolic models of `sentient-tr-v1` and its
+components are included in `formal/triple-ratchet/` (Tamarin and ProVerif, with sensitivity mutants); development
+results were symbolic and conditional under explicit abstractions, there is no unabstracted whole-protocol proof
+and no independent review. See `docs/triple-ratchet-v1.md` §14 and `formal/README.md`. The questions in §5 remain
+the scope of an independent specialist review.
 
 ## 7. Activation gates
 

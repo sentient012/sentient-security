@@ -11,8 +11,16 @@ release-signing root. It is deliberately narrow.
 | Current root | `sentient-release-2` (public key: `npm-release/release-key-sentient-release-2.public.json`) |
 | First release signed by the current root | 0.9.0 |
 | Latest release signed by the current root | 0.12.0 (`SHA-256 4100cb3f85a6758acdf220ecb1411a3cc5eaa749ffdc91ac14cb05c737f6be0b`) |
-| Signature scheme | hybrid Ed25519 **and** ML-DSA-65 over the manifest body; both halves are required |
+| Latest public release | 0.14.2 (2026-12-15), published with npm provenance from tag `v0.14.2`; **no hybrid-signed manifest exists** and the tag is annotated, not root-signed |
+| Signature scheme for a manifest | hybrid Ed25519 **and** ML-DSA-65 over the manifest body; both halves are required |
 | Continuity from `sentient-release-1` | **Not established** |
+
+**2026-12-15 status.** Release `0.14.2` is the first public release after `0.12.0`. It was built and published by the
+version-driven release workflow with npm provenance, but **not** with a hybrid-signed release manifest: the
+`sentient-release-2` private material was unavailable when the release was prepared. The tag `v0.14.2` is annotated
+and not signed by the release root. `docs/release-trust-config.json` therefore keeps `lastSeen` at `0.12.0`; do not
+verify or describe `0.14.2` as a manifest-signed release. The 0.12.0 statements below remain the historical record of
+the last manifest-signed release and are unchanged.
 
 ## What happened
 

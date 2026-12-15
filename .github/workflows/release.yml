@@ -1,20 +1,26 @@
-# Signed release of @sentient012/security.
-# Manual publication only.
-# Publishes the exact independently audited 0.12.0 archive retrieved from the
-# founder-controlled draft release. npm provenance records this controlled
-# publication workflow; it does not claim that this workflow built the archive.
-# No package rebuilding, build attestation, or premature release tagging.
+# Version-driven release of @sentient012/security.
+# Manual publication only: the maintainer pushes an annotated tag vX.Y.Z on main,
+# then runs this workflow with that tag. The workflow validates the tag, package
+# version, commit ancestry and changelog, installs from the locked tree, runs the
+# full test and pack gates, builds and validates the tarball, records checksums
+# and an SBOM, and publishes the exact tarball with npm trusted publishing (OIDC)
+# and provenance from the protected npm-publish environment.
 
 name: release
 
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag on main (for example v0.14.2)"
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-v0.12.0
+  group: release-${{ inputs.tag }}
   cancel-in-progress: false
 
 jobs:
@@ -24,16 +30,14 @@ jobs:
     environment: npm-publish
 
     permissions:
-      # GitHub requires push-level contents access for a workflow installation
-      # token to retrieve an unpublished draft-release asset. The token is used
-      # only by the fixed asset-ID GET below; checkout credentials stay disabled.
-      contents: write
+      contents: read
       id-token: write
 
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: "cdabe9281f21bf1d48bccc565dd0521e3fffc610"
+          ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
@@ -43,76 +47,118 @@ jobs:
 
       - run: npm install -g npm@11.6.2
 
+      - name: Validate release tag, version and commit
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::release tag must be vX.Y.Z (optional prerelease suffix), got: $RELEASE_TAG"
+            exit 1
+          fi
+          VERSION="${RELEASE_TAG#v}"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          if [ "$PKG_VERSION" != "$VERSION" ]; then
+            echo "::error::package.json version ($PKG_VERSION) does not match release tag ($RELEASE_TAG)"
+            exit 1
+          fi
+          HEAD_SHA="$(git rev-parse HEAD)"
+          git fetch --no-tags origin "+refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+          TAG_COMMIT="$(git rev-list -n 1 "refs/tags/$RELEASE_TAG" 2>/dev/null || true)"
+          if [ -z "$TAG_COMMIT" ] || [ "$TAG_COMMIT" != "$HEAD_SHA" ]; then
+            echo "::error::checked-out commit does not match tag $RELEASE_TAG"
+            exit 1
+          fi
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::release commit $HEAD_SHA is not on origin/main"
+            exit 1
+          fi
+          if ! grep -q "^## .*${VERSION}" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no entry for $VERSION"
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "HEAD_SHA=$HEAD_SHA" >> "$GITHUB_ENV"
+          echo "Validated $RELEASE_TAG at $HEAD_SHA (package version $PKG_VERSION, on main)."
+
+      - name: Refuse duplicate publication
+        run: |
+          set -euo pipefail
+          if npm view "@sentient012/security@${VERSION}" version >/dev/null 2>&1; then
+            echo "::error::@sentient012/security@${VERSION} is already published"
+            exit 1
+          fi
+
       - run: npm ci --ignore-scripts
 
-      - run: npm test
+      - run: npm run typecheck
+
+      - run: npm run test:all
 
       - run: npm run verify:pack
 
-      - name: Verify source version and commit
+      - name: Build and validate release tarball
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "cdabe9281f21bf1d48bccc565dd0521e3fffc610"
-          test "$(node -p "require('./package.json').version")" = "0.12.0"
-
-      - name: Download original audited tarball
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          mkdir -p approved-release
-          gh api \
-            repos/sentient012/sentient-security/releases/assets/822592588 \
-            -H "Accept: application/octet-stream" \
-            > approved-release/sentient012-security-0.12.0-final-native-boundary.tgz
-
-      - name: Verify exact audited artifact
-        run: |
-          set -euo pipefail
-
-          file="approved-release/sentient012-security-0.12.0-final-native-boundary.tgz"
-
-          test "$(stat -c%s "$file")" = "604818"
-
-          echo "4100cb3f85a6758acdf220ecb1411a3cc5eaa749ffdc91ac14cb05c737f6be0b  $file" | sha256sum -c -
-
-          expected="sha512-+MnzKdSvtJTVaVxpjertBISZ6p6WxQ6U6nq932WmXprMXQpbFZhjDyXQgqysGrVmrBAApel+XS8mdhmmVuNobA=="
-          actual="sha512-$(openssl dgst -sha512 -binary "$file" | base64 -w0)"
-
-          test "$actual" = "$expected"
-          test "$(tar -tzf "$file" | wc -l)" = "227"
-
-          tar -xOf "$file" package/package.json | node -e '
+          mkdir -p release-artifacts
+          npm pack --ignore-scripts --pack-destination release-artifacts >/dev/null
+          TARBALL="release-artifacts/sentient012-security-${VERSION}.tgz"
+          test -f "$TARBALL"
+          tar -xOf "$TARBALL" package/package.json | node -e '
             const fs = require("fs");
             const p = JSON.parse(fs.readFileSync(0, "utf8"));
-            if (p.name !== "@sentient012/security" || p.version !== "0.12.0") {
-              process.exit(1);
-            }
+            if (p.name !== "@sentient012/security") throw new Error("unexpected package name: " + p.name);
+            if (p.version !== process.env.VERSION) throw new Error("unexpected package version: " + p.version);
+            if (p.license !== "Apache-2.0") throw new Error("unexpected license: " + p.license);
           '
-
-          echo "Exact independently audited artifact verified."
+          tar -tzf "$TARBALL" > release-artifacts/tarball-files.txt
+          if grep -Ev '^package/' release-artifacts/tarball-files.txt >/dev/null; then
+            echo "::error::tarball has entries outside package/"
+            exit 1
+          fi
+          if grep -Eq '(^|/)(\.env|package-lock\.json|node_modules|formal|test)/|\.(tgz|pem|key)$' release-artifacts/tarball-files.txt; then
+            echo "::error::tarball contains a forbidden path"
+            exit 1
+          fi
+          grep -q '^package/dist/host/sentient-secret-host\.js\.sha256$' release-artifacts/tarball-files.txt
+          grep -q '^package/src/third_party/bbs-signatures/LICENSE$' release-artifacts/tarball-files.txt
+          sha256sum "$TARBALL" | awk '{print $1 "  " $2}' > release-artifacts/SHA256SUMS
+          openssl dgst -sha512 -binary "$TARBALL" | base64 -w0 > release-artifacts/SHA512_BASE64
+          LOCAL_INTEGRITY="sha512-$(cat release-artifacts/SHA512_BASE64)"
+          echo "LOCAL_INTEGRITY=$LOCAL_INTEGRITY" >> "$GITHUB_ENV"
+          echo "Built $TARBALL ($(stat -c%s "$TARBALL") bytes)."
+          cat release-artifacts/SHA256SUMS
 
       - name: SBOM (CycloneDX)
         run: node tools/release-manifest.mjs sbom . sbom.cdx.json
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-v0.12.0
+          name: release-${{ inputs.tag }}
           path: |
-            approved-release/sentient012-security-0.12.0-final-native-boundary.tgz
+            release-artifacts/sentient012-security-*.tgz
+            release-artifacts/SHA256SUMS
+            release-artifacts/SHA512_BASE64
+            release-artifacts/tarball-files.txt
             sbom.cdx.json
           if-no-files-found: error
+          retention-days: 90
 
-      - name: Publish exact approved package
+      - name: Publish verified package with npm trusted publishing
         run: |
           set -euo pipefail
+          TARBALL="release-artifacts/sentient012-security-${VERSION}.tgz"
+          test "$(sha256sum "$TARBALL" | awk '{print $1}')" = "$(awk '{print $1}' release-artifacts/SHA256SUMS)"
+          npm publish "$TARBALL" --provenance --access public --ignore-scripts --tag latest
 
-          file="./approved-release/sentient012-security-0.12.0-final-native-boundary.tgz"
-          test "$(stat -c%s "$file")" = "604818"
-          echo "4100cb3f85a6758acdf220ecb1411a3cc5eaa749ffdc91ac14cb05c737f6be0b  $file" | sha256sum -c -
-
-          expected="sha512-+MnzKdSvtJTVaVxpjertBISZ6p6WxQ6U6nq932WmXprMXQpbFZhjDyXQgqysGrVmrBAApel+XS8mdhmmVuNobA=="
-          actual="sha512-$(openssl dgst -sha512 -binary "$file" | base64 -w0)"
-          test "$actual" = "$expected"
-
-          npm publish "$file" --provenance --access public --ignore-scripts
+      - name: Verify published package matches the local artifact
+        run: |
+          set -euo pipefail
+          PUBLISHED="$(npm view "@sentient012/security@${VERSION}" version)"
+          test "$PUBLISHED" = "$VERSION"
+          INTEGRITY="$(npm view "@sentient012/security@${VERSION}" dist.integrity)"
+          test "$INTEGRITY" = "$LOCAL_INTEGRITY"
+          DIST_TAG="$(npm view "@sentient012/security" dist-tags.latest)"
+          test "$DIST_TAG" = "$VERSION"
+          echo "Published @sentient012/security@${VERSION} matches local sha512 integrity and latest dist-tag."

@@ -1,8 +1,9 @@
 # sentient-tr-v1 — Triple Ratchet with a rolling ML-KEM SCKA (specification, version 1)
 
-Status: implemented in `@sentient012/security` 0.9.0 (`src/experimental/ratchet.ts`, `src/experimental/erasure.ts`),
-used for every NEW direct session (PQXDH capabilities announce `sentient-tr-v1`). Not proven. Not independently
-reviewed. Not wire-compatible with Signal.
+Status: implemented in `@sentient012/security` 0.9.0 and present in the current public release 0.14.2
+(`src/experimental/ratchet.ts`, `src/experimental/erasure.ts`), used for every NEW direct session (PQXDH
+capabilities announce `sentient-tr-v1`). Not proven (no computational or unabstracted whole-protocol proof).
+Not independently reviewed. Not wire-compatible with Signal.
 
 ## 1. Construction and sources
 
@@ -114,9 +115,19 @@ end to end, fixed vectors `test/vectors/triple-ratchet-v1.json` from `tools/capt
 
 ## 6. Assurance
 
-No formal model (e.g. ProVerif/Tamarin/CryptoVerif) and no independent review exist. Both are required before any
-claim of equivalence with Signal's Triple Ratchet/SPQR. The review brief with the exact questions, the licensing
-analysis and the activation gates is `docs/ratchet-specialist-review-brief.md`.
+No computational proof, no unabstracted whole-protocol proof and no independent review exist. Both an independent
+review and stronger formal/computational evidence are required before any claim of equivalence with Signal's Triple
+Ratchet/SPQR. The review brief with the exact questions, the licensing analysis and the activation gates is
+[ratchet-specialist-review-brief.md](ratchet-specialist-review-brief.md).
+
+Symbolic models are included in the GitHub repository under `formal/triple-ratchet/` (Tamarin `*.spthy` and ProVerif
+`*.pv` models, plus sensitivity mutants; formal artefacts are not in the npm tarball). Development results recorded
+for these models were symbolic results for classical,
+post-quantum and hybrid forward secrecy/post-compromise security under explicit abstractions, with conditional
+composition; there is no unabstracted whole-protocol proof and no computational proof. See `formal/README.md` in the
+repository.
+The PQXDH establishment feeding this ratchet has its own symbolic results in `formal/pqxdh/RESULTS.md`, including
+the refuted last-resort-prekey initial forward-secrecy property (P8-lr).
 
 **Standards position, added 2026-12-03.** The published sources are now more complete than when this protocol was
 designed, and the record should say so:
@@ -144,7 +155,10 @@ they are not interchangeable:
   `test/experimental-ratchet.test.mjs`, `test/triple-ratchet-adversarial.test.mjs`).
 * **A** — argued: a reduction or argument exists in prose here, not machine-checked.
 * **U** — unasserted: no argument and no test; the property is intended but nothing establishes it.
-* **P** — proven: a machine-checked proof exists. **Nothing in this table is P.**
+* **P** — proven: a machine-checked computational proof exists. **Nothing in this table is P.**
+
+Symbolic model results (under explicit abstractions) are reported separately in §14. They do not upgrade any row
+below to **P** and do not prove the unabstracted protocol.
 
 | # | Property | Definition | Status | Where |
 |---|---|---|---|---|
@@ -369,11 +383,15 @@ state-machine model asserts it as invariant `ALT` on every reachable state
 |---|---|---|
 | T | an executable test fails if the property regresses | the properties in §7 marked T; §11.3; §12; §13 |
 | A | an argument in prose, not machine-checked | the composition argument in §4; the recovery bound in §7 row 7 |
-| M | a machine-checked exhaustive exploration of the state machine under fault schedules | invariants MONO, BOUND, ERASE, ALT, DELIVER, DUPLICATE, TAMPER, REORDER (`tools/reference-verifier/scka_model.py`, 625/625 schedules, zero violations) |
-| I | independent implementation agreement on the specified bytes | §5 of this document and `sentient-0.13.0-b1-independent-vector-and-model-verification.md` |
-| P | a machine-checked cryptographic proof | **nothing** |
+| M | an exhaustive finite-state exploration of the state machine abstraction under fault schedules | invariants MONO, BOUND, ERASE, ALT, DELIVER, DUPLICATE, TAMPER, REORDER (`tools/reference-verifier/scka_model.py`, 625/625 schedules, zero violations) |
+| R | project reference implementation agreement on the specified bytes | frozen vectors in `test/vectors/triple-ratchet-v1.json` and the reference verifier in `tools/reference-verifier/`; project-internal, not an independent external review |
+| S | symbolic verification under explicit abstractions (Tamarin/ProVerif) | models in `formal/triple-ratchet/`; development results were symbolic and conditional for classical, post-quantum and hybrid FS/PCS under those abstractions; no whole-protocol/unabstracted proof |
+| P | a machine-checked computational cryptographic proof | **nothing** |
 
-`M` and `I` are not `P`. A symbolic model (Tamarin/ProVerif) was not executed: neither toolchain is installed and
-neither could be built in this environment. The properties a symbolic model would add — secrecy and agreement under a
-Dolev-Yao adversary with an ideal KEM, and hence post-quantum forward secrecy and post-compromise security as
-*theorems* rather than arguments — remain unproven and are named as such in §7 and in the specialist-review brief.
+`M`, `R` and `S` are not `P`. The symbolic models are included in `formal/triple-ratchet/` with their sensitivity
+mutants. They abstract the primitives and state machine and were run during development; no public end-to-end re-run
+log or independent review is shipped with them. Their results do not establish post-quantum forward secrecy or
+post-compromise security as theorems about the unabstracted protocol, and they do not make any property in §7 "P".
+The PQXDH handshake has separate symbolic results in `formal/pqxdh/RESULTS.md`, including the refuted
+last-resort-prekey initial forward-secrecy property (P8-lr). The properties in §7 and the specialist questions in
+`docs/ratchet-specialist-review-brief.md` remain the open assurance work.
