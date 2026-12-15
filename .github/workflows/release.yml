@@ -150,7 +150,7 @@ jobs:
           set -euo pipefail
           TARBALL="release-artifacts/sentient012-security-${VERSION}.tgz"
           test "$(sha256sum "$TARBALL" | awk '{print $1}')" = "$(awk '{print $1}' release-artifacts/SHA256SUMS)"
-          npm publish "$TARBALL" --provenance --access public --ignore-scripts --tag latest
+          npm publish "./$TARBALL" --provenance --access public --ignore-scripts --tag latest
 
       - name: Verify published package matches the local artifact
         run: |
