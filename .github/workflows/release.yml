@@ -155,7 +155,14 @@ jobs:
       - name: Verify published package matches the local artifact
         run: |
           set -euo pipefail
-          PUBLISHED="$(npm view "@sentient012/security@${VERSION}" version)"
+          # npm can take a few minutes to make a newly published version visible.
+          PUBLISHED=""
+          for attempt in $(seq 1 60); do
+            PUBLISHED="$(npm view "@sentient012/security@${VERSION}" version 2>/dev/null || true)"
+            if [ "$PUBLISHED" = "$VERSION" ]; then break; fi
+            echo "Waiting for npm registry propagation ($attempt/60)..."
+            sleep 10
+          done
           test "$PUBLISHED" = "$VERSION"
           INTEGRITY="$(npm view "@sentient012/security@${VERSION}" dist.integrity)"
           test "$INTEGRITY" = "$LOCAL_INTEGRITY"
